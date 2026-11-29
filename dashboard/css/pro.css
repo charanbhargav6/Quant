@@ -649,3 +649,154 @@
 .health-metric:last-child { border-bottom: none; }
 .health-metric-label { font-size: 12px; color: var(--text-muted); }
 .health-metric-value { font-size: 14px; font-weight: 700; font-family: var(--font-mono); color: var(--text-primary); }
+
+
+/* ── FP-style Stats Cards (Number of Days, Biggest Win, etc.) ── */
+.fp-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 12px;
+  margin-bottom: 16px;
+}
+@media(max-width:1200px) { .fp-stat-grid { grid-template-columns: repeat(3,1fr); } }
+@media(max-width:800px)  { .fp-stat-grid { grid-template-columns: repeat(2,1fr); } }
+
+.fp-stat-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+}
+.fp-stat-label {
+  font-size: 11px;
+  color: var(--text-faint);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.fp-stat-value {
+  font-size: 22px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  line-height: 1.1;
+}
+.fp-stat-value.profit { color: #10b981; }
+.fp-stat-value.loss   { color: #ef4444; }
+
+/* ── Half-Donut Analysis ─────────────────────────────────────── */
+.fp-analysis-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  margin-bottom: 16px;
+}
+@media(max-width:900px) { .fp-analysis-grid { grid-template-columns: 1fr; } }
+
+.fp-analysis-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 20px;
+}
+.fp-analysis-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin-bottom: 16px;
+  letter-spacing: 0.04em;
+}
+
+/* Half-donut via SVG */
+.fp-half-donut-wrap {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 12px;
+  position: relative;
+}
+.fp-half-donut-wrap svg { overflow: visible; }
+.fp-half-donut-label {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  transform: translate(-50%, 0);
+  text-align: center;
+}
+.fp-half-donut-main {
+  font-size: 18px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--text-primary);
+  line-height: 1.1;
+}
+.fp-half-donut-sub {
+  font-size: 10px;
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+
+.fp-analysis-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 4px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.fp-analysis-row:last-child { border-bottom: none; }
+.fp-analysis-row-val {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.fp-analysis-row-val.profit { color: #10b981; }
+.fp-analysis-row-val.loss   { color: #ef4444; }
+
+/* Win Rate badge in center */
+.fp-analysis-wr-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-faint);
+  padding-top: 6px;
+}
+
+/* ── Most Traded Instruments ─────────────────────────────────── */
+.fp-instruments-section {
+  background: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  padding: 20px;
+  margin-bottom: 16px;
+}
+.fp-instruments-title {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  margin-bottom: 20px;
+}
+.fp-instruments-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 32px;
+}
+
+/* Circular ring (SVG) */
+.fp-ring-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  min-width: 100px;
+}
+.fp-ring-svg { position: relative; }
+.fp-ring-label { font-size: 11px; color: var(--text-secondary); font-weight: 600; }
+.fp-ring-sub   { font-size: 10px; color: var(--text-faint); margin-top: 2px; text-align: center; }

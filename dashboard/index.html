@@ -654,9 +654,6 @@
         <div class="page-actions">
           <select id="orders-filter-strategy" class="btn btn-secondary btn-sm" style="padding:6px 12px">
             <option value="">All Strategies</option>
-            <option value="OrderFlow — Crypto">OrderFlow Crypto</option>
-            <option value="Trend/PA — Forex">Trend/PA Forex</option>
-            <option value="Manual">Manual</option>
           </select>
         </div>
       </div>
@@ -674,10 +671,10 @@
               <thead>
                 <tr>
                   <th>Ticket</th><th>Symbol</th><th>Direction</th><th>Volume</th>
-                  <th>Exit $</th><th>P&L $</th><th>P&L %</th><th>Strategy</th><th>Closed</th>
+                  <th>Entry $</th><th>Exit $</th><th>P&L $</th><th>P&L %</th><th>Strategy</th><th>Closed</th>
                 </tr>
               </thead>
-              <tbody><tr><td colspan="9" class="table-empty">Loading...</td></tr></tbody>
+              <tbody><tr><td colspan="10" class="table-empty">Loading...</td></tr></tbody>
             </table>
           </div>
         </div>
@@ -1023,9 +1020,20 @@
         </div>
       </div>
 
-      <div class="analytics-summary" id="analytics-kpis"></div>
+      <!-- FP-style top stat cards -->
+      <div class="fp-stat-grid" id="analytics-fp-stats"></div>
 
-      <div class="content-grid-2">
+      <!-- FP-style Half-Donut Analysis: Short / Profitability / Long -->
+      <div class="fp-analysis-grid" id="analytics-fp-analysis"></div>
+
+      <!-- Most Traded Instruments -->
+      <div class="fp-instruments-section" id="analytics-instruments" style="display:none">
+        <div class="fp-instruments-title">Most Traded Instruments</div>
+        <div class="fp-instruments-grid" id="analytics-instruments-grid"></div>
+      </div>
+
+      <!-- Charts row -->
+      <div class="content-grid-2" style="margin-top:var(--space-4)">
         <div class="panel">
           <div class="panel-header">
             <div class="panel-title">P&L Distribution</div>
@@ -1044,15 +1052,21 @@
         </div>
       </div>
 
+      <!-- Trade History -->
       <div class="panel" style="margin-top:var(--space-4)">
         <div class="panel-header">
           <div class="panel-title">Trade History</div>
+          <span class="text-muted text-sm" id="analytics-trade-summary"></span>
         </div>
         <div class="panel-body-flush">
-          <div class="data-table-wrap" style="max-height:340px">
+          <div class="data-table-wrap" style="max-height:400px">
             <table class="data-table" id="analytics-trades-table">
               <thead>
-                <tr><th>Date</th><th>Symbol</th><th>Dir</th><th>P&L $</th><th>P&L %</th><th>Strategy</th></tr>
+                <tr>
+                  <th>#</th><th>Date</th><th>Symbol</th><th>Dir</th>
+                  <th>Volume</th><th>Entry</th><th>Exit</th>
+                  <th>P&L $</th><th>P&L %</th><th>Strategy</th>
+                </tr>
               </thead>
               <tbody></tbody>
             </table>
@@ -2179,6 +2193,12 @@ async function loadOrders() {
   const losses = trades.filter(t => (t.profit_dollars || 0) < 0).length;
   document.getElementById('orders-summary').textContent = `${trades.length} trades · WR ${trades.length ? Math.round(wins/trades.length*100) : 0}% · Net ${fmt.currency(totalPnl)}`;
 
+  // Auto-populate strategy filter from real data
+  const stratSelect = document.getElementById('orders-filter-strategy');
+  const uniqueStrats = [...new Set(trades.map(t => t.strategy_id).filter(Boolean))];
+  stratSelect.innerHTML = '<option value="">All Strategies</option>' +
+    uniqueStrats.map(s => `<option value="${s}">${s}</option>`).join('');
+
   const tbody = document.querySelector('#orders-table tbody');
   let stratFilter = '';
   document.getElementById('orders-filter-strategy').addEventListener('change', e => {
@@ -2194,14 +2214,15 @@ async function loadOrders() {
         <td class="mono text-muted">#${t.id}</td>
         <td class="td-primary">${t.symbol}</td>
         <td>${fmt.direction(t.direction)}</td>
-        <td class="mono">${t.volume}</td>
+        <td class="mono">${(t.volume||0).toFixed(2)}</td>
+        <td class="mono text-muted">${fmt.price(t.entry)}</td>
         <td class="mono">${fmt.price(t.exit)}</td>
         <td class="mono fw-600 ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${fmt.currency(pnl)}</td>
         <td class="mono ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${fmt.pct(t.profit_pct)}</td>
         <td><span class="badge badge-muted text-xs">${t.strategy_id || '—'}</span></td>
         <td class="text-muted">${fmt.time(t.close_time)}</td>
       </tr>`;
-    }).join('') || '<tr><td colspan="9" class="table-empty">No closed trades</td></tr>';
+    }).join('') || '<tr><td colspan="10" class="table-empty">No closed trades</td></tr>';
   }
   renderOrdersTable();
 }
@@ -2497,81 +2518,243 @@ async function loadAnalytics() {
   const period = parseInt((document.getElementById('analytics-period') || {}).value || '30', 10);
   const fmt = DS.fmt;
 
-  // KPI summary row
-  const kpiEl = document.getElementById('analytics-kpis');
-  if (kpiEl) kpiEl.innerHTML = '<div class="text-muted text-sm" style="padding:12px 0">Loading analytics…</div>';
+  // ── Fetch data from proper analytics endpoints ─────────────────
+  let equityData = { data: [] }, calData = { cells: [] }, execData = {};
+  try {
+    [equityData, calData, execData] = await Promise.all([
+      DS.getEquityCurve(period),
+      DS.getPnLCalendar(),
+      DS.getExecution(),
+    ]);
+  } catch(e) { console.warn('[loadAnalytics] fetch error', e); }
 
-  let data = {};
-  try { data = await DS.getExecution(); } catch(_) {}
+  // Use closed_trades from execution endpoint (direct MT5 + DB feed)
+  // Also use pnl_calendar cells as day-level aggregate
+  const cells    = calData.cells || [];
+  const exTrades = execData.closed_trades || execData.recent_trades || [];
 
-  const trades = (data.recent_trades || []);
-  const wins   = trades.filter(t => (t.pnl_pct || 0) > 0).length;
-  const losses = trades.filter(t => (t.pnl_pct || 0) <= 0).length;
-  const totalPnl = trades.reduce((s, t) => s + (t.pnl_usd || t.pnl || 0), 0);
-  const wr = trades.length ? ((wins / trades.length) * 100).toFixed(1) : '—';
+  // ── Compute stats ─────────────────────────────────────────────
+  const tradingDays = cells.filter(c => c.trades > 0).length;
+  const totalTrades = cells.reduce((s, c) => s + (c.trades || 0), 0);
 
-  if (kpiEl) kpiEl.innerHTML = buildKpiCards([
-    { label: 'Total Trades',   value: String(trades.length),  icon: 'activity',      iconClass: 'blue' },
-    { label: 'Wins',           value: String(wins),           icon: 'trending-up',   iconClass: 'green' },
-    { label: 'Losses',         value: String(losses),         icon: 'trending-down', iconClass: 'red' },
-    { label: 'Win Rate',       value: wr + '%',               icon: 'percent',       iconClass: 'purple' },
-    { label: 'Net P&L',        value: fmt.currency(totalPnl), icon: 'dollar-sign',   iconClass: totalPnl >= 0 ? 'green' : 'red', valueClass: totalPnl >= 0 ? 'positive' : 'negative' },
-  ]);
+  // For detailed per-trade stats use exTrades (has direction, volume, etc)
+  const longTrades  = exTrades.filter(t => (t.direction||'').toLowerCase() === 'buy');
+  const shortTrades = exTrades.filter(t => (t.direction||'').toLowerCase() === 'sell');
 
-  // Trade history table
-  const tbody = document.querySelector('#analytics-trades-table tbody');
-  if (tbody) {
-    if (!trades.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="table-empty">No trades in period</td></tr>';
+  const pnlArr = exTrades.map(t => t.profit_dollars ?? t.pnl_usd ?? t.pnl ?? 0);
+  const wins    = pnlArr.filter(v => v > 0);
+  const losses  = pnlArr.filter(v => v < 0);
+  const biggestWin  = wins.length  ? Math.max(...wins)  : 0;
+  const biggestLoss = losses.length ? Math.min(...losses) : 0;
+  const totalLots   = exTrades.reduce((s, t) => s + (t.volume || t.lot_size || 0), 0);
+  const totalPnl    = pnlArr.reduce((s, v) => s + v, 0);
+  const winRate     = pnlArr.length ? (wins.length / pnlArr.length * 100) : 0;
+
+  // ── 1. FP-style top stat cards ───────────────────────────────
+  const fpStats = document.getElementById('analytics-fp-stats');
+  if (fpStats) {
+    fpStats.innerHTML = [
+      { label: '📅 Number of Days',    val: String(tradingDays),          cls: '' },
+      { label: '# Total Trades Taken', val: String(totalTrades || exTrades.length), cls: '' },
+      { label: '🔢 Total Lots Used',   val: totalLots.toFixed(2),         cls: '' },
+      { label: '↑ Biggest Win',        val: biggestWin ? '$' + biggestWin.toFixed(2) : '—', cls: 'profit' },
+      { label: '↓ Biggest Loss',       val: biggestLoss ? '-$' + Math.abs(biggestLoss).toFixed(2) : '—', cls: 'loss' },
+    ].map(s => `
+      <div class="fp-stat-card">
+        <div class="fp-stat-label">${s.label}</div>
+        <div class="fp-stat-value ${s.cls}">${s.val}</div>
+      </div>
+    `).join('');
+  }
+
+  // ── 2. Half-donut analysis ────────────────────────────────────
+  function halfDonutSVG(winPct, profit, winRate, losses, lossAmt) {
+    const r = 70, cx = 90, cy = 85;
+    const circumference = Math.PI * r;
+    const filled = Math.min(100, Math.max(0, winPct));
+    const green = circumference * filled / 100;
+    const red   = circumference - green;
+    return `
+      <div class="fp-half-donut-wrap" style="height:95px">
+        <svg width="180" height="95" viewBox="0 0 180 95">
+          <path d="M ${cx-r} ${cy} A ${r} ${r} 0 0 1 ${cx+r} ${cy}"
+            fill="none" stroke="#1e293b" stroke-width="14" stroke-linecap="round"/>
+          <path d="M ${cx-r} ${cy} A ${r} ${r} 0 0 1 ${cx+r} ${cy}"
+            fill="none" stroke="#10b981" stroke-width="14" stroke-linecap="round"
+            stroke-dasharray="${green} ${circumference}" stroke-dashoffset="0"/>
+          <path d="M ${cx-r} ${cy} A ${r} ${r} 0 0 1 ${cx+r} ${cy}"
+            fill="none" stroke="#ef4444" stroke-width="14" stroke-linecap="round"
+            stroke-dasharray="${red} ${circumference}" stroke-dashoffset="${-green}"/>
+          <text x="${cx}" y="${cy-10}" text-anchor="middle" fill="#f1f5f9" font-size="15" font-weight="700" font-family="'JetBrains Mono',monospace">${profit}</text>
+          <text x="${cx}" y="${cy+6}" text-anchor="middle" fill="#94a3b8" font-size="9">Total Profit</text>
+        </svg>
+      </div>`;
+  }
+
+  function buildHalfDonutCard(title, trades, label) {
+    const pnls  = trades.map(t => t.profit_dollars ?? t.pnl_usd ?? t.pnl ?? 0);
+    const w     = pnls.filter(v => v > 0);
+    const l     = pnls.filter(v => v < 0);
+    const wr    = pnls.length ? (w.length / pnls.length * 100) : 0;
+    const prof  = pnls.reduce((s, v) => s + v, 0);
+    const cls   = prof >= 0 ? 'profit' : 'loss';
+    const profFmt = '$' + Math.abs(prof).toFixed(2);
+
+    return `<div class="fp-analysis-card">
+      <div class="fp-analysis-title">${title}</div>
+      ${halfDonutSVG(wr, (prof >= 0 ? '' : '-') + profFmt, wr, l.length, l.reduce((s,v)=>s+v,0))}
+      <div class="fp-analysis-row">
+        <span>Wins (${w.length})</span>
+        <span class="fp-analysis-row-val">Win Rate</span>
+        <span>Losses (${l.length})</span>
+      </div>
+      <div class="fp-analysis-row">
+        <span class="fp-analysis-row-val profit">$${w.reduce((s,v)=>s+v,0).toFixed(2)}</span>
+        <span class="fp-analysis-row-val" style="font-size:13px">${wr.toFixed(2)}%</span>
+        <span class="fp-analysis-row-val loss">$${Math.abs(l.reduce((s,v)=>s+v,0)).toFixed(2)}</span>
+      </div>
+    </div>`;
+  }
+
+  const fpAnalysis = document.getElementById('analytics-fp-analysis');
+  if (fpAnalysis) {
+    if (exTrades.length > 0) {
+      fpAnalysis.innerHTML =
+        buildHalfDonutCard('Short Analysis', shortTrades, 'short') +
+        buildHalfDonutCard('Profitability', exTrades, 'all') +
+        buildHalfDonutCard('Long Analysis', longTrades, 'long');
     } else {
-      const pnlColor = v => v > 0 ? 'var(--success)' : v < 0 ? 'var(--danger)' : '';
-      tbody.innerHTML = trades.slice(0, 100).map(t => `
-        <tr>
-          <td>${t.close_time ? t.close_time.slice(0, 16).replace('T', ' ') : '—'}</td>
-          <td>${t.symbol || '—'}</td>
-          <td><span class="badge ${(t.direction||'').toLowerCase() === 'buy' ? 'badge-green' : 'badge-red'}">${t.direction || '—'}</span></td>
-          <td style="color:${pnlColor(t.pnl_usd||t.pnl||0)};font-family:monospace">${fmt.currency(t.pnl_usd||t.pnl||0)}</td>
-          <td style="color:${pnlColor(t.pnl_pct||0)};font-family:monospace">${(t.pnl_pct||0).toFixed(2)}%</td>
-          <td>${t.strategy || t.node || '—'}</td>
-        </tr>
-      `).join('');
+      fpAnalysis.innerHTML = '';
     }
   }
 
-  // Simple P&L bar chart using Chart.js
+  // ── 3. Most Traded Instruments ────────────────────────────────
+  const instrSection = document.getElementById('analytics-instruments');
+  const instrGrid    = document.getElementById('analytics-instruments-grid');
+  if (instrSection && instrGrid && exTrades.length > 0) {
+    const bySymbol = {};
+    exTrades.forEach(t => {
+      const sym = t.symbol || '?';
+      if (!bySymbol[sym]) bySymbol[sym] = { trades: 0, wins: 0 };
+      bySymbol[sym].trades++;
+      if ((t.profit_dollars ?? t.pnl ?? 0) > 0) bySymbol[sym].wins++;
+    });
+    const sorted = Object.entries(bySymbol)
+      .sort((a, b) => b[1].trades - a[1].trades)
+      .slice(0, 8);
+
+    instrSection.style.display = '';
+    instrGrid.innerHTML = sorted.map(([sym, d]) => {
+      const wr  = d.trades ? (d.wins / d.trades * 100) : 0;
+      const r   = 36, cx = 44, cy = 44;
+      const circ = 2 * Math.PI * r;
+      const dash = circ * wr / 100;
+      return `<div class="fp-ring-wrap">
+        <svg width="88" height="88" class="fp-ring-svg">
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="#0d1117" stroke="#1e293b" stroke-width="8"/>
+          <circle cx="${cx}" cy="${cy}" r="${r}" fill="none"
+            stroke="url(#rg_${sym.replace(/[^a-z0-9]/gi,'_')})"
+            stroke-width="8" stroke-linecap="round"
+            stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}"
+            transform="rotate(-90 ${cx} ${cy})"/>
+          <defs>
+            <linearGradient id="rg_${sym.replace(/[^a-z0-9]/gi,'_')}" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#2563eb"/>
+              <stop offset="100%" stop-color="#3b82f6"/>
+            </linearGradient>
+          </defs>
+          <text x="${cx}" y="${cy-3}" text-anchor="middle" fill="#f1f5f9"
+            font-size="12" font-weight="700" font-family="'JetBrains Mono',monospace">${wr.toFixed(2)}</text>
+          <text x="${cx}" y="${cy+10}" text-anchor="middle" fill="#94a3b8" font-size="8">%</text>
+        </svg>
+        <div class="fp-ring-label" style="color:#3b82f6">${sym}</div>
+        <div class="fp-ring-sub">${d.trades} trade${d.trades !== 1 ? 's' : ''}</div>
+      </div>`;
+    }).join('');
+    lucide.createIcons();
+  } else if (instrSection) {
+    instrSection.style.display = 'none';
+  }
+
+  // ── 4. Trade History table ────────────────────────────────────
+  const tbody = document.querySelector('#analytics-trades-table tbody');
+  const sumEl = document.getElementById('analytics-trade-summary');
+  if (sumEl && exTrades.length) {
+    const wr2 = pnlArr.length ? (wins.length / pnlArr.length * 100).toFixed(1) : '—';
+    sumEl.textContent = `${exTrades.length} trades · WR ${wr2}% · Net $${totalPnl.toFixed(2)}`;
+  }
+  if (tbody) {
+    if (!exTrades.length) {
+      tbody.innerHTML = '<tr><td colspan="10" class="table-empty">No trades in period</td></tr>';
+    } else {
+      tbody.innerHTML = exTrades.slice(0, 200).map((t, i) => {
+        const pnl = t.profit_dollars ?? t.pnl_usd ?? t.pnl ?? 0;
+        const pnlPct = t.profit_pct ?? t.pnl_pct ?? 0;
+        const dir = (t.direction || '').toLowerCase();
+        return `<tr>
+          <td class="text-muted mono">#${i+1}</td>
+          <td class="mono">${t.close_time ? t.close_time.slice(0,16).replace('T',' ') : '—'}</td>
+          <td class="td-primary">${t.symbol || '—'}</td>
+          <td><span class="badge ${dir==='buy'?'badge-green':'badge-red'}">${(t.direction||'—').toUpperCase()}</span></td>
+          <td class="mono">${(t.volume||t.lot_size||0).toFixed(2)}</td>
+          <td class="mono text-muted">${fmt.price(t.entry||0)}</td>
+          <td class="mono text-muted">${fmt.price(t.exit||0)}</td>
+          <td class="mono ${pnl>=0?'td-positive':'td-negative'}">${pnl>=0?'+':''}$${Math.abs(pnl).toFixed(2)}</td>
+          <td class="mono ${pnlPct>=0?'td-positive':'td-negative'}">${pnlPct>=0?'+':''}${Math.abs(pnlPct).toFixed(2)}%</td>
+          <td><span class="badge badge-muted text-xs">${t.strategy_id||t.strategy||t.node||'—'}</span></td>
+        </tr>`;
+      }).join('');
+    }
+  }
+
+  // ── 5. P&L Bar chart ─────────────────────────────────────────
   destroyChart('pnl-dist');
   const pnlCtx = document.getElementById('pnl-dist-chart');
-  if (pnlCtx && trades.length) {
-    const vals = trades.slice(-30).map(t => +(t.pnl_pct || 0).toFixed(2));
-    const cols  = vals.map(v => v >= 0 ? 'rgba(16,185,129,.7)' : 'rgba(239,68,68,.7)');
+  if (pnlCtx && exTrades.length) {
+    const vals = exTrades.slice(-40).map(t => +(t.profit_pct ?? t.pnl_pct ?? 0).toFixed(2));
+    const cols = vals.map(v => v >= 0 ? 'rgba(16,185,129,.75)' : 'rgba(239,68,68,.75)');
     charts['pnl-dist'] = new Chart(pnlCtx, {
       type: 'bar',
-      data: { labels: vals.map((_, i) => '#' + (i + 1)), datasets: [{ data: vals, backgroundColor: cols, borderRadius: 2 }] },
-      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { y: { ticks: { color: '#64748b' }, grid: { color: 'rgba(255,255,255,0.05)' } }, x: { display: false } } },
+      data: { labels: vals.map((_, i) => '#' + (i + 1)), datasets: [{ data: vals, backgroundColor: cols, borderRadius: 3 }] },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` ${c.raw > 0 ? '+' : ''}${c.raw}%` } } },
+        scales: {
+          y: { ticks: { color: '#64748b', callback: v => v + '%' }, grid: { color: 'rgba(255,255,255,0.04)' }, border: { display: false } },
+          x: { display: false },
+        },
+      },
     });
   }
 
-  // Strategy win/loss bar chart
+  // ── 6. Strategy Win/Loss bar chart ───────────────────────────
   destroyChart('strategy-wl');
   const wlCtx = document.getElementById('strategy-wl-chart');
-  if (wlCtx && trades.length) {
+  if (wlCtx && exTrades.length) {
     const byStrat = {};
-    trades.forEach(t => {
-      const k = t.strategy || t.node || 'unknown';
+    exTrades.forEach(t => {
+      const k = t.strategy_id || t.strategy || t.node || 'unknown';
       if (!byStrat[k]) byStrat[k] = { w: 0, l: 0 };
-      (t.pnl_pct || 0) > 0 ? byStrat[k].w++ : byStrat[k].l++;
+      (t.profit_dollars ?? t.pnl ?? 0) > 0 ? byStrat[k].w++ : byStrat[k].l++;
     });
-    const labels = Object.keys(byStrat).map(k => k.length > 14 ? k.slice(0, 12) + '…' : k);
+    const labels = Object.keys(byStrat).map(k => k.length > 16 ? k.slice(0, 14) + '…' : k);
     charts['strategy-wl'] = new Chart(wlCtx, {
       type: 'bar',
       data: {
         labels,
         datasets: [
-          { label: 'Wins',   data: Object.values(byStrat).map(v => v.w), backgroundColor: 'rgba(16,185,129,.7)', borderRadius: 2 },
-          { label: 'Losses', data: Object.values(byStrat).map(v => v.l), backgroundColor: 'rgba(239,68,68,.7)',  borderRadius: 2 },
+          { label: 'Wins',   data: Object.values(byStrat).map(v => v.w), backgroundColor: 'rgba(16,185,129,.75)', borderRadius: 3 },
+          { label: 'Losses', data: Object.values(byStrat).map(v => v.l), backgroundColor: 'rgba(239,68,68,.75)',  borderRadius: 3 },
         ],
       },
-      options: { responsive: true, maintainAspectRatio: false, scales: { y: { ticks: { color: '#64748b' }, grid: { color: 'rgba(255,255,255,0.05)' }, stacked: false }, x: { ticks: { color: '#64748b' } } }, plugins: { legend: { display: true, labels: { color: '#64748b', boxWidth: 10 } } } },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        scales: {
+          y: { ticks: { color: '#64748b' }, grid: { color: 'rgba(255,255,255,0.04)' }, border: { display: false } },
+          x: { ticks: { color: '#64748b', font: { size: 10 } } },
+        },
+        plugins: { legend: { display: true, labels: { color: '#94a3b8', boxWidth: 10, font: { size: 11 } } } },
+      },
     });
   }
 }
