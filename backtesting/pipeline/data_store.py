@@ -137,10 +137,20 @@ def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date) -> dict
                                 (bars["low"] > bars[["open", "close"]].min(axis=1) + 1e-12)).sum()),
     }
 
-def load_bars(sym: str, days: int, end: date = None, cache_dir=None):
-    """Return (bars15, quality, meta) for the last `days` days ending at `end` (default today UTC)."""
+def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
+              start: date = None, bar_minutes: int = None):
+    """Return (bars, quality, meta) for the date window.
+
+    Accepts either `days` (rolling window ending at `end`) or an explicit
+    `start` / `end` pair.  `bar_minutes` overrides the default resampling
+    granularity (default: settings.BAR_MINUTES).
+    """
     end = end or datetime.now(timezone.utc).date()
-    start = end - timedelta(days=days)
+    if start is None:
+        days = int(days or S.DEFAULT_DAYS)
+        start = end - timedelta(days=days)
+    elif days is None:
+        days = (end - start).days
     m1 = read_days(sym, start, end, cache_dir)
-    bars = build_bars(m1)
+    bars = build_bars(m1, minutes=bar_minutes) if bar_minutes else build_bars(m1)
     return bars, quality_report(bars, sym, start, end), load_meta(sym, cache_dir)

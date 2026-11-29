@@ -204,9 +204,12 @@ def days_needed(sym, start: date, end: date, cache_dir=None, mode="ticks"):
     while cur <= end:
         rec = meta["days"].get(cur.isoformat())
         weekend_fx = (cur.weekday() >= 5) and not ds.is_crypto(sym)
-        # 'empty' weekdays (holiday / broker has no history) are not retried once older than 3 days
+        # In ticks mode, 'empty' entries may have been written by an M1 run (which caps at ~100 days).
+        # Real ticks go back 730+ days, so we must always retry those.  Only trust 'empty' as a final
+        # answer in m1 mode (genuine broker absence for that day).
+        empty_final = rec and rec.get("status") == "empty" and cur < today - timedelta(days=3)
         done = bool(rec) and cur < today and (rec.get("status") in ("ok", "closed") or
-                                              (rec.get("status") == "empty" and cur < today - timedelta(days=3)))
+                                              (empty_final and mode != "ticks"))
         if rec and mode == "ticks" and rec.get("source") == "m1_rates" and rec.get("status") == "ok":
             done = False   # upgrade previously-fallback days when ticks are requested
         if not done and not weekend_fx:

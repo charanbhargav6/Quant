@@ -50,14 +50,16 @@ class SupabasePusher:
 
     HEARTBEAT_INTERVAL_S   = 30   # crave_system_status + crave_nodes
     POSITION_INTERVAL_S    = 5    # crave_open_positions (diff-detected)
-    PAPER_EQUITY_INTERVAL_S = 60  # crave_paper_equity
     HEAT_INTERVAL_S        = 60   # crave_portfolio_heat
+    TRADE_SYNC_INTERVAL_S  = 60   # crave_trades + crave_daily_pnl (live MT5 sync)
 
     def __init__(self):
         self._sb          = None        # supabase client
         self._running     = False
         self._thread: Optional[threading.Thread] = None
         self._pos_snapshot: dict = {}   # trade_id → profit snapshot for diff
+        self._synced_closed: set = set()
+        self._positions_cleaned_once = False
         self._start_time  = time.time()
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -270,45 +272,96 @@ class SupabasePusher:
                 }
                 self._upsert("crave_open_positions", row, on_conflict="trade_id")
 
-            # Clean up rows for positions that closed
+            # Clean up rows for positions that closed (including leftovers from prior runs)
             closed_ids = set(self._pos_snapshot.keys()) - live_ids
+            if not self._positions_cleaned_once:
+                sb = self._get_client()
+                if sb:
+                    try:
+                        existing = sb.table("crave_open_positions").select("trade_id").execute()
+                        stale_ids = [
+                            str(r["trade_id"]) for r in (existing.data or [])
+                            if str(r.get("trade_id", "")) not in live_ids
+                        ]
+                        closed_ids |= set(stale_ids)
+                        self._positions_cleaned_once = True
+                    except Exception:
+                        pass
             if closed_ids:
                 self._delete_where("crave_open_positions", "trade_id", list(closed_ids))
                 for cid in closed_ids:
-                    del self._pos_snapshot[cid]
+                    self._pos_snapshot.pop(cid, None)
 
         except Exception as e:
             logger.debug(f"[Pusher] _push_positions: {e}")
 
     # ─────────────────────────────────────────────────────────────────────────
-    # PAPER EQUITY CURVE
+    # LIVE CLOSED TRADES SYNC (MT5 → crave_trades)
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _push_paper_equity(self):
-        """Snapshot paper engine equity → crave_paper_equity."""
+    def _sync_mt5_closed_trades(self):
+        """Sync recent MT5 closed deals into Supabase crave_trades and SQLite."""
         try:
-            from core.paper_trading import get_paper_engine
-            pe  = get_paper_engine()
-            eq  = pe.get_equity()
-            if eq <= 0:
+            from quant_server import get_broker_agent, check_conn, _resolve_strategy_label, get_db_agent
+            conn = check_conn()
+            mt5  = get_broker_agent()
+            if not conn.get("mt5") or not mt5:
                 return
-            bal     = float(os.environ.get("ACCOUNT_SIZE", "10000"))
-            pos_cnt = len(pe.get_positions()) if hasattr(pe, "get_positions") else 0
-            fl_pnl  = round(eq - bal, 2)
-            dd_pct  = round((bal - eq) / bal * 100, 4) if eq < bal else 0.0
+            info = mt5.get_account_info() or {}
+            bal  = float(info.get("balance", 0) or 0)
+            acct_id = str(info.get("login", "mt5") or "mt5")
+            closed = mt5.get_closed_trades(days=60) or []
+            db = get_db_agent()
 
-            row = {
-                "ts":             datetime.now(timezone.utc).isoformat(),
-                "equity":         round(eq, 2),
-                "balance":        bal,
-                "open_positions": pos_cnt,
-                "floating_pnl":   fl_pnl,
-                "drawdown_pct":   dd_pct,
-                "trades_today":   0,  # filled by DB query if needed
-            }
-            self._insert("crave_paper_equity", row)
+            for t in closed:
+                tid = f"MT5_{t['ticket']}"
+                if tid in self._synced_closed:
+                    continue
+                profit = float(t.get("profit", 0) or 0)
+                pct = round(profit / bal * 100, 4) if bal > 0 else 0.0
+                r_est = round(profit / (bal * 0.01), 3) if bal > 0 else 0.0
+                strat_label = _resolve_strategy_label(
+                    t.get("magic", 0), t.get("comment", ""), t.get("symbol", "")
+                )
+                close_cmt = str(t.get("close_comment", "")).lower()
+                if "[tp" in close_cmt:
+                    outcome = "take_profit"
+                elif "[sl" in close_cmt:
+                    outcome = "stop_loss"
+                else:
+                    outcome = "win" if profit > 0 else "loss" if profit < 0 else "breakeven"
+
+                row = {
+                    "trade_id":       tid,
+                    "ticket":         t.get("ticket"),
+                    "account_id":     acct_id,
+                    "symbol":         t.get("symbol", ""),
+                    "direction":      t.get("direction", ""),
+                    "volume":         float(t.get("volume", 0) or 0),
+                    "entry_price":    float(t.get("entry_price", 0) or 0),
+                    "exit_price":     float(t.get("exit_price", 0) or 0),
+                    "profit_dollars": round(profit, 2),
+                    "profit_pct":     pct,
+                    "pnl_pct":        pct,
+                    "r_multiple":     r_est,
+                    "outcome":        outcome,
+                    "strategy_id":    strat_label,
+                    "node":           os.environ.get("NODE_NAME", "laptop"),
+                    "exchange":       "mt5",
+                    "is_paper":       False,
+                    "open_time":      t.get("open_time") or t.get("close_time", ""),
+                    "close_time":     t.get("close_time", ""),
+                    "created_at":     datetime.now(timezone.utc).isoformat(),
+                }
+                self._upsert("crave_trades", row, on_conflict="trade_id")
+                if db:
+                    try:
+                        db.save_trade({**row, "lot_size": row["volume"]})
+                    except Exception:
+                        pass
+                self._synced_closed.add(tid)
         except Exception as e:
-            logger.debug(f"[Pusher] _push_paper_equity: {e}")
+            logger.debug(f"[Pusher] _sync_mt5_closed_trades: {e}")
 
     # ─────────────────────────────────────────────────────────────────────────
     # PORTFOLIO HEAT
@@ -459,6 +512,14 @@ class SupabasePusher:
                     rm = r.get("r_multiple") or 0
                     if rm > 0: wins += 1
                     else: losses += 1
+            if (wins + losses) == 0 and mt5 and conn.get("mt5"):
+                today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                for ct in (mt5.get_closed_trades(days=2) or []):
+                    if str(ct.get("close_time", "")).startswith(today_iso):
+                        p = float(ct.get("profit", 0) or 0)
+                        today_real += p
+                        if p > 0: wins += 1
+                        else: losses += 1
 
             from core.streak_state import streak
             st  = streak.get_status()
@@ -498,14 +559,15 @@ class SupabasePusher:
         self._push_system_status()
         self._push_node_health()
         self._push_positions()
-        self._push_paper_equity()
+        self._sync_mt5_closed_trades()
         self._push_portfolio_heat()
+        self.push_daily_pnl()
 
     def _loop(self):
         """Main background thread — interval-based push."""
-        hb_last   = 0
-        pos_last  = 0
-        paper_last = 0
+        hb_last    = 0
+        pos_last   = 0
+        sync_last  = 0
         heat_last  = 0
 
         time.sleep(5)  # brief startup delay
@@ -522,9 +584,10 @@ class SupabasePusher:
                 self._push_positions()
                 pos_last = now
 
-            if now - paper_last >= self.PAPER_EQUITY_INTERVAL_S:
-                self._push_paper_equity()
-                paper_last = now
+            if now - sync_last >= self.TRADE_SYNC_INTERVAL_S:
+                self._sync_mt5_closed_trades()
+                self.push_daily_pnl()
+                sync_last = now
 
             if now - heat_last >= self.HEAT_INTERVAL_S:
                 self._push_portfolio_heat()

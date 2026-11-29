@@ -111,3 +111,7 @@ backtests.zip
 
 # patcher backups
 *.bak_bt
+
+# Runtime autopsy/diagnostic snapshots
+State/autopsies/
+State/crave_paper_state.json

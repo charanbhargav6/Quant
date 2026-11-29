@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="css/layout.css" />
   <link rel="stylesheet" href="css/components.css" />
   <link rel="stylesheet" href="css/backtest.css" />
+  <link rel="stylesheet" href="css/pro.css" />
 
   <!-- ═══════════════════════════════════════════════════════════
        AUTO API MODE DETECTION
@@ -191,7 +192,7 @@
       <a class="nav-item" data-page="positions" href="#">
         <span class="nav-item-icon"><i data-lucide="trending-up" width="16" height="16"></i></span>
         <span class="nav-item-label">Positions</span>
-        <span class="nav-item-badge" id="open-pos-count">3</span>
+        <span class="nav-item-badge" id="open-pos-count">0</span>
       </a>
       <a class="nav-item" data-page="orders" href="#">
         <span class="nav-item-icon"><i data-lucide="list-ordered" width="16" height="16"></i></span>
@@ -379,7 +380,11 @@
             </div>
           </div>
           <div class="panel-body">
-            <div class="chart-container chart-h-200">
+            <!-- Stats row above chart -->
+            <div class="chart-topbar" id="equity-stats-row" style="margin-bottom:12px">
+              <div class="chart-stat-row" id="equity-stat-cards"></div>
+            </div>
+            <div class="equity-chart-wrap chart-h-200">
               <canvas id="equity-chart"></canvas>
             </div>
           </div>
@@ -435,14 +440,34 @@
         </div>
       </div>
 
-      <!-- P&L Calendar -->
-      <div class="panel" style="margin-top:var(--space-4)">
+      <!-- P&L Calendar — Funding Pips style -->
+      <div class="panel" style="margin-top:14px">
         <div class="panel-header">
-          <div class="panel-title"><i data-lucide="calendar" width="14" height="14"></i> P&L Calendar</div>
-          <div class="panel-subtitle">Last 30 trading days</div>
+          <div>
+            <div class="panel-title"><i data-lucide="calendar" width="14" height="14"></i> Daily Summary</div>
+            <div class="panel-subtitle">Monthly P&amp;L view</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px">
+            <span class="text-sm text-muted" id="cal-total-pnl-label"></span>
+            <button class="btn btn-secondary btn-sm" onclick="calNav(-1)"><i data-lucide="chevron-left" width="13" height="13"></i></button>
+            <span style="font-size:13px;font-weight:600;color:var(--text-primary);min-width:110px;text-align:center" id="cal-month-label">—</span>
+            <button class="btn btn-secondary btn-sm" onclick="calNav(1)"><i data-lucide="chevron-right" width="13" height="13"></i></button>
+            <button class="btn btn-secondary btn-sm" onclick="calNav(0)">Today</button>
+          </div>
         </div>
         <div class="panel-body">
-          <div class="pnl-calendar-grid" id="pnl-calendar"></div>
+          <div class="fp-calendar-wrap">
+            <div>
+              <!-- Day-of-week header -->
+              <div class="fp-cal-dow-row">
+                <div class="fp-cal-dow">Sun</div><div class="fp-cal-dow">Mon</div><div class="fp-cal-dow">Tue</div>
+                <div class="fp-cal-dow">Wed</div><div class="fp-cal-dow">Thu</div><div class="fp-cal-dow">Fri</div><div class="fp-cal-dow">Sat</div>
+              </div>
+              <div class="fp-cal-grid" id="fp-pnl-calendar"></div>
+            </div>
+            <!-- Weekly summary sidebar -->
+            <div class="fp-weekly-panel" id="fp-weekly-summary"></div>
+          </div>
         </div>
       </div>
     </div>
@@ -732,8 +757,23 @@
       </div>
 
       <!-- Account cards (flex-wrap so they never overflow at narrow widths) -->
-      <div class="flex-card-grid flex-card-grid-lg" id="accounts-list"></div>
+      <div class="acct-list-wrap" id="accounts-list"></div>
+    </div>
 
+    <!-- Account detail drawer -->
+    <div id="acct-detail-overlay" class="acct-detail-overlay" onclick="if(event.target===this)closeAcctDetail()">
+      <div class="acct-detail-drawer" id="acct-detail-drawer">
+        <div class="acct-detail-header">
+          <div>
+            <div class="acct-detail-title" id="acct-detail-name">Account Details</div>
+            <div style="font-size:11px;color:var(--text-muted)" id="acct-detail-sub"></div>
+          </div>
+          <button class="acct-detail-close" onclick="closeAcctDetail()">&times;</button>
+        </div>
+        <div class="acct-detail-body" id="acct-detail-body">
+          <!-- Populated by JS -->
+        </div>
+      </div>
     </div>
 
 
@@ -1661,7 +1701,7 @@ async function loadOverview() {
     { label: 'Exposure',        value: fmt.pct(exposurePct), icon: 'percent', iconClass: 'cyan', meta: `${exposure.length} instrument(s)` },
     { label: 'Margin Usage',    value: `${marginPct}%`, icon: 'gauge', iconClass: marginPct > 70 ? 'red' : 'amber', meta: `${fmt.currency(mt5Acc?.margin || 0)} used` },
     { label: 'Open Positions',  value: String(openPos), icon: 'layers', iconClass: 'blue', meta: `${cc.open_positions||0} live · ${cc.paper_positions||0} paper` },
-    { label: 'Active Strategies', value: String(activeStrats), icon: 'cpu', iconClass: 'purple', meta: '2 live-ready, 3 paper' },
+    { label: 'Active Strategies', value: String(activeStrats), icon: 'cpu', iconClass: 'purple', meta: `${cc.live_strategies||0} live-ready` },
     { label: 'Bot Status',      value: botSt, icon: 'activity', iconClass: botColor,
       meta: `${tradingMode} mode · ${cc.ping_ms || 0}ms`, valueClass: botValClass },
   ]);
@@ -1730,8 +1770,35 @@ function renderEquityChart(data) {
   destroyChart('equity');
   const ctx = document.getElementById('equity-chart');
   if (!ctx) return;
+
+  // Update stats row
+  const statsEl = document.getElementById('equity-stat-cards');
+  if (statsEl) {
+    if (data.length >= 2) {
+      const first = data[0].equity, last = data[data.length-1].equity;
+      const change = last - first;
+      const changePct = first ? ((change / first) * 100) : 0;
+      const isUp = change >= 0;
+      statsEl.innerHTML = `
+        <div class="chart-stat">
+          <div class="chart-stat-label">Current Equity</div>
+          <div class="chart-stat-val">$${last.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2})}</div>
+        </div>
+        <div class="chart-stat">
+          <div class="chart-stat-label">Change</div>
+          <div class="chart-stat-val ${isUp?'pos':'neg'}">${isUp?'+':''}$${Math.abs(change).toFixed(2)}</div>
+        </div>
+        <div class="chart-stat">
+          <div class="chart-stat-label">Return</div>
+          <div class="chart-stat-val ${isUp?'pos':'neg'}">${isUp?'+':''}${changePct.toFixed(2)}%</div>
+        </div>
+      `;
+    } else {
+      statsEl.innerHTML = '';
+    }
+  }
+
   if (!data.length) {
-    // Show empty state — canvas parent
     const wrap = ctx.parentElement;
     if (wrap) {
       wrap.style.display = 'flex';
@@ -1741,7 +1808,7 @@ function renderEquityChart(data) {
       const existing = wrap.querySelector('.equity-empty-msg');
       if (!existing) {
         const msg = document.createElement('div');
-        msg.className = 'equity-empty-msg table-empty';
+        msg.className = 'equity-empty-msg';
         msg.style.cssText = 'text-align:center;padding:24px;color:var(--text-muted);font-size:12px;line-height:1.6';
         msg.innerHTML = '📈 <strong style="display:block;margin-bottom:6px;color:var(--text-secondary)">No Equity History Yet</strong>The equity curve will populate automatically once closed trades are recorded in the database.<br><span style="font-size:10px;opacity:.7">Make sure the bot is running and trades have closed.</span>';
         wrap.appendChild(msg);
@@ -1749,14 +1816,20 @@ function renderEquityChart(data) {
     }
     return;
   }
-  // Restore canvas if previously hidden
   ctx.style.display = '';
   const wrap = ctx.parentElement;
   if (wrap) { const em = wrap.querySelector('.equity-empty-msg'); if (em) em.remove(); }
 
-  const labels  = data.map(d => d.date.slice(5));  // MM-DD
-  const values  = data.map(d => d.equity);
-  const isUp    = values[values.length-1] >= values[0];
+  const labels = data.map(d => d.date.slice(5));  // MM-DD
+  const values = data.map(d => d.equity);
+  const isUp   = values[values.length-1] >= values[0];
+
+  // Smart Y-axis: format as $xxx.xx or $xx.xK etc
+  function fmtY(v) {
+    if (Math.abs(v) >= 1000000) return '$' + (v/1000000).toFixed(1) + 'M';
+    if (Math.abs(v) >= 1000)    return '$' + (v/1000).toFixed(1) + 'K';
+    return '$' + v.toFixed(0);
+  }
 
   charts.equity = new Chart(ctx, {
     type: 'line',
@@ -1765,21 +1838,52 @@ function renderEquityChart(data) {
       datasets: [{
         data: values,
         borderColor:     isUp ? '#10b981' : '#ef4444',
-        backgroundColor: isUp ? 'rgba(16,185,129,0.08)' : 'rgba(239,68,68,0.08)',
+        backgroundColor: isUp ? 'rgba(16,185,129,0.07)' : 'rgba(239,68,68,0.07)',
         borderWidth: 2,
         fill: true,
         tension: 0.4,
         pointRadius: 0,
-        pointHoverRadius: 4,
+        pointHoverRadius: 5,
+        pointHoverBackgroundColor: isUp ? '#10b981' : '#ef4444',
+        pointHoverBorderColor: '#fff',
+        pointHoverBorderWidth: 2,
       }],
     },
     options: {
-      responsive: true, maintainAspectRatio: false,
-      scales: {
-        x: { grid: { display: false }, ticks: { maxTicksLimit: 8 } },
-        y: { grid: { color: 'rgba(255,255,255,0.04)' }, ticks: { callback: v => '$' + (v/1000).toFixed(0) + 'K' } },
-      },
+      responsive: true,
+      maintainAspectRatio: false,
       interaction: { mode: 'index', intersect: false },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: 'rgba(15,22,35,0.95)',
+          borderColor: 'rgba(255,255,255,0.1)',
+          borderWidth: 1,
+          titleColor: '#64748b',
+          bodyColor: '#f1f5f9',
+          bodyFont: { family: "'JetBrains Mono', monospace", size: 13, weight: '600' },
+          callbacks: {
+            label: ctx => ' $' + ctx.parsed.y.toLocaleString('en-US', {minimumFractionDigits:2, maximumFractionDigits:2}),
+            title: ts => ts[0]?.label || ''
+          }
+        }
+      },
+      scales: {
+        x: {
+          grid: { display: false },
+          ticks: { color: '#475569', maxTicksLimit: 8, font: { size: 11 } },
+          border: { display: false }
+        },
+        y: {
+          grid: { color: 'rgba(255,255,255,0.03)' },
+          ticks: {
+            color: '#475569',
+            font: { size: 11, family: "'JetBrains Mono', monospace" },
+            callback: v => fmtY(v)
+          },
+          border: { display: false }
+        }
+      }
     },
   });
 }
@@ -1813,12 +1917,12 @@ function renderExposureChart(exposure) {
   const legend = document.getElementById('exposure-legend');
   if (legend) {
     legend.innerHTML = exposure.map((e, i) => `
-      <div class="flex items-center justify-between" style="margin-bottom:6px">
-        <div class="flex items-center gap-2">
-          <span style="width:8px;height:8px;border-radius:2px;background:${colors[i]};display:inline-block"></span>
-          <span class="text-sm text-secondary">${e.symbol}</span>
+      <div class="exposure-legend-row">
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="exposure-legend-dot" style="background:${colors[i]}"></span>
+          <span class="exposure-legend-name">${e.symbol}</span>
         </div>
-        <span class="text-sm mono fw-600">${e.pct}%</span>
+        <span class="exposure-legend-pct">${e.pct}%</span>
       </div>
     `).join('');
   }
@@ -1843,25 +1947,127 @@ function renderOverviewPositions(orders) {
   }).join('');
 }
 
-function renderPnlCalendar(cells) {
-  const el = document.getElementById('pnl-calendar');
-  if (!el) return;
-  if (!cells.length) {
-    el.innerHTML = `<div style="grid-column:1/-1;padding:28px 16px;text-align:center;color:var(--text-muted);font-size:12px;line-height:1.7">
-      📅 <strong style="display:block;margin-bottom:6px;color:var(--text-secondary)">No Trade History Yet</strong>
-      The P&amp;L calendar will populate once closed trades are recorded.<br>
-      <span style="font-size:10px;opacity:.7">Each cell represents one trading day's realised P&amp;L.</span>
-    </div>`;
-    return;
+// ── P&L CALENDAR — Funding Pips style ───────────────────────
+let _calState = { year: null, month: null, cells: [] };
+
+function calNav(dir) {
+  // dir: -1 prev, +1 next, 0 = today
+  if (dir === 0) {
+    const now = new Date();
+    _calState.year  = now.getFullYear();
+    _calState.month = now.getMonth();
+  } else {
+    let d = new Date(_calState.year, _calState.month + dir, 1);
+    _calState.year  = d.getFullYear();
+    _calState.month = d.getMonth();
   }
-  el.innerHTML = cells.map(c => {
-    const cls = c.pnl > 50 ? 'pos' : c.pnl < -50 ? 'neg' : 'flat';
-    const sign = c.pnl > 0 ? '+' : '';
-    return `<div class="pnl-cal-day ${cls}" title="${c.date}: ${sign}$${Math.abs(c.pnl).toFixed(0)}">
-      <span>${c.date.slice(8)}</span>
-      <span style="font-size:9px">${sign}${Math.abs(c.pnl) >= 100 ? Math.round(c.pnl/100)+'C' : Math.round(c.pnl)}</span>
+  _renderFpCalendar(_calState.cells);
+}
+
+function renderPnlCalendar(cells) {
+  // Keep old pnl-calendar el working too (no-op)
+  const old = document.getElementById('pnl-calendar');
+  if (old) old.innerHTML = '';
+
+  _calState.cells = cells || [];
+  if (!_calState.year) {
+    const now = new Date();
+    _calState.year  = now.getFullYear();
+    _calState.month = now.getMonth();
+  }
+  _renderFpCalendar(_calState.cells);
+}
+
+function _renderFpCalendar(cells) {
+  const grid = document.getElementById('fp-pnl-calendar');
+  const weekly = document.getElementById('fp-weekly-summary');
+  const monthLabel = document.getElementById('cal-month-label');
+  const totalPnlLabel = document.getElementById('cal-total-pnl-label');
+  if (!grid) return;
+
+  const { year, month } = _calState;
+  const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  if (monthLabel) monthLabel.textContent = `${monthNames[month]} ${year}`;
+
+  // Index cells by date string
+  const byDate = {};
+  (cells||[]).forEach(c => { if (c.date) byDate[c.date] = c; });
+
+  // Build all days in month
+  const firstDay = new Date(year, month, 1).getDay(); // 0=Sun
+  const daysInMonth = new Date(year, month+1, 0).getDate();
+  const today = new Date();
+  const todayStr = `${today.getFullYear()}-${String(today.getMonth()+1).padStart(2,'0')}-${String(today.getDate()).padStart(2,'0')}`;
+
+  // Total P&L for month
+  let totalPnl = 0;
+  for (let d=1; d<=daysInMonth; d++) {
+    const ds = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+    if (byDate[ds]) totalPnl += byDate[ds].pnl || 0;
+  }
+  if (totalPnlLabel) {
+    const isPos = totalPnl >= 0;
+    totalPnlLabel.innerHTML = `PnL: <span style="color:${isPos?'#10b981':'#ef4444'};font-weight:700">${isPos?'+':''}$${totalPnl.toFixed(2)}</span>`;
+  }
+
+  // Build grid cells
+  let html = '';
+  // Empty cells before first day
+  for (let i=0; i<firstDay; i++) html += '<div class="fp-cal-cell empty"></div>';
+  for (let d=1; d<=daysInMonth; d++) {
+    const ds = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
+    const c = byDate[ds];
+    const pnl = c ? (c.pnl || 0) : null;
+    const trades = c ? (c.trades || 0) : 0;
+    const isToday = ds === todayStr;
+    let cls = 'fp-cal-cell';
+    if (pnl !== null && pnl > 0) cls += ' profit';
+    else if (pnl !== null && pnl < 0) cls += ' loss';
+    if (isToday) cls += ' today';
+    html += `<div class="${cls}" title="${ds}">
+      <span class="fp-cal-day-num">${d}</span>
+      ${pnl !== null ? `<span class="fp-cal-pnl-amt">${pnl>=0?'+':''}$${Math.abs(pnl).toFixed(0)}</span>` : ''}
+      ${trades > 0 ? `<span class="fp-cal-trade-cnt">${trades} trade${trades!==1?'s':''}</span>` : ''}
     </div>`;
-  }).join('');
+  }
+  grid.innerHTML = html;
+
+  // Weekly summary
+  if (weekly) {
+    const weeks = [];
+    let weekStart = new Date(year, month, 1 - firstDay);
+    for (let w=0; w<6; w++) {
+      const ws = new Date(weekStart); ws.setDate(weekStart.getDate() + w*7);
+      const we = new Date(ws); we.setDate(ws.getDate()+6);
+      // Only include weeks that overlap this month
+      const monthStart = new Date(year, month, 1);
+      const monthEnd   = new Date(year, month+1, 0);
+      if (we < monthStart || ws > monthEnd) continue;
+      let weekPnl = 0, weekTrades = 0, hasDays = false;
+      for (let i=0; i<7; i++) {
+        const wd = new Date(ws); wd.setDate(ws.getDate()+i);
+        if (wd.getMonth() !== month) continue;
+        hasDays = true;
+        const dStr = `${wd.getFullYear()}-${String(wd.getMonth()+1).padStart(2,'0')}-${String(wd.getDate()).padStart(2,'0')}`;
+        if (byDate[dStr]) { weekPnl += byDate[dStr].pnl||0; weekTrades += byDate[dStr].trades||0; }
+      }
+      if (!hasDays) continue;
+      const wLabel = `Week ${['One','Two','Three','Four','Five'][w] || w+1}`;
+      const wRange = `${monthNames[ws.getMonth()].slice(0,3)} ${Math.max(1,ws.getDate())} - ${monthNames[we.getMonth()].slice(0,3)} ${Math.min(monthEnd.getDate(),we.getDate())}`;
+      const cls = weekPnl > 0 ? 'profit' : weekPnl < 0 ? 'loss' : 'none';
+      weeks.push(`<div class="fp-weekly-item">
+        <div style="display:flex;justify-content:space-between;align-items:baseline">
+          <span class="fp-weekly-label">${wLabel}</span>
+          <span style="font-size:10px;color:var(--text-faint)">${wRange}</span>
+        </div>
+        ${weekTrades > 0
+          ? `<div class="fp-weekly-pnl ${cls}">${weekPnl>=0?'+':''}$${Math.abs(weekPnl).toFixed(2)}</div>
+             <div style="font-size:10px;color:var(--text-faint);margin-top:2px">Days: ${weekTrades}</div>`
+          : `<div class="fp-weekly-pnl none">No trades</div>`}
+      </div>`);
+    }
+    weekly.innerHTML = weeks.join('') || '<div class="fp-weekly-pnl none" style="padding:12px">No data</div>';
+  }
 }
 
 // ── MARKETS ─────────────────────────────────────────────────
@@ -2122,43 +2328,167 @@ async function loadAccounts() {
     { label: 'Connected',      value: `${liveCount}/${accounts.length}`, icon: 'wifi', iconClass: liveCount > 0 ? 'green' : 'amber', meta: 'Active broker connections' },
   ]);
 
-  // Account cards
-  document.getElementById('accounts-list').innerHTML = accounts.map(a => {
-    const typeColor = a.type === 'prop_firm' ? 'badge-red' : a.type === 'paper' ? 'badge-purple' : 'badge-blue';
-    const pnl = a.overall_pnl || a.profit || 0;
+  // Funding Pips-style account cards (clickable → detail drawer)
+  document.getElementById('accounts-list').innerHTML = accounts.map((a, idx) => {
+    const pnl      = a.overall_pnl || a.profit || 0;
+    const todayPnl = a.today_pnl || 0;
+    const typeLabel = (a.type||'unknown').replace('_',' ');
+    const typeBadgeCls = a.type === 'prop_firm' ? 'badge-red' : a.type === 'paper' ? 'badge-purple' : 'badge-blue';
+    const drawdown = a.drawdown_pct || 0;
     return `
-      <div class="panel animate-fade-in">
-        <div class="panel-header">
+      <div class="acct-card animate-fade-in" onclick="openAcctDetail(${idx})" data-acct-idx="${idx}">
+        <div class="acct-card-header">
           <div>
-            <div class="panel-title">
+            <div class="acct-card-name">
               <span class="status-dot ${a.connected ? 'live' : 'offline'}"></span>
-              ${a.name}
+              ${a.name || `Account #${a.id}`}
             </div>
-            <div class="panel-subtitle">${a.server || ''} · ID: ${a.id}</div>
+            <div class="acct-card-meta">${a.server || 'MT5'} · Login: ${a.id || '—'} · ${a.currency || 'USD'}</div>
           </div>
-          <div class="flex gap-2 items-center">
-            <span class="badge ${typeColor}">${a.type?.replace('_', ' ') || 'Unknown'}</span>
-            <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}">${a.connected ? 'Connected' : 'Offline'}</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="badge ${typeBadgeCls}">${typeLabel}</span>
+            <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}">${a.connected ? 'Live' : 'Offline'}</span>
+            <i data-lucide="chevron-right" width="14" height="14" style="color:var(--text-faint)"></i>
           </div>
         </div>
-        <div class="panel-body">
-          <div class="kpi-grid-4" style="margin-bottom:var(--space-4)">
-            ${buildKpiCards([
-              { label: 'Balance',  value: fmt.currency(a.balance, 'USD', true), icon: 'banknote', iconClass: 'blue', meta: a.currency || 'USD' },
-              { label: 'Equity',   value: fmt.currency(a.equity,  'USD', true), icon: 'dollar-sign', iconClass: 'green', meta: `Margin: ${fmt.currency(a.margin||0)}` },
-              { label: "Today P&L", value: fmt.currency(a.today_pnl||0), icon: 'trending-up', iconClass: (a.today_pnl||0)>=0 ? 'green' : 'red', valueClass: (a.today_pnl||0)>=0?'positive':'negative', meta: 'Realized + unrealized' },
-              { label: 'Overall P&L', value: fmt.currency(pnl, 'USD', true), icon: 'bar-chart-2', iconClass: pnl>=0?'green':'red', valueClass: pnl>=0?'positive':'negative', meta: `DD: ${a.drawdown_pct || 0}%` },
-            ])}
+        <div class="acct-card-kpis">
+          <div class="acct-kpi-cell">
+            <div class="acct-kpi-label">Balance</div>
+            <div class="acct-kpi-val">${fmt.currency(a.balance, 'USD', true)}</div>
           </div>
-          <div class="flex items-center gap-4 text-sm text-muted">
-            <span>Positions: <strong class="text-primary">${a.open_positions || 0}</strong></span>
-            <span>Risk: <span class="badge ${a.risk_status === 'ok' ? 'badge-green' : 'badge-red'}">${a.risk_status || '—'}</span></span>
-            <span>Strategies: <strong class="text-primary">${Array.isArray(a.strategies_enabled) && a.strategies_enabled[0] === 'all' ? 'All' : (a.strategies_enabled||[]).length}</strong></span>
+          <div class="acct-kpi-cell">
+            <div class="acct-kpi-label">Equity</div>
+            <div class="acct-kpi-val">${fmt.currency(a.equity, 'USD', true)}</div>
+          </div>
+          <div class="acct-kpi-cell">
+            <div class="acct-kpi-label">Today P&L</div>
+            <div class="acct-kpi-val ${todayPnl>=0?'pos':'neg'}">${todayPnl>=0?'+':''}${fmt.currency(todayPnl)}</div>
+          </div>
+          <div class="acct-kpi-cell">
+            <div class="acct-kpi-label">Overall P&L</div>
+            <div class="acct-kpi-val ${pnl>=0?'pos':'neg'}">${pnl>=0?'+':''}${fmt.currency(pnl)}</div>
+          </div>
+        </div>
+      </div>`;
+  }).join('') || `<div class="empty-state"><i data-lucide="wallet" width="32" height="32" style="opacity:.3"></i><div class="empty-title">No accounts configured</div><div class="empty-desc">Add a broker account to get started.</div></div>`;
+
+  // Store accounts for drawer
+  window._acctData = accounts;
+  if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function openAcctDetail(idx) {
+  const a = (window._acctData || [])[idx];
+  if (!a) return;
+  const fmt = DS.fmt;
+  const overlay = document.getElementById('acct-detail-overlay');
+  document.getElementById('acct-detail-name').textContent = a.name || `Account #${a.id}`;
+  document.getElementById('acct-detail-sub').textContent = `${a.server || 'MT5'} · ${a.currency || 'USD'} · Login: ${a.id || '—'}`;
+
+  const pnl = a.overall_pnl || a.profit || 0;
+  const todayPnl = a.today_pnl || 0;
+  const freeMargin = a.free_margin || (a.balance - (a.margin||0));
+  const marginPct = a.equity ? Math.round(((a.margin||0) / a.equity) * 100) : 0;
+  const drawdown = a.drawdown_pct || 0;
+  const wins = a.wins || 0, losses = a.losses || 0;
+  const totalTrades = wins + losses;
+  const wr = totalTrades ? Math.round(wins / totalTrades * 100) : 0;
+
+  document.getElementById('acct-detail-body').innerHTML = `
+    <div class="acct-stats-grid">
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="banknote" width="12" height="12"></i> Balance</div>
+        <div class="acct-stat-val">${fmt.currency(a.balance, 'USD', true)}</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="dollar-sign" width="12" height="12"></i> Equity</div>
+        <div class="acct-stat-val">${fmt.currency(a.equity, 'USD', true)}</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="shield" width="12" height="12"></i> Free Margin</div>
+        <div class="acct-stat-val">${fmt.currency(freeMargin, 'USD', true)}</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="gauge" width="12" height="12"></i> Margin Used</div>
+        <div class="acct-stat-val ${marginPct > 70 ? 'neg' : ''}">${marginPct}%</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="trending-up" width="12" height="12"></i> Today's P&L</div>
+        <div class="acct-stat-val ${todayPnl>=0?'pos':'neg'}">${todayPnl>=0?'+':''}${fmt.currency(todayPnl)}</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="bar-chart-2" width="12" height="12"></i> Overall P&L</div>
+        <div class="acct-stat-val ${pnl>=0?'pos':'neg'}">${pnl>=0?'+':''}${fmt.currency(pnl)}</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="trending-down" width="12" height="12"></i> Max Drawdown</div>
+        <div class="acct-stat-val ${drawdown>10?'neg':''}">${drawdown.toFixed(2)}%</div>
+      </div>
+      <div class="acct-stat-card">
+        <div class="acct-stat-label"><i data-lucide="layers" width="12" height="12"></i> Open Positions</div>
+        <div class="acct-stat-val">${a.open_positions || 0}</div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px">
+      <div class="panel-header"><div class="panel-title">Profitability</div></div>
+      <div class="panel-body">
+        <div style="display:flex;gap:24px;align-items:center">
+          <!-- Half-donut SVG -->
+          <svg width="120" height="70" viewBox="0 0 120 70">
+            ${_halfDonutSVG(wr)}
+          </svg>
+          <div style="flex:1">
+            <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+              <span style="color:var(--text-muted)">Win Rate</span>
+              <span style="font-weight:700;color:var(--text-primary)">${wr}%</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+              <span style="color:var(--text-muted)">Total Trades</span>
+              <span style="font-weight:700;color:var(--text-primary)">${totalTrades}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+              <span style="color:#10b981">Wins</span>
+              <span style="font-weight:700;color:#10b981">${wins}</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;padding:6px 0;font-size:12px">
+              <span style="color:#ef4444">Losses</span>
+              <span style="font-weight:700;color:#ef4444">${losses}</span>
+            </div>
           </div>
         </div>
       </div>
-    `;
-  }).join('') || '<div class="empty-state"><div class="empty-icon"><i data-lucide="wallet" width="24" height="24"></i></div><div class="empty-title">No accounts configured</div><div class="empty-desc">Add a broker account to get started.</div></div>';
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}" style="font-size:12px;padding:4px 12px">${a.connected ? 'Connected' : 'Offline'}</span>
+      <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Risk: ${a.risk_status || '—'}</span>
+      <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Strategies: ${Array.isArray(a.strategies_enabled) && a.strategies_enabled[0]==='all' ? 'All' : (a.strategies_enabled||[]).length}</span>
+    </div>
+  `;
+
+  overlay.classList.add('open');
+  if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function _halfDonutSVG(pct) {
+  const r = 50, cx = 60, cy = 65;
+  const arc = Math.min(99.9, pct);
+  const θ = (arc / 100) * Math.PI;
+  const sx = cx - r * Math.cos(0); const sy = cy - r * Math.sin(0);
+  const ex = cx - r * Math.cos(θ); const ey = cy - r * Math.sin(θ);
+  const large = arc > 50 ? 1 : 0;
+  // background arc (full semicircle)
+  const bgEx = cx + r; const bgSx = cx - r;
+  return `
+    <path d="M ${bgSx} ${cy} A ${r} ${r} 0 0 1 ${bgEx} ${cy}" fill="none" stroke="rgba(239,68,68,0.3)" stroke-width="12" stroke-linecap="round"/>
+    <path d="M ${cx - r * Math.cos(0)} ${cy - r * Math.sin(0)} A ${r} ${r} 0 ${large} 1 ${cx - r * Math.cos(θ)} ${cy - r * Math.sin(θ)}" fill="none" stroke="#10b981" stroke-width="12" stroke-linecap="round" transform="rotate(180 ${cx} ${cy})"/>
+    <text x="${cx}" y="${cy - 8}" text-anchor="middle" font-size="18" font-weight="700" fill="white" font-family="JetBrains Mono, monospace">${pct}%</text>
+  `;
+}
+
+function closeAcctDetail() {
+  document.getElementById('acct-detail-overlay').classList.remove('open');
 }
 
 // ── RISK ─────────────────────────────────────────────────────

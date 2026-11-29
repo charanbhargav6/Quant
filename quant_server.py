@@ -15,7 +15,7 @@ Run:  python quant_server.py [--profile <name>]
 Open: http://127.0.0.1:<PORT> (default 8765)
 """
 
-import os, sys, json, logging, threading, time, subprocess, queue
+import os, sys, re, json, logging, threading, time, subprocess, queue
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -42,7 +42,7 @@ logging.basicConfig(level=logging.WARNING)
 log = logging.getLogger("quant_server")
 
 app = Flask(__name__, static_folder=str(Path(__file__).parent), static_url_path="")
-CORS(app)
+CORS(app, origins=["http://127.0.0.1:8765", "http://localhost:8765", "http://127.0.0.1:8766"])  # Restricted: no wildcard
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
 # ── Singletons (lazy-loaded) ─────────────────────────────────────────────────
@@ -246,6 +246,163 @@ def dashboard_static(filename):
     return send_file(str(target))
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Strategy label & live trade history helpers
+# ─────────────────────────────────────────────────────────────────────────────
+
+_TP_SL_COMMENT_RE = re.compile(r"^\[?(tp|sl)\b", re.IGNORECASE)
+_CRAVE_GRADE_RE   = re.compile(r"^CRAVE(\s+(A\+|A|B|C|\?))?$", re.IGNORECASE)
+
+
+def _strategy_name_map() -> dict:
+    """Build {strategy_id: display_name} from STRATEGY_DEFS + candidate strategies."""
+    names = {}
+    try:
+        from core.strategy_registry import STRATEGY_DEFS
+        for s in STRATEGY_DEFS:
+            names[s["id"]] = s.get("name", s["id"])
+    except Exception:
+        pass
+    try:
+        cand_file = Path(__file__).parent / "State" / "strategy_candidates.json"
+        if cand_file.exists():
+            for c in json.loads(cand_file.read_text(encoding="utf-8")):
+                if c.get("id"):
+                    names[c["id"]] = c.get("name", c["id"])
+    except Exception:
+        pass
+    return names
+
+
+def _resolve_strategy_label(magic: int, opening_cmt: str, symbol: str = "") -> str:
+    """Resolve human-readable strategy name from magic + opening deal comment.
+
+    Never returns MT5 auto-generated close comments such as '[tp 1.09381]' or
+    '[sl 61112.59]'. Falls back to symbol -> STRATEGY_DEFS mapping for legacy
+    CRAVE orders whose comment only captured the grade (e.g. 'CRAVE A').
+    """
+    c_raw = (opening_cmt or "").strip()
+    c_low = c_raw.lower()
+
+    if magic == 0:
+        return "Manual"
+
+    names = _strategy_name_map()
+
+    # Comments formatted as '<strategy_id>|<grade>' or exact strategy ID
+    if c_raw and not _TP_SL_COMMENT_RE.match(c_raw):
+        head = c_raw.split("|", 1)[0].strip()
+        if head in names:
+            return names[head]
+
+    if magic in (999000, 999001, 123456):
+        if (
+            c_raw
+            and c_raw not in ("CRAVE close", "CRAVE Emergency Close")
+            and not _TP_SL_COMMENT_RE.match(c_raw)
+            and not _CRAVE_GRADE_RE.match(c_raw)
+        ):
+            return c_raw
+        # Legacy 'CRAVE A' / empty comment / auto TP-SL -> infer from symbol registry
+        if symbol:
+            try:
+                from core.strategy_registry import get_strategy_for_symbol
+                s = get_strategy_for_symbol(symbol)
+                if s and s.get("name"):
+                    return s["name"]
+            except Exception:
+                pass
+        return "Crave AI"
+
+    if "ema" in c_low:
+        return "EMA Pullback"
+    if "smc" in c_low or "liq" in c_low:
+        return "ICT / SMC Liquidity Sweep"
+    if c_raw and not _TP_SL_COMMENT_RE.match(c_raw):
+        return c_raw
+    return "Crave AI (legacy)"
+
+
+def _get_live_closed_trades(days: int = 30, mt5=None, db=None, balance: float = 0.0) -> list:
+    """Collect live closed trades across MT5 history and SQLite (deduplicated).
+
+    MT5 deal history is authoritative when connected; SQLite fills any older
+    non-paper live records not present in MT5's deal window.
+    """
+    since_iso = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
+    trades_out = []
+    seen_keys = set()
+
+    if mt5 and mt5.is_connected():
+        try:
+            for t in (mt5.get_closed_trades(days=days) or []):
+                ctime = str(t.get("close_time", ""))
+                if not ctime or ctime[:10] < since_iso:
+                    continue
+                profit = float(t.get("profit", 0) or 0)
+                pct = round((profit / balance) * 100, 4) if balance > 0 else 0.0
+                r_est = round(profit / (balance * 0.01), 3) if balance > 0 else 0.0
+                strat_id = _resolve_strategy_label(
+                    t.get("magic", 0), t.get("comment", ""), t.get("symbol", "")
+                )
+                key = (str(t.get("symbol", "")), ctime[:16])
+                seen_keys.add(key)
+                trades_out.append({
+                    "id":             t.get("ticket"),
+                    "symbol":         t.get("symbol", ""),
+                    "direction":      t.get("direction", ""),
+                    "volume":         float(t.get("volume", 0) or 0),
+                    "entry":          float(t.get("entry_price", 0) or 0),
+                    "exit":           float(t.get("exit_price", 0) or 0),
+                    "profit_dollars": round(profit, 2),
+                    "profit_pct":     round(pct, 2),
+                    "pnl_pct_exact":  pct,
+                    "r_multiple":     r_est,
+                    "strategy_id":    strat_id,
+                    "close_time":     ctime,
+                })
+        except Exception:
+            pass
+
+    if db:
+        try:
+            rows = db.query(
+                "SELECT trade_id, symbol, direction, lot_size, entry_price, exit_price, "
+                "pnl_pct, r_multiple, outcome, node, close_time "
+                "FROM trades WHERE is_paper=0 AND close_time IS NOT NULL AND close_time != '' "
+                "AND outcome != 'stale_force_close' AND date(close_time) >= ? "
+                "ORDER BY close_time DESC",
+                (since_iso,)
+            ) or []
+            for r in rows:
+                ctime = str(r.get("close_time", ""))
+                key = (str(r.get("symbol", "")), ctime[:16])
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                pnl_pct = float(r.get("pnl_pct") or 0)
+                dollars = round(pnl_pct * balance / 100, 2) if balance > 0 else 0.0
+                trades_out.append({
+                    "id":             r.get("trade_id"),
+                    "symbol":         r.get("symbol", ""),
+                    "direction":      r.get("direction", ""),
+                    "volume":         float(r.get("lot_size") or 0),
+                    "entry":          float(r.get("entry_price") or 0),
+                    "exit":           float(r.get("exit_price") or 0),
+                    "profit_dollars": dollars,
+                    "profit_pct":     round(pnl_pct, 2),
+                    "pnl_pct_exact":  pnl_pct,
+                    "r_multiple":     r.get("r_multiple"),
+                    "strategy_id":    _resolve_strategy_label(999000, r.get("node", ""), r.get("symbol", "")),
+                    "close_time":     ctime,
+                })
+        except Exception:
+            pass
+
+    trades_out.sort(key=lambda x: x["close_time"], reverse=True)
+    return trades_out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # /api/command_center
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -261,20 +418,20 @@ def api_command_center():
     ping_ms = int((time.time() - start_time) * 1000) if conn["mt5"] else 0
 
     equity   = mt5_info["equity"]  if mt5_info else 0.0
-    balance  = mt5_info["balance"] if mt5_info else 0.0
+    balance  = mt5_info["balance"] if mt5_info else float(os.environ.get("ACCOUNT_BALANCE", 10000))
     unreal   = mt5_info["profit"]  if mt5_info else 0.0
 
     live_pos = mt5.get_positions() if conn["mt5"] and mt5 else []
+    live_trades = _get_live_closed_trades(days=180, mt5=mt5 if conn["mt5"] else None, db=db, balance=balance)
 
-    # Today P&L from DB (realized)
-    today_real = 0.0
-    if db:
-        rows = db.query(
-            "SELECT pnl_pct FROM trades WHERE date(close_time)=date('now') AND is_paper=0 AND pnl_pct IS NOT NULL", ()
-        )
-        today_real = sum((r.get("pnl_pct", 0) or 0) * balance / 100 for r in rows)
-
-    today_pnl = today_real + unreal
+    # Today realized P&L (UTC date) from live MT5 / DB closed trades
+    today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    today_real = sum(
+        float(t.get("profit_dollars", 0) or 0)
+        for t in live_trades
+        if str(t.get("close_time", "")).startswith(today_iso)
+    )
+    today_pnl = round(today_real + unreal, 2)
 
     # Risk / streak alerts
     alerts = []
@@ -316,39 +473,24 @@ def api_command_center():
             "direction": p.get("direction", ""),
         })
 
-    # Performance summary from DB
+    # Performance summary from live MT5 + DB trades
     perf = {}
-    if db:
-        rows = db.query(
-            "SELECT r_multiple FROM trades WHERE r_multiple IS NOT NULL AND is_paper=0",
-            ()
-        )
-        if rows:
-            rv    = [r["r_multiple"] for r in rows]
-            wins  = sum(1 for x in rv if x > 0)
-            total = len(rv)
-            gp    = sum(x for x in rv if x > 0)
-            gl    = abs(sum(x for x in rv if x < 0))
-            perf  = {
-                "win_rate":      round(wins / total * 100, 1),
-                "profit_factor": round(gp / gl, 2) if gl > 0 else 99.0,
-                "expectancy_r":  round(sum(rv) / total, 3),
-                "total_trades":  total,
-            }
+    rv = [t["r_multiple"] for t in live_trades if t.get("r_multiple") is not None]
+    if rv:
+        wins  = sum(1 for x in rv if x > 0)
+        total = len(rv)
+        gp    = sum(x for x in rv if x > 0)
+        gl    = abs(sum(x for x in rv if x < 0))
+        perf  = {
+            "win_rate":      round(wins / total * 100, 1),
+            "profit_factor": round(gp / gl, 2) if gl > 0 else 99.0,
+            "expectancy_r":  round(sum(rv) / total, 3),
+            "total_trades":  total,
+        }
 
-    # Paper positions count from PositionTracker (paper mode)
-    paper_pos_count = 0
-    try:
-        from core.position_tracker import positions as _pt
-        paper_pos_count = sum(
-            1 for p in _pt.get_all()
-            if p.get("is_paper") or p.get("paper") or not conn["mt5"]
-        )
-    except Exception:
-        pass
-
-    # Actual trading mode from environment (not hardcoded)
-    trading_mode = os.environ.get("TRADING_MODE", "paper").lower()
+    # Actual trading mode from environment (paper disabled in live mode)
+    trading_mode = os.environ.get("TRADING_MODE", "live").lower()
+    live_strats  = sum(1 for s in STRATEGY_DEFS if s.get("live_ready"))
 
     # Bot running status — check if run_bot.py process is alive
     bot_running = False
@@ -368,11 +510,13 @@ def api_command_center():
     return jsonify({
         "connection":         conn,
         "equity":             equity,
-        "balance":            balance,
+        "balance":            mt5_info["balance"] if mt5_info else 0.0,
         "today_pnl":          today_pnl,
         "unrealized":         unreal,
         "open_positions":     len(live_pos),
-        "paper_positions":    paper_pos_count,
+        "paper_positions":    0,
+        "live_strategies":    live_strats,
+        "total_strategies":   len(STRATEGY_DEFS),
         "alerts":             alerts,
         "top_movers":         movers,
         "performance":        perf,
@@ -432,46 +576,27 @@ def api_portfolio():
                 # and let the UI calculate relative weights for the heatmap.
                 exposure_map[sym] = exposure_map.get(sym, 0) + vol
 
-    # Paper engine
-    try:
-        from core.paper_trading import get_paper_engine
-        pe  = get_paper_engine()
-        peq = pe.get_equity()
-        if peq > 0:
-            accounts.append({
-                "name":    "Paper Engine",
-                "id":      "PAPER",
-                "type":    "paper",
-                "balance": peq,
-                "equity":  peq,
-                "profit":  peq - float(os.environ.get("ACCOUNT_SIZE", "10000")),
-                "currency": "USD",
-            })
-    except Exception:
-        pass
-
-    # Use LIVE exposure for the Heatmap, not historical nonsense
+    # Use LIVE exposure for the Heatmap
     total_exposure_vol = sum(exposure_map.values())
     if total_exposure_vol > 0:
         exposure = [{"symbol": k, "pct": round((v / total_exposure_vol) * 100, 1)} for k, v in exposure_map.items()]
     else:
         exposure = [{"symbol": "No Open Risk", "pct": 100.0}]
 
-    # DB performance per account type
+    # Live DB stats
     db_stats = {}
     if db:
-        for is_paper in [0, 1]:
-            rows = db.query(
-                "SELECT r_multiple FROM trades WHERE is_paper=? AND r_multiple IS NOT NULL", (is_paper,)
-            )
-            if rows:
-                rv   = [r["r_multiple"] for r in rows]
-                wins = sum(1 for x in rv if x > 0)
-                total = len(rv)
-                db_stats["paper" if is_paper else "live"] = {
-                    "trades":    total,
-                    "win_rate":  round(wins / total * 100, 1),
-                }
+        rows = db.query(
+            "SELECT r_multiple FROM trades WHERE is_paper=0 AND r_multiple IS NOT NULL", ()
+        )
+        if rows:
+            rv   = [r["r_multiple"] for r in rows]
+            wins = sum(1 for x in rv if x > 0)
+            total = len(rv)
+            db_stats["live"] = {
+                "trades":    total,
+                "win_rate":  round(wins / total * 100, 1),
+            }
 
     return jsonify({
         "connection":    conn,
@@ -682,11 +807,21 @@ def api_strategies_create():
     except (TypeError, ValueError):
         max_positions = 3
 
+    adapter = str(data.get("adapter") or "").strip()
+    if adapter:
+        try:
+            from backtesting.pipeline.strategies import CANDIDATE_ADAPTERS
+            if adapter not in CANDIDATE_ADAPTERS:
+                return jsonify({"error": f"Unknown adapter '{adapter}'"}), 400
+        except Exception:
+            pass
+
     spec = {
         "id":               candidate_id,
         "name":             name,
         "idea":             idea,
-        "market":           str(data.get("market") or "forex"),
+        "adapter":          adapter or None,
+        "market":           str(data.get("market") or "auto"),
         "instruments":      instruments,
         "timeframe":        timeframe,
         "entry_conditions": str(data.get("entry_conditions") or ""),
@@ -852,96 +987,33 @@ def api_execution():
         n_total  = rows3[0]["n"] if rows3 else 1
         fill_stats["fill_rate"] = round(n_traded / n_total * 100, 1) if n_total > 0 else 0
 
-    # Fetch recent closed trades directly from MT5
-    closed_trades = []
-    if conn["mt5"] and mt5:
-        mt5_closed = mt5.get_closed_trades(days=30)
-        # Limit to 50
-        mt5_closed = mt5_closed[:50]
-        
-        # We need the account balance to calculate profit %
-        acc_info = mt5.get_account_info()
-        balance = acc_info["balance"] if acc_info and acc_info.get("balance") else 10000
-
-        for t in mt5_closed:
-            profit_pct = round((t["profit"] / balance) * 100, 2) if balance > 0 else 0
-            
-            c_raw = str(t.get("comment", ""))
-            c = c_raw.lower()
-            m = t.get("magic", 0)
-            s_id = "Unknown"
-            
-            if m == 0:
-                s_id = "Manual"
-            elif m == 999000:
-                # We directly injected the reason (Liquidity Sweep, FVG, etc.) into the comment
-                s_id = c_raw if c_raw else "Crave AI"
-            else:
-                # Fallback for old trades
-                if "ema" in c: s_id = "EMA Pullback"
-                elif "smc" in c or "liq" in c: s_id = "ICT / SMC Liquidity Sweep"
-                else: s_id = "Manual"
-            
-            closed_trades.append({
-                "id": t["ticket"],
-                "symbol": t["symbol"],
-                "direction": t["direction"],
-                "volume": t["volume"],
-                "entry": 0.0, # MT5 deals out don't naturally give entry without a join
-                "exit": t["exit_price"],
-                "profit_dollars": round(t["profit"], 2),
-                "profit_pct": profit_pct,
-                "strategy_id": s_id,
-                "close_time": t["close_time"].replace("T", " ")[:16]
-            })
+    # Fetch recent closed trades directly from MT5 (enriched with IN-deal strategy + entry)
+    acc_info = mt5.get_account_info() if (conn["mt5"] and mt5) else None
+    balance = acc_info["balance"] if acc_info and acc_info.get("balance") else 10000
+    raw_closed = _get_live_closed_trades(days=30, mt5=mt5 if conn["mt5"] else None, db=db, balance=balance)[:50]
+    closed_trades = [{
+        "id":             t["id"],
+        "symbol":         t["symbol"],
+        "direction":      t["direction"],
+        "volume":         t["volume"],
+        "entry":          t["entry"],
+        "exit":           t["exit"],
+        "profit_dollars": t["profit_dollars"],
+        "profit_pct":     t["profit_pct"],
+        "strategy_id":    t["strategy_id"],
+        "close_time":     str(t["close_time"]).replace("T", " ")[:16],
+    } for t in raw_closed]
 
     # Add strategy ID to open orders
     for o in orders:
-        c_raw = str(o.get("comment", ""))
-        c = c_raw.lower()
-        m = o.get("magic", 0)
-        s_id = "Unknown"
-        
-        if m == 0:
-            s_id = "Manual"
-        elif m == 999000:
-            s_id = c_raw if c_raw else "Crave AI"
-        else:
-            if "ema" in c: s_id = "EMA Pullback"
-            elif "smc" in c or "liq" in c: s_id = "ICT / SMC Liquidity Sweep"
-            else: s_id = "Manual"
-        o["strategy_id"] = s_id
-
-    # Paper positions from PositionTracker (FIX: previously absent from this endpoint)
-    paper_orders = []
-    try:
-        from core.position_tracker import positions as _pt
-        _paper_pos = _pt.get_all()
-        for _pp in _paper_pos:
-            paper_orders.append({
-                "id":           _pp.get("trade_id", "paper-unknown"),
-                "symbol":       _pp.get("symbol", ""),
-                "direction":    _pp.get("direction", ""),
-                "volume":       _pp.get("size", _pp.get("volume", 0)),
-                "entry":        _pp.get("entry_price", 0),
-                "current":      _pp.get("current_price", _pp.get("entry_price", 0)),
-                "sl":           _pp.get("stop_loss", 0),
-                "tp":           _pp.get("take_profit", 0),
-                "profit":       _pp.get("unrealized_pnl", 0),
-                "profit_dollars": round(_pp.get("unrealized_pnl", 0), 2),
-                "profit_pct":   0.0,
-                "open_time":    _pp.get("open_time", ""),
-                "comment":      _pp.get("reason", ""),
-                "strategy_id":  _pp.get("strategy_id", "Unknown"),
-                "source":       "paper",
-            })
-    except Exception:
-        pass
+        o["strategy_id"] = _resolve_strategy_label(
+            o.get("magic", 0), str(o.get("comment", "")), o.get("symbol", "")
+        )
 
     return jsonify({
         "connection":   conn,
         "orders":       orders,
-        "paper_orders": paper_orders,
+        "paper_orders": [],
         "closed_trades": closed_trades,
         "fill_stats":   fill_stats,
     })
@@ -1963,6 +2035,13 @@ def api_admin():
 
 @app.route("/api/admin/emergency_stop", methods=["POST"])
 def api_emergency_stop():
+    # Auth guard: require CRAVE_API_TOKEN if set in env
+    _api_token = os.environ.get("CRAVE_API_TOKEN", "")
+    if _api_token:
+        auth_header = request.headers.get("X-CRAVE-Token", "")
+        body_token  = (request.get_json(silent=True) or {}).get("token", "")
+        if auth_header != _api_token and body_token != _api_token:
+            return jsonify({"ok": False, "error": "Unauthorized"}), 401
     try:
         from core.streak_state import streak
         from core.events import emergency_stop_event
@@ -2455,7 +2534,7 @@ def _sse_data_loop():
         except Exception as e:
             log.debug(f"[SSE data loop] {e}")
 
-        _t.sleep(5)   # slow poll — heartbeat is decoupled
+        _t.sleep(1)   # 1 s poll — user confirmed 1s is acceptable (was 5s)
 
 
 threading.Thread(target=_sse_data_loop, daemon=True, name="sse-data").start()
@@ -2486,13 +2565,14 @@ def _sse_push_loop():
                 pass
 
             _sse_broadcast("heartbeat", {
-                "ts":          now,
-                "server_time": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
-                "mt5":         mt5_ok,
-                "binance":     False,
-                "zerodha":     False,
-                "ws_status":   ws_status,
-                "clients":     len(_sse_clients),
+                "ts":             now,
+                "server_time":    datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
+                "mt5":            mt5_ok,
+                "binance":        False,
+                "zerodha":        False,
+                "open_positions": len(s.get("positions", [])),
+                "ws_status":      ws_status,
+                "clients":        len(_sse_clients),
             })
 
             # ── Broker status flip (debounced — only on stable state change) ─
@@ -2675,51 +2755,61 @@ def api_stream():
 
 @app.route("/api/analytics/equity_curve")
 def api_equity_curve():
-    """Daily equity curve from closed trades. Uses real MT5 balance when
-    connected, falls back to ACCOUNT_BALANCE env var otherwise."""
+    """Daily equity curve from live MT5/DB closed trades. Walks from initial balance
+    up to real current MT5 balance so the endpoint always reflects actual growth."""
     days = int(request.args.get("days", 30))
     db   = get_db_agent()
-    if not db:
-        return jsonify({"data": [], "_note": "DB not connected"})
+    conn = check_conn()
+    mt5  = get_broker_agent()
 
-    try:
-        since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
-        rows  = db.query(
-            "SELECT date(close_time) as d, SUM(pnl_pct) as daily_pnl "
-            "FROM trades WHERE close_time IS NOT NULL AND close_time != '' "
-            "AND date(close_time) >= ? GROUP BY d ORDER BY d ASC",
-            (since,)
-        ) or []
-    except Exception as e:
-        return jsonify({"data": [], "_error": str(e)})
-
-    # ── Try to get real MT5 balance ──────────────────────────────────────────
     balance_source = "config"
     balance = float(os.environ.get("ACCOUNT_BALANCE", 10000))
     try:
-        mt5 = get_broker_agent()
-        if mt5 and mt5.is_connected():
+        if conn["mt5"] and mt5 and mt5.is_connected():
             info = mt5.get_account_info()
             if info and info.get("balance") and float(info["balance"]) > 0:
                 balance = float(info["balance"])
                 balance_source = "mt5"
     except Exception:
-        pass  # fall back silently to env var
+        pass
 
-    # Build cumulative curve
-    equity  = balance
-    curve   = []
-    for r in rows:
-        pnl_pct = float(r.get("daily_pnl") or 0)
-        equity  += equity * (pnl_pct / 100)
-        curve.append({"date": r["d"], "equity": round(equity, 2), "daily_pnl_pct": round(pnl_pct, 4)})
+    live_trades = _get_live_closed_trades(
+        days=days, mt5=mt5 if conn["mt5"] else None, db=db, balance=balance
+    )
+
+    from collections import defaultdict
+    day_dollars: dict = defaultdict(float)
+    for t in live_trades:
+        day_dollars[str(t["close_time"])[:10]] += float(t.get("profit_dollars", 0) or 0)
+
+    if day_dollars:
+        total_net = sum(day_dollars.values())
+        start_bal = round(balance - total_net, 2) if balance_source == "mt5" else balance
+        equity = start_bal
+        first_day = datetime.strptime(min(day_dollars), "%Y-%m-%d") - timedelta(days=1)
+        curve = [{"date": first_day.strftime("%Y-%m-%d"), "equity": start_bal, "daily_pnl_pct": 0.0}]
+        for d_str, d_usd in sorted(day_dollars.items()):
+            prev_eq = equity if equity > 0 else 1.0
+            equity = round(equity + d_usd, 2)
+            curve.append({
+                "date":          d_str,
+                "equity":        equity,
+                "daily_pnl":     round(d_usd, 2),
+                "daily_pnl_pct": round(d_usd / prev_eq * 100, 4),
+            })
+        if balance_source == "mt5":
+            balance_source = "mt5_live"
+    else:
+        start_bal = balance
+        equity = balance
+        curve = []
 
     return jsonify({
         "data":             curve,
         "days":             days,
-        "start_balance":    balance,
+        "start_balance":    start_bal,
         "end_equity":       round(equity, 2),
-        "total_return_pct": round((equity - balance) / balance * 100, 2) if balance else 0,
+        "total_return_pct": round((equity - start_bal) / start_bal * 100, 2) if start_bal else 0,
         "_source":          balance_source,
         "ts":               datetime.now(timezone.utc).isoformat(),
     })
@@ -2727,31 +2817,41 @@ def api_equity_curve():
 
 @app.route("/api/analytics/pnl_calendar")
 def api_pnl_calendar():
-    """Monthly P&L calendar. Each cell = one day's total pnl_pct."""
-    db = get_db_agent()
-    if not db:
-        return jsonify({"cells": [], "_note": "DB not connected"})
+    """Monthly P&L calendar. Each cell = one trading day's realised P&L ($ and %)."""
+    db   = get_db_agent()
+    conn = check_conn()
+    mt5  = get_broker_agent()
 
+    bal = float(os.environ.get("ACCOUNT_BALANCE", 10000))
     try:
-        # Last 90 days to cover ~3 months of calendar
-        since = (datetime.now(timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%d")
-        rows  = db.query(
-            "SELECT date(close_time) as d, SUM(pnl_pct) as daily_pnl, COUNT(*) as trades "
-            "FROM trades WHERE close_time IS NOT NULL AND close_time != '' "
-            "AND date(close_time) >= ? GROUP BY d ORDER BY d ASC",
-            (since,)
-        ) or []
-    except Exception as e:
-        return jsonify({"cells": [], "_error": str(e)})
+        if conn["mt5"] and mt5 and mt5.is_connected():
+            info = mt5.get_account_info() or {}
+            if info.get("balance") and float(info["balance"]) > 0:
+                bal = float(info["balance"])
+    except Exception:
+        pass
+
+    live_trades = _get_live_closed_trades(
+        days=90, mt5=mt5 if conn["mt5"] else None, db=db, balance=bal
+    )
+
+    from collections import defaultdict
+    day_data: dict = defaultdict(lambda: {"pnl": 0.0, "trades": 0})
+    for t in live_trades:
+        day = str(t["close_time"])[:10]
+        day_data[day]["pnl"]    += float(t.get("profit_dollars", 0) or 0)
+        day_data[day]["trades"] += 1
 
     cells = [
         {
-            "date":      r["d"],
-            "pnl":       round(float(r.get("daily_pnl") or 0), 4),
-            "trades":    int(r.get("trades") or 0),
-            "positive":  float(r.get("daily_pnl") or 0) > 0,
+            "date":        d,
+            "pnl":         round(v["pnl"], 2),
+            "pnl_dollars": round(v["pnl"], 2),
+            "pnl_pct":     round(v["pnl"] / bal * 100, 4) if bal > 0 else 0.0,
+            "trades":      v["trades"],
+            "positive":    v["pnl"] > 0,
         }
-        for r in rows
+        for d, v in sorted(day_data.items())
     ]
     return jsonify({
         "cells":    cells,

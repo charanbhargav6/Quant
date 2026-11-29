@@ -367,7 +367,7 @@ class MT5Agent:
             "sl":        sl,
             "tp":        tp,
             "deviation": 20,  # max slippage in points
-            "magic":     123456,
+            "magic":     999000,   # CRAVE magic — must match quant_server.py classifier
             "comment":   comment,
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
@@ -513,7 +513,7 @@ class MT5Agent:
             "position":  pos.ticket,
             "price":     price,
             "deviation": 20,
-            "magic":     123456,
+            "magic":     999000,   # CRAVE magic — must match quant_server.py classifier
             "comment":   "CRAVE close",
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
@@ -568,45 +568,75 @@ class MT5Agent:
         return result
 
     def get_closed_trades(self, days: int = 30) -> List[dict]:
-        """Get history of closed trades directly from MT5 deals."""
+        """Get history of closed trades directly from MT5 deals.
+
+        Enriches each OUT (closing) deal with the matching IN (opening) deal
+        so that entry_price and the original strategy comment are correct.
+        MT5 auto-sets the closing deal's comment to 'tp <price>' / 'sl <price>'
+        which is not the strategy name — the opening deal's comment holds the
+        real strategy/reason label.
+        """
         if not self.ensure_connected():
             return []
-            
+
         mt5 = self._mt5
         from datetime import timedelta
-        fro = datetime.now(timezone.utc) - timedelta(days=days)
-        to = datetime.now(timezone.utc) + timedelta(days=1)
-        
-        deals = mt5.history_deals_get(fro, to)
-        if deals is None:
+        to     = datetime.now(timezone.utc) + timedelta(days=1)
+        fro    = datetime.now(timezone.utc) - timedelta(days=days)
+        # Look back further for IN deals so positions held longer than `days`
+        # still recover their opening comment, entry price, and magic number.
+        fro_in = fro - timedelta(days=30)
+
+        out_deals = mt5.history_deals_get(fro, to)
+        in_deals  = mt5.history_deals_get(fro_in, to)
+        if out_deals is None:
             return []
-            
+
+        # Build a map of position_id → IN deal (entry==0) for fast lookup
+        in_map: dict = {}
+        for d in (in_deals or out_deals):
+            if d.entry == 0:  # IN deal (trade opened)
+                in_map[d.position_id] = d
+
         result = []
-        for d in deals:
-            # We look for OUT deals (entry == 1) which represent closed positions
-            if d.entry == 1:
-                crave_sym = REVERSE_SYMBOL_MAP.get(d.symbol, d.symbol)
-                # If an OUT deal is a BUY type, it means it closed a SHORT position.
-                trade_dir = "sell" if d.type == mt5.DEAL_TYPE_BUY else "buy"
-                
-                result.append({
-                    "ticket":      d.ticket,
-                    "position_id": d.position_id,
-                    "symbol":      crave_sym,
-                    "mt5_symbol":  d.symbol,
-                    "direction":   trade_dir,
-                    "volume":      d.volume,
-                    "entry_price": 0.0, # Without matching the IN deal, we just store 0
-                    "exit_price":  d.price,
-                    "profit":      d.profit,
-                    "commission":  d.commission,
-                    "fee":         d.fee,
-                    "swap":        d.swap,
-                    "close_time":  datetime.fromtimestamp(d.time, tz=timezone.utc).isoformat(),
-                    "magic":       d.magic,
-                    "comment":     d.comment
-                })
-                
+        for d in out_deals:
+            # We only want OUT deals (entry == 1) — these represent closed positions
+            if d.entry != 1:
+                continue
+
+            crave_sym = REVERSE_SYMBOL_MAP.get(d.symbol, d.symbol)
+            # OUT deal type tells us the *closing* side; the original direction is opposite
+            trade_dir = "sell" if d.type == mt5.DEAL_TYPE_BUY else "buy"
+
+            # Prefer the opening deal's comment & magic (strategy label set by CRAVE)
+            # over the closing deal's comment (auto-set by MT5 to "[tp ...]" / "[sl ...]")
+            in_deal = in_map.get(d.position_id)
+            opening_comment = in_deal.comment if in_deal else ""
+            entry_price     = in_deal.price   if in_deal else 0.0
+            opening_magic   = in_deal.magic   if in_deal else d.magic
+
+            result.append({
+                "ticket":           d.ticket,
+                "position_id":      d.position_id,
+                "symbol":           crave_sym,
+                "mt5_symbol":       d.symbol,
+                "direction":        trade_dir,
+                "volume":           d.volume,
+                "entry_price":      entry_price,
+                "exit_price":       d.price,
+                "profit":           d.profit,
+                "commission":       d.commission,
+                "fee":              d.fee,
+                "swap":             d.swap,
+                "open_time":        datetime.fromtimestamp(in_deal.time, tz=timezone.utc).isoformat() if in_deal else "",
+                "close_time":       datetime.fromtimestamp(d.time, tz=timezone.utc).isoformat(),
+                "magic":            opening_magic or d.magic,
+                # opening_comment = strategy label set at order placement
+                # close_comment   = MT5 auto text ("[tp 1.09381]", "[sl 61112.59]", "CRAVE close", etc.)
+                "comment":          opening_comment,
+                "close_comment":    d.comment,
+            })
+
         # Sort by latest first
         result.sort(key=lambda x: x["close_time"], reverse=True)
         return result

@@ -1,7 +1,7 @@
 """
 Pipeline runner. ALWAYS executed as its own process:
     python -m backtesting.pipeline.runner --job-id bt_...        (spawned by core/backtest_endpoints.py)
-    python -m backtesting.pipeline.runner --run --strategy trend_pa_gold --symbol XAUUSD=X --days 180   (CLI)
+    python -m backtesting.pipeline.runner --run --strategy trend_pa_forex --symbol EURUSD=X --days 180   (CLI)
 
 State machine
   Phase 0 data  -> Phase 1 backtest --(negative)--> Council + Telegram                         [status=negative]
@@ -83,18 +83,35 @@ def run_job(jid):
         st.snap["strategy_name"] = info["name"]; store.update_job(jid, strategy_name=info["name"], lineage_id=info.get("lineage_id", jid))
         job["strategy_name"] = info["name"]; job["lineage_id"] = info.get("lineage_id", jid)
 
+        # Date range: explicit start/end overrides days rolling window
+        from datetime import date as _date
+        _start_date = None; _end_date = None
+        if opts.get("start_date"):
+            try: _start_date = _date.fromisoformat(str(opts["start_date"]))
+            except ValueError: pass
+        if opts.get("end_date"):
+            try: _end_date = _date.fromisoformat(str(opts["end_date"]))
+            except ValueError: pass
+        if _start_date and _end_date:
+            days = (_end_date - _start_date).days
+
+        # Timeframe: map label → bar_minutes
+        tf_label = opts.get("timeframe", "15m")
+        bar_minutes = S.BAR_MINUTES_MAP.get(tf_label, S.BAR_MINUTES)
+
         # ── Phase 0 · data ────────────────────────────────────────────────
         st.phase_start("data", "connecting to MT5")
         dsum = {"mt5_used": False}
         if not opts.get("cache_only"):
             try:
                 dsum = dl.download(symbol, days, mode=opts.get("data_mode", "ticks"), cancel=cancel,
+                                   end=_end_date,
                                    progress=lambda **k: (st.phase_progress("data", (k.get("done", 0) / max(1, k.get("total", 1))) * 0.9,
                                                                            k.get("message", ""), day=k.get("day"), ticks=k.get("ticks")),
                                                          st.set_live(download_day=k.get("day"))))
             except dl.MT5Unavailable as ex:
                 st.log(f"MT5 not available ({ex}) - using cached data if present", "warn"); dsum = {"mt5_used": False, "warning": str(ex)}
-        bars, q, meta = ds.load_bars(symbol, days)
+        bars, q, meta = ds.load_bars(symbol, days, end=_end_date, start=_start_date, bar_minutes=bar_minutes)
         st.phase_progress("data", 0.93, "quality checks")
         if not q.get("ok"):
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
@@ -152,7 +169,7 @@ def run_job(jid):
                       detail={"params": se.get("params", []), "regimes": se.get("regimes", [])})
         stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
         failed = [k for k, v in stat.items() if v == "FAIL"]; inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
-        if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Eligible for PAPER trading review - this does not change live_ready."
+        if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
         elif failed: verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
         else: verdict, text = "INCONCLUSIVE", "Not enough data to judge: " + ", ".join(inc)
         summary.update(mc_p_neg=mc.get("metrics", {}).get("iid", {}).get("p_expectancy_le_0"),

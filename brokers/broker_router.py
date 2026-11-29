@@ -311,10 +311,13 @@ class BrokerRouter:
                 # as a known simplification, not something this phase changes.
                 lot_size = agent.calculate_lot_size(symbol, eq_value, risk_pct, 0)
 
+                _sid = validated.get("strategy_id") or "CRAVE"
+                _grd = validated.get("grade", "?")
+                _cmt = f"{_sid}|{_grd}"[:31]
                 ticket = agent.place_order(
                     crave_symbol=symbol, direction=direction,
                     lot_size=lot_size, sl=sl, tp=tp,
-                    comment=f"CRAVE {validated.get('grade', '?')}",
+                    comment=_cmt,
                     order_type=validated.get("order_type", "market"),
                     limit_price=validated.get("limit_price"),
                     post_only=validated.get("post_only", False),
@@ -622,13 +625,16 @@ class BrokerRouter:
                     sl=sl,
                 )
 
+                _sid = validated.get("strategy_id") or "CRAVE"
+                _grd = validated.get("grade", "?")
+                _cmt = f"{_sid}|{_grd}"[:31]
                 result = agent.place_order(
                     crave_symbol=symbol,
                     direction=direction,
                     lot_size=lot_size,
                     sl=sl,
                     tp=tp,
-                    comment=f"CRAVE {validated.get('grade', '?')}",
+                    comment=_cmt,
                 )
 
                 if result.get("status") == "filled":

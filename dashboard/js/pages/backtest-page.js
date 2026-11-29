@@ -24,6 +24,8 @@
   const isRunning = j => j && (j.status === 'running' || j.status === 'queued');
 
   /* ---------- static launch panel (rendered once so inputs keep focus) ---------- */
+  function _isoToday() { return new Date().toISOString().slice(0, 10); }
+  function _isoOffset(days) { const d = new Date(); d.setDate(d.getDate() - days); return d.toISOString().slice(0, 10); }
   function shell() {
     st.root.innerHTML = `<div class="bt-root">
       <div id="bt-banner"></div>
@@ -31,16 +33,37 @@
         <div class="panel-subtitle">Real MT5 ticks &amp; spread → backtest → (if profitable) Monte Carlo → walk-forward → sensitivity</div></div></div>
         <div class="panel-body"><div class="bt-launch">
           <div class="bt-field"><label>Strategy</label><select id="bt-strat"></select></div>
-          <div class="bt-field"><label>Symbol</label><input id="bt-sym" placeholder="auto"></div>
-          <div class="bt-field"><label>Days</label><input id="bt-days" type="number" min="30" max="730" value="180"></div>
-          <div class="bt-field"><label>Data</label><select id="bt-mode"><option value="ticks">Real ticks</option><option value="m1">M1 bars (faster)</option></select></div>
+          <div class="bt-field"><label>Symbol</label><select id="bt-sym"></select></div>
+          <div class="bt-field"><label>Timeframe</label><select id="bt-tf">
+            <option value="1m">1 min</option>
+            <option value="5m">5 min</option>
+            <option value="15m" selected>15 min (default)</option>
+            <option value="30m">30 min</option>
+            <option value="1h">1 hour</option>
+            <option value="4h">4 hour</option>
+            <option value="1d">1 day</option>
+            <option value="1w">1 week</option>
+          </select></div>
+          <div class="bt-field"><label>From</label><input id="bt-from" type="date" value="${_isoOffset(180)}" max="${_isoToday()}"></div>
+          <div class="bt-field"><label>To</label><input id="bt-to" type="date" value="${_isoToday()}" max="${_isoToday()}"></div>
+          <div class="bt-field"><label>Data</label><select id="bt-mode"><option value="ticks">Real ticks (deep history)</option><option value="m1">M1 bars (fast, shorter range)</option></select></div>
           <button class="bt-btn" id="bt-run">Run backtest</button></div>
           <div class="bt-hint" id="bt-hint"></div></div></div>
       <div id="bt-active"></div>
       <div class="panel"><div class="panel-header"><div><div class="panel-title">Last 15 backtests</div>
         <div class="panel-subtitle">Click a row to inspect its phases</div></div></div><div class="panel-body-flush bt-scroll" id="bt-history"></div></div></div>`;
     st.root.querySelector('#bt-run').onclick = run;
-    st.root.querySelector('#bt-strat').onchange = e => { const s = (st.caps.strategies || []).find(x => x.ref === e.target.value); if (s) st.root.querySelector('#bt-sym').value = s.symbol || ''; hint(); };
+    st.root.querySelector('#bt-strat').onchange = e => {
+      const s = (st.caps.strategies || []).find(x => x.ref === e.target.value);
+      if (s && s.symbol) {
+        const symSel = st.root.querySelector('#bt-sym');
+        const allSyms = (st.caps && st.caps.all_symbols) || [];
+        symSel.value = allSyms.includes(s.symbol) ? s.symbol : '';
+      }
+      hint();
+    };
+    st.root.querySelector('#bt-from').onchange = () => hint();
+    st.root.querySelector('#bt-to').onchange = () => hint();
   }
   function hint() {
     const s = (st.caps && st.caps.strategies || []).find(x => x.ref === st.root.querySelector('#bt-strat').value); const el = st.root.querySelector('#bt-hint'); if (!el) return;
@@ -55,8 +78,23 @@
     const opt = s => `<option value="${esc(s.ref)}" ${s.backtestable ? '' : 'disabled'}>${esc(s.name)}${s.backtestable ? '' : ' (no adapter)'}</option>`;
     sel.innerHTML = `<optgroup label="Registered strategies">${g.registry.map(opt).join('')}</optgroup>` +
       (g.candidate.length ? `<optgroup label="Generated candidates">${g.candidate.map(opt).join('')}</optgroup>` : '');
-    const first = (st.caps.strategies || []).find(s => s.backtestable); if (first) { sel.value = first.ref; st.root.querySelector('#bt-sym').value = first.symbol || ''; }
-    st.root.querySelector('#bt-days').value = st.caps.defaults.days; hint();
+    const first = (st.caps.strategies || []).find(s => s.backtestable);
+    // Symbol dropdown — all known symbols, group by type
+    const symSel = st.root.querySelector('#bt-sym');
+    const allSyms = st.caps.all_symbols || [];
+    const groups = { 'Forex': [], 'Gold / Silver': [], 'Crypto': [], 'Other': [] };
+    allSyms.forEach(s => {
+      if (/^(EUR|GBP|USD|AUD|NZD|CAD|CHF|JPY|NOK|SEK|DKK)/.test(s) && s.includes('=X')) groups['Forex'].push(s);
+      else if (/XAU|XAG|GC=F|SI=F|GOLD|SILVER/.test(s)) groups['Gold / Silver'].push(s);
+      else if (/BTC|ETH|SOL|XRP|ADA|USDT/.test(s)) groups['Crypto'].push(s);
+      else groups['Other'].push(s);
+    });
+    symSel.innerHTML = `<option value="">auto (from strategy)</option>` +
+      Object.entries(groups).filter(([,v]) => v.length).map(([label, syms]) =>
+        `<optgroup label="${esc(label)}">${syms.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('')}</optgroup>`
+      ).join('');
+    if (first) { sel.value = first.ref; const defSym = first.symbol || ''; symSel.value = allSyms.includes(defSym) ? defSym : ''; }
+    hint();
   }
 
   /* ---------- active job ---------- */
@@ -79,7 +117,7 @@
     const m = p.metrics || {};
     if (key === 'data' && m.quality) { const q = m.quality, d = m.download || {};
       h += `<div class="bt-note">${esc(q.bars)} bars · coverage ${num(q.coverage * 100, 1)}% · volume = <b>${esc(q.volume_kind)}</b>${q.volume_kind === 'tick_count' ? ' (tick count, not traded volume)' : ''} · ticks downloaded ${esc(d.ticks_total || 0)} · from ticks ${esc(d.from_ticks || 0)} / M1 fallback ${esc(d.from_m1 || 0)} days · suspicious gaps ${esc(q.suspicious_gaps)}</div>`; }
-    if (key === 'backtest' && p.detail) h += `<div class="bt-note">Signals filtered: ${Object.entries(p.detail.skipped || {}).filter(e => e[1]).map(e => esc(e[0]) + ' ' + esc(e[1])).join(' · ') || 'none'}</div>`;
+    // backtest skipped signal detail shown inline in activeHTML — no duplicate here
     if (key === 'wfo' && p.detail && p.detail.windows) h += `<div class="bt-scroll"><table class="bt-t"><thead><tr><th>#</th><th>In-sample from</th><th>OOS</th><th class="r">IS R</th><th class="r">OOS R</th><th class="r">OOS trades</th><th class="r">OOS default-params R</th><th class="r">params changed</th></tr></thead><tbody>` +
       p.detail.windows.map(w => `<tr><td>${esc(w.window)}</td><td>${esc(w.is_start)}</td><td>${esc(w.oos_start)} → ${esc(w.oos_end)}</td><td class="r">${sgn(w.is_exp, 3)}</td><td class="r">${sgn(w.oos_exp, 3)}</td><td class="r">${esc(w.oos_trades)}</td><td class="r">${sgn(w.oos_default_exp, 3)}</td><td class="r">${Object.keys(w.chosen || {}).length}</td></tr>`).join('') + `</tbody></table></div>` +
       (m.selection_note ? `<div class="bt-note">${esc(m.selection_note)}</div>` : '');
@@ -102,15 +140,44 @@
     const vcls = j.verdict === 'ROBUST' ? 'ok' : (['NEGATIVE', 'ERROR', 'NO_DATA', 'LOOKAHEAD_DETECTED'].includes(j.verdict) || (j.verdict || '').startsWith('FAILED')) ? 'bad' : 'mid';
     const cn = j.council || {};
     const verdict = j.verdict ? `<div class="bt-verdict ${vcls}"><b>${esc(j.verdict)}</b><span>${esc(j.verdict_detail || '')}</span>${cn.status && cn.status !== 'not_needed' ? `<span class="bt-pill ${cn.status === 'received' ? 'pass' : 'pending'}">council: ${esc(cn.status)}</span>` : ''}</div>` +
-      (cn.summary ? `<div class="bt-note"><b>Council:</b> ${esc(cn.summary)}</div>` : '') : '';
-    const tiles = [['Trades', live.trades != null ? live.trades : m.trades, 0, false], ['Net R', live.cum_r != null ? live.cum_r : m.total_r, 2, true], ['Expectancy R', m.expectancy_r, 3, true], ['Profit factor', m.profit_factor, 2, false], ['Max DD %', m.max_dd_pct, 2, false], ['Return %', m.return_pct, 2, true]]
-      .map(t => `<div class="bt-tile"><div class="l">${t[0]}</div><div class="v">${t[3] ? sgn(t[1], t[2]) : num(t[1], t[2])}</div></div>`).join('');
+      (cn.summary ? `<div class="bt-note"><b>Council:</b> ${esc(cn.summary)}</div>` : '') +
+      (j.verdict === 'ROBUST' ? `<button class="bt-btn" id="bt-promote" style="margin-top:6px">➕ Add symbol to strategy</button>` : '') : '';
+    const tiles = [
+      ['Trades', live.trades != null ? live.trades : m.trades, 0, false],
+      ['Net R', live.cum_r != null ? live.cum_r : m.total_r, 2, true],
+      ['Expectancy R', m.expectancy_r, 3, true],
+      ['Profit factor', m.profit_factor, 2, false],
+      ['Max DD %', m.max_dd_pct, 2, false],
+      ['Return %', m.return_pct, 2, true]
+    ].map(t => `<div class="bt-tile"><div class="l">${t[0]}</div><div class="v">${t[3] ? sgn(t[1], t[2]) : num(t[1], t[2])}</div></div>`).join('');
+    // Extended trade stats only when backtest has completed
+    const wins = m.trades && m.win_rate != null ? Math.round(m.trades * m.win_rate / 100) : null;
+    const losses = wins != null ? m.trades - wins : null;
+    const riskPct = (st.caps && st.caps.defaults && st.caps.defaults.risk_per_trade) ? (st.caps.defaults.risk_per_trade * 100).toFixed(1) : '1.0';
+    const extStats = m.trades ? `<div class="bt-note" style="margin-top:8px">
+      <b>Trade breakdown</b> &nbsp;·&nbsp;
+      Win rate <b>${num(m.win_rate, 1)}%</b> &nbsp;·&nbsp;
+      <span class="pos">Wins: ${esc(wins)}</span> &nbsp;/&nbsp; <span class="neg">Losses: ${esc(losses)}</span> &nbsp;·&nbsp;
+      Avg win <b>${sgn(m.avg_win_r, 2)}R</b> &nbsp;·&nbsp; Avg loss <b>${sgn(m.avg_loss_r, 2)}R</b> &nbsp;·&nbsp;
+      Longest losing streak <b>${esc(m.longest_losing_streak)}</b> &nbsp;·&nbsp;
+      Sharpe <b>${num(m.sharpe, 2)}</b> &nbsp;·&nbsp; T-stat <b>${num(m.t_stat, 2)}</b>
+    </div>
+    <div class="bt-note" style="margin-top:4px">
+      <b>Costs (exchange friction)</b> &nbsp;·&nbsp;
+      Avg spread cost per trade <b>${num(m.avg_cost_r, 4)}R</b> &nbsp;·&nbsp;
+      Gross expectancy <b>${sgn(m.expectancy_gross_r, 3)}R</b> &nbsp;·&nbsp;
+      Net expectancy <b>${sgn(m.expectancy_r, 3)}R</b> &nbsp;·&nbsp;
+      Friction drag <b>${num((m.expectancy_gross_r - m.expectancy_r) / (m.expectancy_gross_r || 1) * 100, 1)}%</b> &nbsp;·&nbsp;
+      Risk/trade <b>${esc(riskPct)}%</b> of capital
+    </div>` : '';
+    const diagSection = (ph.backtest || {}).detail ? `<div class="bt-note">Signals filtered: ${Object.entries(((ph.backtest || {}).detail || {}).skipped || {}).filter(e => e[1]).map(e => esc(e[0]) + ' ' + esc(e[1])).join(' · ') || 'none'}</div>` : '';
     return `<div class="panel"><div class="panel-body"><div class="bt-head"><div><div class="bt-title">${esc(j.strategy_name)} ${pill(j.status)}</div>
       <div class="bt-sub">${esc(j.symbol)} · ${esc(j.days)}d · ${esc(j.job_id)}</div></div>
       <div class="bt-overall"><div class="bt-bar"><i style="width:${num(j.overall_progress, 0)}%"></i></div><div class="bt-note">${num(j.overall_progress, 0)}% complete${j.current_phase ? ' · ' + esc(j.current_phase.replace('_', ' ')) : ''}</div></div>
       ${isRunning(j) ? '<button class="bt-btn danger" id="bt-cancel">Cancel</button>' : ''}</div>
       <div class="bt-steps" style="margin-top:12px">${steps}</div>
       <div class="bt-tiles" style="margin-top:12px">${tiles}</div>
+      ${extStats}${diagSection}
       <div class="bt-two" style="margin-top:12px"><div class="bt-chart">${equitySVG(live.equity || m.equity)}</div>
         <div><div class="bt-log">${(j.log || []).slice(-8).map(l => `<div class="${esc(l.level)}">${esc((l.t || '').slice(11, 19))} ${esc(l.msg)}</div>`).join('') || '<div>waiting…</div>'}</div></div></div>
       <div style="margin-top:12px">${verdict}</div><div style="margin-top:10px">${phaseDetail(j, cur)}</div>
@@ -133,6 +200,7 @@
       const a = st.root.querySelector('#bt-active'); a.innerHTML = activeHTML();
       a.querySelectorAll('.bt-step').forEach(e => e.onclick = () => { st.sel = e.dataset.ph; render(); });
       const c = a.querySelector('#bt-cancel'); if (c) c.onclick = cancel;
+      const p = a.querySelector('#bt-promote'); if (p) p.onclick = promoteSymbol;
       const h = st.root.querySelector('#bt-history'); h.innerHTML = historyHTML();
       h.querySelectorAll('tr.clk').forEach(r => r.onclick = () => { st.sel = null; open(r.dataset.id); });
     });
@@ -156,11 +224,32 @@
   async function run() {
     const q = s => st.root.querySelector(s), btn = q('#bt-run'); btn.disabled = true;
     try {
-      const r = await api('/api/backtests/run', { method: 'POST', body: JSON.stringify({ strategy_ref: q('#bt-strat').value, symbol: q('#bt-sym').value.trim() || null, days: +q('#bt-days').value, data_mode: q('#bt-mode').value }) });
+      const fromVal = q('#bt-from').value, toVal = q('#bt-to').value;
+      const fromD = fromVal ? new Date(fromVal) : null, toD = toVal ? new Date(toVal) : new Date();
+      const days = fromD ? Math.round((toD - fromD) / 86400000) : 180;
+      const body = {
+        strategy_ref: q('#bt-strat').value,
+        symbol: q('#bt-sym').value.trim() || null,
+        days: days,
+        timeframe: q('#bt-tf').value,
+        data_mode: q('#bt-mode').value,
+        start_date: fromVal || null,
+        end_date: toVal || null
+      };
+      const r = await api('/api/backtests/run', { method: 'POST', body: JSON.stringify(body) });
       st.err = null; st.sel = null; await loadHistory(); await open(r.job_id);
     } catch (e) { st.err = 'Could not start: ' + e.message; render(); } finally { btn.disabled = false; }
   }
   async function cancel() { if (st.job) { try { await api('/api/backtests/' + encodeURIComponent(st.job.job_id) + '/cancel', { method: 'POST' }); } catch (e) { st.err = e.message; render(); } } }
+  async function promoteSymbol() {
+    if (!st.job) return;
+    try {
+      const r = await api('/api/backtests/' + encodeURIComponent(st.job.job_id) + '/promote_symbol', { method: 'POST' });
+      st.err = null;
+      alert(r.note || (r.already_present ? 'Symbol already in strategy instruments.' : 'Promotion suggestion saved. Set live_ready=True in strategy_registry.py to activate.'));
+      render();
+    } catch (e) { st.err = 'Promote failed: ' + e.message; render(); }
+  }
   async function mount(el) {
     st.root = el; st.mounted = true; shell(); render();
     try { st.caps = await api('/api/backtests/capabilities'); fillCaps(); } catch (e) { st.err = `Backtest API unreachable (${e.message}).`; render(); }

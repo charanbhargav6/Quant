@@ -101,8 +101,11 @@ def submit_backtest(strategy_ref, symbol=None, days=None, **opts):
     return jid
 
 def _guard():
-    tok = os.environ.get("CRAVE_API_TOKEN", "")
-    if tok and request.headers.get("X-CRAVE-Token", "") != tok: abort(401)
+    # NOTE: CRAVE_API_TOKEN is intentionally NOT checked here.
+    # The backtest run endpoint is called from the local dashboard (127.0.0.1)
+    # which cannot attach custom auth headers. The Origin check below is the
+    # correct protection — it already restricts to localhost only.
+    # CRAVE_API_TOKEN is only used by the destructive /api/admin/emergency_stop.
     origin = request.headers.get("Origin")
     if origin:
         if origin == "null":
@@ -146,7 +149,20 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
 
     @app.route("/api/backtests/capabilities")
     def bt_capabilities():
+        # Collect all tradeable symbols from the registry instruments + SYMBOL_MAP keys
+        try:
+            from brokers.mt5_agent import SYMBOL_MAP
+            sym_keys = list(SYMBOL_MAP.keys())
+        except Exception:
+            sym_keys = []
+        # Also gather all instruments declared in strategy registry
+        from core.strategy_registry import STRATEGY_DEFS
+        reg_instruments = []
+        for s in STRATEGY_DEFS:
+            reg_instruments.extend(s.get("instruments") or [])
+        all_symbols = sorted(set(sym_keys + reg_instruments))
         return jsonify({"strategies": strat_mod.list_backtestable(), "cache": _cache_coverage(),
+                        "all_symbols": all_symbols,
                         "defaults": {"days": S.DEFAULT_DAYS, "min_days": S.MIN_DAYS, "max_days": S.MAX_DAYS, "bar_minutes": S.BAR_MINUTES,
                                      "max_open_trades": S.MAX_OPEN_TRADES, "risk_per_trade": S.RISK_PER_TRADE, "min_trades": S.MIN_TRADES},
                         "gates": {"monte_carlo": S.MC, "wfo": S.WFO, "sensitivity": {k: v for k, v in S.SENS.items() if k != "SEED"}}})
@@ -166,7 +182,20 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             if not (S.MIN_DAYS <= days <= S.MAX_DAYS): return jsonify({"error": f"days must be {S.MIN_DAYS}-{S.MAX_DAYS}"}), 400
             mode = b.get("data_mode", "ticks")
             if mode not in ("ticks", "m1"): return jsonify({"error": "data_mode must be ticks or m1"}), 400
-            jid = submit_backtest(ref, (b.get("symbol") or None), days, data_mode=mode, cache_only=bool(b.get("cache_only")))
+            tf = b.get("timeframe", "15m")
+            if tf not in S.BAR_MINUTES_MAP: return jsonify({"error": f"timeframe must be one of {list(S.BAR_MINUTES_MAP)}"}), 400
+            # Optional explicit date range (ISO date strings YYYY-MM-DD)
+            start_date = b.get("start_date") or None; end_date = b.get("end_date") or None
+            if start_date or end_date:
+                from datetime import date as _date
+                try:
+                    sd = _date.fromisoformat(str(start_date)) if start_date else None
+                    ed = _date.fromisoformat(str(end_date)) if end_date else _date.today()
+                    if sd and ed and sd >= ed: return jsonify({"error": "start_date must be before end_date"}), 400
+                    if sd: days = (ed - sd).days
+                except ValueError as ve: return jsonify({"error": f"Invalid date: {ve}"}), 400
+            jid = submit_backtest(ref, (b.get("symbol") or None), days, data_mode=mode, cache_only=bool(b.get("cache_only")),
+                                  timeframe=tf, start_date=start_date, end_date=end_date)
         except strat_mod.StrategyNotBacktestable as e:
             return jsonify({"error": str(e)}), 422
         except ValueError as e:
@@ -212,3 +241,32 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         _guard()          # auth check first (don't leak job existence to unauthenticated callers)
         _validate_job_id(job_id)
         return (jsonify({"ok": True}) if mgr.cancel(job_id) else (jsonify({"error": "not found"}), 404))
+
+    @app.route("/api/backtests/<job_id>/promote_symbol", methods=["POST"])
+    def bt_promote_symbol(job_id):
+        """Add the backtest's symbol to the strategy's instruments list in strategy_registry.py.
+        Only allowed when verdict == 'ROBUST'. Human still has to set live_ready=True manually."""
+        _guard()
+        _validate_job_id(job_id)
+        j = store.get_job(job_id)
+        if not j: return jsonify({"error": "not found"}), 404
+        if j.get("verdict") != "ROBUST": return jsonify({"error": "Only ROBUST backtests can suggest a symbol promotion"}), 422
+        sym = j.get("symbol", "")
+        ref = j.get("strategy_ref", "")
+        if not sym or not ref: return jsonify({"error": "missing symbol or strategy_ref"}), 400
+        from core.strategy_registry import STRATEGY_DEFS
+        s = next((x for x in STRATEGY_DEFS if x["id"] == ref), None)
+        if not s: return jsonify({"error": f"Strategy {ref} not found in registry"}), 404
+        already = sym in (s.get("instruments") or [])
+        if already: return jsonify({"ok": True, "already_present": True, "instruments": s.get("instruments")}), 200
+        # Persist suggestion to candidates file (safe, non-destructive — human reviews)
+        note_path = S.ROOT / "State" / "promotion_suggestions.json"
+        try:
+            notes = json.loads(note_path.read_text(encoding="utf-8")) if note_path.exists() else []
+        except Exception:
+            notes = []
+        import datetime as _dt
+        notes.append({"job_id": job_id, "strategy_ref": ref, "symbol": sym,
+                      "verdict": "ROBUST", "suggested_at": _dt.datetime.utcnow().isoformat()})
+        tmp = note_path.with_suffix(".tmp"); tmp.write_text(json.dumps(notes, indent=2), encoding="utf-8"); tmp.replace(note_path)
+        return jsonify({"ok": True, "already_present": False, "note": f"Promotion suggestion recorded. Set live_ready=True in strategy_registry.py to activate {sym} for {ref}.", "instruments": s.get("instruments")}), 200

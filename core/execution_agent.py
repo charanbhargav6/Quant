@@ -209,6 +209,9 @@ class ExecutionAgent:
                 if not mt5.initialize():
                     return {"status": "failed", "reason": "MT5 not running"}
 
+                _sid = validated.get("strategy_id") or validated.get("reason") or "Crave AI"
+                _grd = validated.get("grade", "")
+                _cmt = (f"{_sid}|{_grd}" if _grd and _sid != "Crave AI" else _sid)[:31]
                 action  = mt5.ORDER_TYPE_BUY if direction in ('buy', 'long') else mt5.ORDER_TYPE_SELL
                 request = {
                     "action":       mt5.TRADE_ACTION_DEAL,
@@ -220,7 +223,7 @@ class ExecutionAgent:
                     "tp":           round(tp2_price, 5),
                     "deviation":    20,
                     "magic":        999000,
-                    "comment":      validated.get("reason", "Crave AI")[:31],
+                    "comment":      _cmt,
                     "type_time":    mt5.ORDER_TIME_GTC,
                     "type_filling": mt5.ORDER_FILLING_IOC,
                 }

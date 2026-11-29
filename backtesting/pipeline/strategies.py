@@ -223,11 +223,8 @@ for _k in ("hybrid", "structure", "orderflow"):
 
 # ═════════════════════════════════════════════════════════════════════════════
 REGISTRY_MAP = {                       # strategy_registry id -> (kind, key)
-    "orderflow_btc": ("legacy", "orderflow"), "structure_silver": ("legacy", "structure"),
-    "trend_pa_gold": ("native", "trend_pa"), "trend_pa_forex": ("native", "trend_pa"),
-    "trend_pa_forex_gbp": ("native", "trend_pa"), "trend_pa_forex_jpy": ("native", "trend_pa"),
-    "trend_pa_forex_aud": ("native", "trend_pa"), "trend_pa_forex_untested": ("native", "trend_pa"),
-    "volatility_breakout_xau": ("native", "vol_breakout"),
+    "orderflow_btc":  ("legacy", "orderflow"),
+    "trend_pa_forex": ("native", "trend_pa"),
 }
 CANDIDATE_ADAPTERS = {"trend_pa", "vol_breakout", "hybrid", "structure", "orderflow"}
 
@@ -285,7 +282,7 @@ def resolve(ref: str, symbol: str = None):
         sym = symbol or default_symbol(sdef)
         return build(kind, key, sym), {"name": sdef.get("name", ref), "symbol": sym, "kind": "registry", "lineage_id": ref,
                                        "live_ready_flag": sdef.get("live_ready")}
-    raise StrategyNotBacktestable(f"strategy '{ref}' has no backtest adapter yet (mean_reversion_ranging needs one).")
+    raise StrategyNotBacktestable(f"strategy '{ref}' has no backtest adapter configured.")
 
 def list_backtestable():
     out = []

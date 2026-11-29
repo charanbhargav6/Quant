@@ -288,6 +288,8 @@ class TradingLoop:
             
             open_pos = positions.get_all()
             for pos in open_pos:
+                if self._reconcile_mt5_closed(pos):
+                    continue
                 trade_id = pos["trade_id"]
                 symbol = pos["symbol"]
                 direction = pos["direction"]
@@ -665,140 +667,59 @@ class TradingLoop:
             
         # If no SMC setup was found, and the market is RANGING, fallback to Mean Reversion
         if regime == "RANGING":
-            return self._analyse_mean_reversion(symbol, kz_name, regime, prop_risk_multiplier)
+            return None  # mean_reversion_ranging removed (not live-ready)
             
-        logger.info(f"[TradingLoop] {symbol}: No SMC setup found. Regime={regime} prevents MR fallback. Skipping.")
+        logger.info(f"[TradingLoop] {symbol}: No live setup found. Skipping.")
         return None
 
-    def _execute_breakout_signal(self, symbol: str, breakout: dict,
-                                  df_15m: pd.DataFrame,
-                                  prop_risk_multiplier: float = 1.0) -> Optional[dict]:
-        """Apply the normal risk validator/execution path to the paper candidate."""
+    def _reconcile_mt5_closed(self, pos: dict) -> bool:
+        """Close local position tracker record if broker already closed its MT5 ticket."""
+        if pos.get("exchange") != "mt5" or not pos.get("mt5_ticket"):
+            return False
         try:
-            from core.risk_agent import get_risk_agent
-            equity = self.prop_firm_guard.get_current_equity()
-            risk_agent = get_risk_agent()
-        except Exception as e:
-            logger.error(f"[TradingLoop] Breakout risk-agent unavailable: {e!r}")
-            return None
-
-        signal = {
-            "action": breakout["signal"],
-            "price": breakout["entry"],
-            "symbol": symbol,
-            "is_swing_trade": False,
-            "stop_loss": breakout["stop_loss"],
-            "take_profit": breakout["take_profit_2"],
-        }
-        validated = risk_agent.validate_trade_signal(
-            current_equity=equity,
-            signal=signal,
-            df=df_15m,
-            confidence_pct=breakout["confidence"],
-        )
-        if not validated.get("approved"):
-            logger.info(f"[TradingLoop] {symbol}: breakout rejected by risk gate: {validated.get('reason')}")
-            return None
-
-        validated.update({
-            "action": breakout["signal"],
-            "direction": breakout["signal"],
-            "price": breakout["entry"],
-            "entry": breakout["entry"],
-            "symbol": symbol,
-            "is_swing_trade": False,
-            "approved": True,
-            "reason": breakout["reason"],
-            "strategy_id": "volatility_breakout_xau",
-            "grade": "A",
-            "risk_pct": breakout["risk_pct"] * 100.0 * prop_risk_multiplier,
-            "exchange": self._get_exchange_for(symbol),
-            "node": self._get_node_name(),
-            "order_type": "market",
-            "strict_post_only": False,
-            "signal_id": str(uuid.uuid4())[:8].upper(),
-            "stop_loss": breakout["stop_loss"],
-            "take_profit": breakout["take_profit_2"],
-            "take_profit_1": breakout["take_profit_1"],
-            "take_profit_2": breakout["take_profit_2"],
-            "atr_value": breakout["atr"],
-            "confidence_pct": breakout["confidence"],
-        })
-        result = self._execute(validated, breakout["entry"])
-        if result and result.get("status") in ("filled", "paper_filled"):
-            self._trades_today += 1
-            return {"executed": True, "trade_id": result.get("trade_id")}
-        return None
-
-    def _analyse_mean_reversion(self, symbol: str, kz_name: str, regime: str, prop_risk_multiplier: float = 1.0) -> Optional[dict]:
-        session_tag = f" [{kz_name}]" if kz_name else ""
-        logger.info(f"[TradingLoop] {symbol}: No SMC setup. Regime=RANGING. Fallback to Mean Reversion.{session_tag}")
-        df_15m = _get_ohlcv_with_ws_fallback(symbol, "15m", 250)
-        mr_result = get_mr_engine().analyze(symbol, df_15m, regime)
-        
-        if not mr_result.get("signal"):
-            reason = mr_result.get("reason", "unknown")
-            logger.info(f"[TradingLoop] {symbol}: MR scan — no setup. Reason: {reason}")
-            return None
-        
-        if mr_result.get("signal"):
-            conf_gate = CONFIDENCE_GATES.get(symbol, CONFIDENCE_GATES.get("default", 0.50))
-            if (mr_result.get("confidence", 0) / 100.0) < conf_gate:
-                logger.info(f"[TradingLoop] {symbol}: MR confidence {mr_result['confidence']}% below gate {conf_gate*100}%")
-                return None
-                
-            final_risk = mr_result["risk_pct"] * 100.0 * prop_risk_multiplier
-            
-            try:
-                from core.risk_agent import get_risk_agent
-                equity = self.prop_firm_guard.get_current_equity()
-                lot_size = get_risk_agent().size_position(equity, mr_result["entry"], mr_result["stop_loss"])
-            except Exception:
-                lot_size = 1.0
-                
-            validated = {
-                "action": mr_result["signal"],
-                "direction": mr_result["signal"],
-                "price": mr_result["entry"],
-                "entry": mr_result["entry"],
-                "symbol": symbol,
-                "is_swing_trade": False,
-                "approved": True,
-                "reason": mr_result["reason"],
-                "strategy_id": "mean_reversion_ranging",
-                "grade": "B",
-                "risk_pct": final_risk,
-                "exchange": self._get_exchange_for(symbol),
-                "node": self._get_node_name(),
-                "order_type": "market",
-                "strict_post_only": False,
-                "signal_id": str(uuid.uuid4())[:8].upper(),
-                "stop_loss": mr_result["stop_loss"],
-                "take_profit": mr_result["take_profit_2"],
-                "take_profit_1": mr_result["take_profit_1"],
-                "take_profit_2": mr_result["take_profit_2"],
-                "lot_size": lot_size,
-                "atr_value": mr_result["atr"],
-                "sl_multiplier": 1.5,
-                "confidence_pct": mr_result["confidence"]
-            }
-            
-            logger.info(
-                f"[TradingLoop] MR SIGNAL: {symbol} {mr_result['signal'].upper()} "
-                f"conf={mr_result['confidence']}% risk={final_risk:.2f}%"
+            from brokers.mt5_agent import get_mt5
+            mt5_agent = get_mt5()
+            if not mt5_agent or not mt5_agent.is_connected():
+                return False
+            mt5_raw = mt5_agent._mt5
+            if not mt5_raw:
+                return False
+            ticket = int(pos["mt5_ticket"])
+            open_on_broker = mt5_raw.positions_get(ticket=ticket)
+            # Only act if MT5 returned an empty tuple/list (not None on IPC error)
+            if open_on_broker is None or len(open_on_broker) > 0:
+                return False
+            # Look up closing OUT deal for this position in MT5 history
+            from core.position_tracker import positions
+            exit_px = float(pos.get("entry_price", 0.0) or 0.0)
+            outcome = "broker_closed"
+            deals = mt5_agent.get_closed_trades(days=30) or []
+            for d in deals:
+                if int(d.get("position_id", 0) or 0) == ticket or int(d.get("ticket", 0) or 0) == ticket:
+                    exit_px = float(d.get("exit_price", exit_px) or exit_px)
+                    cc = str(d.get("close_comment", "")).lower()
+                    if "[tp" in cc:
+                        outcome = "take_profit"
+                    elif "[sl" in cc:
+                        outcome = "stop_loss"
+                    else:
+                        outcome = "win" if (d.get("profit", 0) or 0) > 0 else "loss"
+                    break
+            entry = float(pos.get("entry_price", 0.0) or 0.0)
+            orig_sl = float(pos.get("original_sl", pos.get("current_sl", entry)) or entry)
+            sl_dist = abs(entry - orig_sl) if abs(entry - orig_sl) > 0 else (entry * 0.001)
+            r_mult = ((exit_px - entry) / sl_dist) if pos.get("direction") in ("buy", "long") else ((entry - exit_px) / sl_dist)
+            positions.close(
+                trade_id=pos["trade_id"],
+                exit_price=exit_px,
+                r_multiple=r_mult,
+                outcome=outcome,
             )
-            
-            result = self._execute(validated, mr_result["entry"])
-            if result and result.get("status") in ("filled", "paper_filled"):
-                self._trades_today += 1
-                return {"executed": True, "trade_id": result.get("trade_id")}
-        return None
-
-
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # SIGNAL ANALYSIS + EXECUTION
-    # ─────────────────────────────────────────────────────────────────────────
+            logger.info(f"[TradingLoop] Reconciled closed MT5 position {pos['symbol']} (#{ticket}) → {outcome} ({r_mult:+.2f}R)")
+            return True
+        except Exception as e:
+            logger.debug(f"[TradingLoop] MT5 close reconcile skip: {e}")
+            return False
 
     def _analyse_and_execute(self, symbol: str,
                               kz_name: str = "",
@@ -892,93 +813,16 @@ class TradingLoop:
                 "Order_Blocks":    [],
             }
 
-        elif _is_gold and os.environ.get("ENABLE_VOLATILITY_BREAKOUT", "false").lower() == "true" and os.environ.get("TRADING_MODE", "paper").lower() == "paper":
-            # Research candidate: keep the breakout hypothesis paper-only until
-            # longer instrument-specific WFO confirms it. Downstream confidence,
-            # sizing, portfolio, and paper-execution gates remain unchanged.
-            strategy_id_for_signal = "volatility_breakout_xau"
-            from engines.volatility_breakout_engine import get_volatility_breakout_engine
-            breakout = get_volatility_breakout_engine().analyze(symbol, df_15m)
-            if not breakout.get("signal"):
-                logger.info(f"[TradingLoop] {symbol}: breakout scan — {breakout.get('reason', 'no setup')}")
-                return None
-            context = {
-                "Confidence_Pct": breakout["confidence"],
-                "Structure_Score": "Grade A",
-                "Macro_Trend": "Bullish" if breakout["signal"] == "buy" else "Bearish",
-                "Current_Price": breakout["entry"],
-                "Is_Swing_Trade": False,
-                "Liquidity_Sweep": False,
-                "Order_Blocks": [],
-                "breakout_result": breakout,
-            }
-            logger.info(f"[TradingLoop] {symbol}: VolatilityBreakout candidate — paper only")
-
-        elif _is_gold:
-            # TrendPriceAction adapter — EMA50/200 trend + ADX + EMA21 pullback.
-            # Same engine as before (engines/gold_strategy.py), now correctly
-            # tagged as trend_pa_gold instead of legacy_gold_pullback_live.
-            strategy_id_for_signal = "trend_pa_gold"
-            from engines.gold_strategy import (
-                attach_gold_indicators, analyze_gold_context
-            )
-            df_15m = attach_gold_indicators(df_15m)
-            context = analyze_gold_context(symbol, df_15m, len(df_15m) - 1)
-            logger.info(f"[TradingLoop] {symbol}: TrendPriceAction (gold pullback) strategy")
-
-        elif _is_silver:
-            # StructureAdapter — pure SMC/ICT (FVG, OB, liquidity sweep, BOS/CHoCH).
-            # Mirrors what structure_silver WFO adapter used.
-            strategy_id_for_signal = "structure_silver"
-            import numpy as np
-            df_15m = df_15m.copy()
-            df_15m['EMA_21']  = df_15m['close'].ewm(span=21, adjust=False).mean()
-            df_15m['SMA_50']  = df_15m['close'].rolling(50).mean()
-            df_15m['SMA_200'] = df_15m['close'].rolling(200).mean()
-            _delta = df_15m['close'].diff()
-            df_15m['rsi_14'] = 100 - (100 / (1 + _delta.clip(lower=0).rolling(14).mean() /
-                                             (-_delta.clip(upper=0)).rolling(14).mean().replace(0, np.nan)))
-            from core.strategy_agent import StrategyAgent
-            _smc = StrategyAgent()
-            fvg_catalog = _smc._build_fvg_catalog(df_15m)
-            ob_catalog  = _smc._build_ob_catalog(df_15m)
-            structure   = _smc._build_structure(df_15m)
-            context = _smc.analyze_market_context(
-                symbol, df_15m, i=len(df_15m) - 1,
-                fvg_catalog=fvg_catalog, ob_catalog=ob_catalog, structure=structure
-            )
-            logger.info(f"[TradingLoop] {symbol}: StructureAdapter (SMC/ICT) strategy")
+        elif _is_gold or _is_silver:
+            logger.info(f"[TradingLoop] {symbol}: Gold/Silver strategies removed (not live-ready) — skipping")
+            return None
 
         else:
-            # Forex — TrendPriceActionAdapter (EMA50/200 trend, ADX, EMA21 pullback).
-            # This perfectly matches the logic tested by TrendPriceActionAdapter in
-            # run_phase4_walk_forward.py, which earned the STABLE / live_ready: True verdict
-            # -- but ONLY for EURUSD. GBPUSD/USDJPY/AUDUSD were separately walk-forward
-            # tested (trend_pa_forex_gbp/_jpy/_aud in docs/wfo_phase4_results.md) and all
-            # three came back INCONSISTENT.
-            #
-            # FIX: is_live_ready(strategy_id) only ever receives this string -- it has
-            # no idea which symbol the signal is for, and never reads the "instruments"
-            # list in strategy_registry.py. Every forex pair was previously tagged with
-            # the SAME "trend_pa_forex" id regardless of symbol, so the instrument-list
-            # restriction to ["EURUSD=X"] was enforced nowhere: GBP/JPY/AUD signals hit
-            # is_live_ready("trend_pa_forex"), found that entry's live_ready=True, and
-            # passed the gate identically to EURUSD -- even though all three are
-            # confirmed losing strategies in the very report meant to exclude them.
-            # Tag per-instrument so the gate actually has something distinct to check.
             if symbol == "EURUSD=X":
                 strategy_id_for_signal = "trend_pa_forex"
-            elif symbol == "GBPUSD=X":
-                strategy_id_for_signal = "trend_pa_forex_gbp"
-            elif symbol == "USDJPY=X":
-                strategy_id_for_signal = "trend_pa_forex_jpy"
-            elif symbol == "AUDUSD=X":
-                strategy_id_for_signal = "trend_pa_forex_aud"
             else:
-                # Any other forex pair has never been walk-forward tested at all --
-                # tag it as explicitly unvalidated rather than silently reusing
-                # EURUSD's passing id.
-                strategy_id_for_signal = "trend_pa_forex_untested"
+                logger.info(f"[TradingLoop] {symbol}: Non-EURUSD forex not live-ready — skipping")
+                return None
             from engines.gold_strategy import (
                 attach_gold_indicators, analyze_gold_context
             )
@@ -988,12 +832,6 @@ class TradingLoop:
 
         if "error" in context:
             return None
-
-        # The opt-in breakout branch already owns the exact risk levels; do not
-        # reconstruct them from the Gold/SMC context fields below.
-        if context.get("breakout_result"):
-            breakout = context["breakout_result"]
-            return self._execute_breakout_signal(symbol, breakout, df_15m, prop_risk_multiplier)
 
         confidence   = context.get("Confidence_Pct", 0)
         grade_str    = context.get("Structure_Score", "C")
