@@ -93,8 +93,12 @@ def regime_labels(df: pd.DataFrame):
     return lab, ["range/low-vol", "range/high-vol", "trend/low-vol", "trend/high-vol"]
 
 class BacktestContext:
-    def __init__(self, df: pd.DataFrame, symbol: str, strategy: Strategy, contract_size=None):
+    def __init__(self, df: pd.DataFrame, symbol: str, strategy: Strategy, contract_size=None,
+                 deposit: float = None, leverage: int = None,
+                 commission_per_lot: float = None, slippage_frac: float = None):
         self.df = df.reset_index(drop=True); self.symbol = symbol; self.strategy = strategy
+        self.deposit = float(deposit) if deposit is not None else 10000.0
+        self.leverage = int(leverage) if leverage is not None else 100
         d = self.df; self.n = len(d)
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
@@ -110,7 +114,8 @@ class BacktestContext:
         except Exception: self.eff_min_conf = 40.0
         self.base_cfg = SimConfig(sl_mult=float(ap.get("sl_mult", 1.5)), min_confidence=self.eff_min_conf,
                                   min_grade_rank=max(1, {"A+": 3, "A": 2, "B+": 1}.get(ap.get("min_grade", "B+"), 1)),
-                                  commission_px=(S.COMMISSION_PER_LOT_RT / contract_size) if contract_size else 0.0)
+                                  commission_px=(commission_per_lot if commission_per_lot is not None else S.COMMISSION_PER_LOT_RT) / contract_size if contract_size else 0.0,
+                                  slippage_frac=slippage_frac if slippage_frac is not None else S.SLIPPAGE_SPREAD_FRAC)
         self.stages = [(float(s["r_level"]), s["close_pct"] / 100.0, _parse_sl(s["sl_move_to"]))
                        for s in sorted(PARTIAL_BOOKING, key=lambda s: s["r_level"])]
         self._sig_cache = {}

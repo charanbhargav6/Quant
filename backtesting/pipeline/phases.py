@@ -237,3 +237,71 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
                         "coverage_note": None if internal else
                         "Strategy exposes no internal parameters (legacy adapter): only sl_mult / min_confidence / tp_scale were nudged. "
                         "A PASS here does not prove the entry logic is robust."}}
+
+
+# ══ Parameter Sensitivity Heatmap (2-D grid search) ═══════════════════════════
+def run_sensitivity_heatmap(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: None, steps: int = 5):
+    """
+    Grid search over the 2 most-sensitive (DECAYING/PLATEAU) parameters.
+    Returns {param1, param2, labels1, labels2, grid: [[expectancy_r, ...], ...]}
+    so the UI can render a 2-D colour heatmap.
+    """
+    G = S.SENS
+    internal, uni = param_space(ctx)
+    specs = internal + uni
+    base = _base(ctx, specs)
+
+    # quick baseline
+    br = ctx.run(base)
+    e0, n0 = _exp(br, 1)
+    if n0 < S.MIN_TRADES or e0 is None:
+        return {"ok": False, "reason": f"baseline has only {n0} trades"}
+
+    # pick top-2 by sensitivity (prefer DECAYING/PLATEAU over SPIKE/NO_EDGE)
+    priority = {"DECAYING": 0, "PLATEAU": 1, "CLIFF": 2, "SPIKE": 3, "NO_EDGE": 4, "UNTESTED": 5}
+    ranked = []
+    for sp in specs:
+        vals = {}
+        for k in (-1, 1):
+            v = sp.at(base[sp.name], k)
+            if v == base[sp.name]: vals[k] = None; continue
+            ex, nn = _exp(ctx.run({**base, sp.name: v}), 1); vals[k] = ex
+        cls = classify(e0, None, vals.get(-1), vals.get(1), None)
+        ranked.append((priority.get(cls, 9), sp))
+    ranked.sort(key=lambda x: x[0])
+
+    if len(ranked) < 2:
+        return {"ok": False, "reason": "fewer than 2 testable parameters"}
+
+    sp1, sp2 = ranked[0][1], ranked[1][1]
+
+    # build step arrays centred on base
+    def _steps(sp, n):
+        b = base[sp.name]; lo = sp.lo; hi = sp.hi
+        step_size = (hi - lo) / max(n * 2, 1)
+        raw = [b + step_size * (i - n // 2) for i in range(n)]
+        raw = [min(hi, max(lo, v)) for v in raw]
+        if sp.kind == "int": raw = sorted(set(int(round(v)) for v in raw))
+        else: raw = sorted(set(round(v, 6) for v in raw))
+        return raw or [b]
+
+    vals1 = _steps(sp1, steps)
+    vals2 = _steps(sp2, steps)
+    total = len(vals1) * len(vals2); done = 0
+    grid = []
+    for v1 in vals1:
+        cancel()
+        row = []
+        for v2 in vals2:
+            cancel()
+            params = {**base, sp1.name: v1, sp2.name: v2}
+            ex, _ = _exp(ctx.run(params), 1)
+            row.append(round(ex, 4) if ex is not None else None)
+            done += 1; progress(done / total, f"{sp1.name}={v1} × {sp2.name}={v2}")
+        grid.append(row)
+
+    return {
+        "ok": True, "param1": sp1.name, "param2": sp2.name,
+        "labels1": vals1, "labels2": vals2, "grid": grid,
+        "baseline": {"p1": base[sp1.name], "p2": base[sp2.name], "expectancy_r": round(e0, 4)}
+    }

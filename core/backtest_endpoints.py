@@ -270,3 +270,34 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                       "verdict": "ROBUST", "suggested_at": _dt.datetime.utcnow().isoformat()})
         tmp = note_path.with_suffix(".tmp"); tmp.write_text(json.dumps(notes, indent=2), encoding="utf-8"); tmp.replace(note_path)
         return jsonify({"ok": True, "already_present": False, "note": f"Promotion suggestion recorded. Set live_ready=True in strategy_registry.py to activate {sym} for {ref}.", "instruments": s.get("instruments")}), 200
+
+    @app.route("/api/backtests/mt5_trigger", methods=["POST"])
+    def bt_mt5_trigger():
+        """Trigger MT5 Strategy Tester directly (standalone, not tied to a backtest job)."""
+        _guard()
+        data = request.get_json(force=True) or {}
+        symbol   = str(data.get("symbol", "")).strip()
+        ea       = str(data.get("ea", data.get("strategy_ea", ""))).strip()
+        from_dt  = str(data.get("from_date", "")).strip()
+        to_dt    = str(data.get("to_date", "")).strip()
+        if not symbol or not ea or not from_dt or not to_dt:
+            return jsonify({"error": "symbol, ea, from_date, to_date are required"}), 400
+        deposit   = float(data.get("deposit", 10000))
+        leverage  = int(data.get("leverage", 100))
+        timeframe = str(data.get("timeframe", "M15"))
+        data_mode = str(data.get("data_mode", "ticks"))
+        try:
+            from backtesting.mt5_tester import trigger_mt5_backtest
+            result = trigger_mt5_backtest(symbol, ea, from_dt, to_dt,
+                                          deposit=deposit, leverage=leverage,
+                                          timeframe=timeframe, data_mode=data_mode)
+            return jsonify(result), (200 if result.get("ok") else 422)
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 500
+
+    @app.route("/api/backtests/mt5_status", methods=["GET"])
+    def bt_mt5_status():
+        """Check whether the MT5 terminal is reachable on this machine."""
+        from backtesting.mt5_tester import find_mt5_terminal
+        path = find_mt5_terminal()
+        return jsonify({"found": bool(path), "path": path or None})

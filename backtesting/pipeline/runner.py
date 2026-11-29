@@ -77,6 +77,13 @@ def run_job(jid):
                         "strategy_name": job["strategy_name"], "symbol": job["symbol"], "days": job["days"]})
     cancel = lambda: (_ for _ in ()).throw(Cancelled()) if store.cancel_requested(jid) else None
     opts = job.get("params") or {}
+    # ── user-configurable parameters ─────────────────────────────────────────
+    _deposit         = float(opts.get("deposit", 10000))
+    _leverage        = int(opts.get("leverage", 100))
+    _commission_lot  = opts.get("commission_per_lot")          # None → engine default
+    _slippage_frac   = opts.get("slippage_frac")               # None → settings default
+    _is_pct          = max(10, min(95, float(opts.get("is_pct", 70))))  # IS split %
+    _mt5_trigger     = bool(opts.get("mt5_trigger", False))
     try:
         strat, info = resolve(job["strategy_ref"], job["symbol"])
         symbol, days = job["symbol"], int(job["days"])
@@ -120,7 +127,9 @@ def run_job(jid):
             st.finish("failed", "NO_DATA", f"Insufficient MT5 data for {symbol}: coverage {q.get('coverage')}. {dsum.get('warning','')}".strip(), error="insufficient data")
             notify.send_telegram(f"❌ <b>Backtest could not run</b>\n{notify.e(info['name'])} · {notify.e(symbol)}\nData coverage {q.get('coverage')} (need ≥ {S.MIN_COVERAGE}).")
             return
-        ctx = BacktestContext(bars, symbol, strat, contract_size=meta.get("contract_size"))
+        ctx = BacktestContext(bars, symbol, strat, contract_size=meta.get("contract_size"),
+                             deposit=_deposit, leverage=_leverage,
+                             commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
         st.phase_progress("data", 0.96, "look-ahead guard (signals must not change with future data)")
         cz = causality_check(strat, bars.iloc[-3000:].reset_index(drop=True), n_samples=6)
         dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars sampled"},
@@ -140,7 +149,52 @@ def run_job(jid):
         positive = (not low) and all(c["ok"] for c in checks)
         st.set_live(trades=m["trades"], cum_r=m["total_r"], equity=m["equity"], progress=1.0)
         bt_status = "inconclusive" if low else ("pass" if positive else "fail")
-        st.phase_done("backtest", bt_status, checks=checks, metrics=m, detail={"skipped": res["skipped"], "data_period": [q["first"], q["last"]]})
+
+        # ── IS / OOS split ────────────────────────────────────────────────
+        is_oos = {}
+        try:
+            split_idx = max(1, int(len(bars) * _is_pct / 100))
+            is_bars = bars.iloc[:split_idx].reset_index(drop=True)
+            oos_bars = bars.iloc[split_idx:].reset_index(drop=True)
+            if len(is_bars) >= 50 and len(oos_bars) >= 20:
+                ctx_is = BacktestContext(is_bars, symbol, strat, contract_size=meta.get("contract_size"),
+                                         deposit=_deposit, leverage=_leverage,
+                                         commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
+                ctx_oos = BacktestContext(oos_bars, symbol, strat, contract_size=meta.get("contract_size"),
+                                          deposit=_deposit, leverage=_leverage,
+                                          commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
+                res_is = ctx_is.run(cancel=cancel); m_is = summarize(res_is["trades"])
+                res_oos = ctx_oos.run(cancel=cancel); m_oos = summarize(res_oos["trades"])
+                wfe = round(m_oos["expectancy_r"] / m_is["expectancy_r"], 3) if m_is.get("expectancy_r") else 0.0
+                is_oos = {"is_pct": _is_pct, "split_idx": split_idx,
+                          "is_metrics": {k: m_is[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct") if k in m_is},
+                          "oos_metrics": {k: m_oos[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct") if k in m_oos},
+                          "wfe": wfe}
+        except Exception as _ex:
+            log.warning("IS/OOS split failed: %s", _ex)
+            is_oos = {"error": str(_ex)}
+
+        # ── MT5 terminal trigger (optional) ───────────────────────────────
+        mt5_trigger_result = None
+        if _mt5_trigger:
+            try:
+                from backtesting.mt5_tester import trigger_mt5_backtest
+                _ea_name = getattr(strat, "mt5_ea_name", info.get("name", "EA"))
+                _tf_map = {"1m":"M1","5m":"M5","15m":"M15","30m":"M30","1h":"H1","4h":"H4","1d":"D1","1w":"W1"}
+                _tf_mt5 = _tf_map.get(tf_label, "M15")
+                _from_str = (_start_date or (bars["time"].iloc[0].date() if hasattr(bars["time"].iloc[0], "date") else str(bars["time"].iloc[0])[:10]))
+                _to_str   = (_end_date   or (bars["time"].iloc[-1].date() if hasattr(bars["time"].iloc[-1], "date") else str(bars["time"].iloc[-1])[:10]))
+                mt5_trigger_result = trigger_mt5_backtest(symbol, _ea_name, str(_from_str), str(_to_str),
+                                                           deposit=_deposit, leverage=_leverage, timeframe=_tf_mt5)
+                st.snap["mt5_trigger"] = mt5_trigger_result; st.flush(True)
+            except Exception as _ex:
+                log.warning("MT5 trigger failed: %s", _ex)
+                mt5_trigger_result = {"ok": False, "error": str(_ex)}
+
+        st.phase_done("backtest", bt_status, checks=checks, metrics=m,
+                      detail={"skipped": res["skipped"], "data_period": [q["first"], q["last"]],
+                              "is_oos": is_oos, "deposit": _deposit, "leverage": _leverage,
+                              "mt5_trigger": mt5_trigger_result})
         summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r", "expectancy_gross_r",
                                      "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r")}
         summary.update(period_first=q["first"][:10], period_last=q["last"][:10], volume_kind=q["volume_kind"])
@@ -165,8 +219,15 @@ def run_job(jid):
         st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"), detail={"windows": wf.get("windows", [])})
         cancel(); st.phase_start("sensitivity", "nudging every parameter · plateau vs spike · regimes")
         se = P.run_sensitivity(ctx, notify_progress("sensitivity"), cancel)
+        # ── Sensitivity Heatmap (2-D grid over top 2 params) ──────────────
+        heatmap = None
+        try:
+            heatmap = P.run_sensitivity_heatmap(ctx, notify_progress("sensitivity"), cancel, steps=5)
+        except Exception as _hex:
+            log.warning("Sensitivity heatmap failed: %s", _hex)
+            heatmap = {"ok": False, "error": str(_hex)}
         st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"], metrics=se.get("metrics", {}), reason=se.get("reason"),
-                      detail={"params": se.get("params", []), "regimes": se.get("regimes", [])})
+                      detail={"params": se.get("params", []), "regimes": se.get("regimes", []), "heatmap": heatmap})
         stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
         failed = [k for k, v in stat.items() if v == "FAIL"]; inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
         if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
