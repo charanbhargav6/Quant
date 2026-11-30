@@ -194,8 +194,28 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                     if sd and ed and sd >= ed: return jsonify({"error": "start_date must be before end_date"}), 400
                     if sd: days = (ed - sd).days
                 except ValueError as ve: return jsonify({"error": f"Invalid date: {ve}"}), 400
-            jid = submit_backtest(ref, (b.get("symbol") or None), days, data_mode=mode, cache_only=bool(b.get("cache_only")),
-                                  timeframe=tf, start_date=start_date, end_date=end_date)
+            # Optional account, cost, IS/OOS & MT5 tester parameters
+            deposit = float(b.get("deposit") or 10000.0)
+            leverage = max(1, int(b.get("leverage") or 100))
+            is_pct = max(10.0, min(95.0, float(b.get("is_pct") or 70.0)))
+            comm_raw = b.get("commission_per_lot")
+            commission_per_lot = float(comm_raw) if comm_raw not in (None, "") else None
+            slip_raw = b.get("slippage_frac")
+            slippage_frac = float(slip_raw) if slip_raw not in (None, "") else None
+            mt5_trigger = bool(b.get("mt5_trigger", False))
+            mt5_ea = (b.get("mt5_ea") or "").strip() or None
+            mt5_terminal = (b.get("mt5_terminal") or "").strip() or None
+            mt5_relaunch = bool(b.get("mt5_relaunch", True))
+
+            jid = submit_backtest(
+                ref, (b.get("symbol") or None), days,
+                data_mode=mode, cache_only=bool(b.get("cache_only")),
+                timeframe=tf, start_date=start_date, end_date=end_date,
+                deposit=deposit, leverage=leverage, is_pct=is_pct,
+                commission_per_lot=commission_per_lot, slippage_frac=slippage_frac,
+                mt5_trigger=mt5_trigger, mt5_ea=mt5_ea,
+                mt5_terminal=mt5_terminal, mt5_relaunch=mt5_relaunch,
+            )
         except strat_mod.StrategyNotBacktestable as e:
             return jsonify({"error": str(e)}), 422
         except ValueError as e:
@@ -280,24 +300,32 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         ea       = str(data.get("ea", data.get("strategy_ea", ""))).strip()
         from_dt  = str(data.get("from_date", "")).strip()
         to_dt    = str(data.get("to_date", "")).strip()
-        if not symbol or not ea or not from_dt or not to_dt:
-            return jsonify({"error": "symbol, ea, from_date, to_date are required"}), 400
+        if not symbol or not from_dt or not to_dt:
+            return jsonify({"error": "symbol, from_date, to_date are required"}), 400
         deposit   = float(data.get("deposit", 10000))
         leverage  = int(data.get("leverage", 100))
         timeframe = str(data.get("timeframe", "M15"))
         data_mode = str(data.get("data_mode", "ticks"))
+        terminal  = (data.get("terminal_path") or data.get("mt5_terminal") or "").strip() or None
+        relaunch  = bool(data.get("relaunch", data.get("mt5_relaunch", True)))
         try:
             from backtesting.mt5_tester import trigger_mt5_backtest
             result = trigger_mt5_backtest(symbol, ea, from_dt, to_dt,
                                           deposit=deposit, leverage=leverage,
-                                          timeframe=timeframe, data_mode=data_mode)
+                                          timeframe=timeframe, data_mode=data_mode,
+                                          terminal_path=terminal, relaunch=relaunch)
             return jsonify(result), (200 if result.get("ok") else 422)
         except Exception as e:
             return jsonify({"ok": False, "error": str(e)}), 500
 
     @app.route("/api/backtests/mt5_status", methods=["GET"])
     def bt_mt5_status():
-        """Check whether the MT5 terminal is reachable on this machine."""
-        from backtesting.mt5_tester import find_mt5_terminal
+        """Check installed MT5 terminals, running state, and available .ex5 EAs."""
+        from backtesting.mt5_tester import find_mt5_terminal, list_terminals
         path = find_mt5_terminal()
-        return jsonify({"found": bool(path), "path": path or None})
+        terminals = list_terminals()
+        return jsonify({
+            "found": bool(path),
+            "path": path or None,
+            "terminals": terminals,
+        })

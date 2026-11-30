@@ -12,6 +12,12 @@ Nothing here ever edits core/strategy_registry.py: promotion to live_ready stays
 """
 import argparse, json, logging, os, sys, time, traceback
 from datetime import datetime, timezone
+from pathlib import Path
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env", override=False)
+except Exception:
+    pass
 import numpy as np
 from . import settings as S, store, notify
 from . import PHASES
@@ -84,6 +90,9 @@ def run_job(jid):
     _slippage_frac   = opts.get("slippage_frac")               # None → settings default
     _is_pct          = max(10, min(95, float(opts.get("is_pct", 70))))  # IS split %
     _mt5_trigger     = bool(opts.get("mt5_trigger", False))
+    _mt5_ea          = (opts.get("mt5_ea") or "").strip() or None
+    _mt5_terminal    = (opts.get("mt5_terminal") or "").strip() or None
+    _mt5_relaunch    = bool(opts.get("mt5_relaunch", True))
     try:
         strat, info = resolve(job["strategy_ref"], job["symbol"])
         symbol, days = job["symbol"], int(job["days"])
@@ -141,10 +150,42 @@ def run_job(jid):
             st.finish("failed", "LOOKAHEAD_DETECTED", "Strategy signals change when future bars are added - look-ahead bias. Fix the strategy before backtesting.",
                       error=json.dumps(cz["details"])); notify.send_telegram(f"🚨 <b>Look-ahead detected</b> in {notify.e(info['name'])}. Backtest aborted."); return
 
+        # ── MT5 terminal trigger (right after Phase 0 so MT5 data download is done) ─
+        mt5_trigger_result = None
+        if _mt5_trigger:
+            try:
+                from backtesting.mt5_tester import trigger_mt5_backtest
+                _ea_name = _mt5_ea or getattr(strat, "mt5_ea_name", None) or ""
+                _mt5_sym = meta.get("mt5_symbol") or symbol
+                _tf_map = {"1m":"M1","5m":"M5","15m":"M15","30m":"M30","1h":"H1","4h":"H4","1d":"D1","1w":"W1"}
+                _tf_mt5 = _tf_map.get(tf_label, "M15")
+                _from_str = (_start_date or (bars["time"].iloc[0].date() if hasattr(bars["time"].iloc[0], "date") else str(bars["time"].iloc[0])[:10]))
+                _to_str   = (_end_date   or (bars["time"].iloc[-1].date() if hasattr(bars["time"].iloc[-1], "date") else str(bars["time"].iloc[-1])[:10]))
+                mt5_trigger_result = trigger_mt5_backtest(
+                    _mt5_sym, _ea_name, str(_from_str), str(_to_str),
+                    deposit=_deposit, leverage=_leverage, timeframe=_tf_mt5,
+                    data_mode=opts.get("data_mode", "ticks"),
+                    terminal_path=_mt5_terminal, relaunch=_mt5_relaunch,
+                )
+                st.snap["mt5_trigger"] = mt5_trigger_result
+                if mt5_trigger_result.get("ok"):
+                    st.log(f"MT5 Strategy Tester launched ({mt5_trigger_result.get('terminal_name')}, EA={mt5_trigger_result.get('ea')}, {mt5_trigger_result.get('symbol')})")
+                else:
+                    st.log(f"MT5 trigger failed: {mt5_trigger_result.get('error')}", "warn")
+                st.flush(True)
+            except Exception as _ex:
+                log.warning("MT5 trigger failed: %s", _ex)
+                mt5_trigger_result = {"ok": False, "error": str(_ex)}
+                st.snap["mt5_trigger"] = mt5_trigger_result; st.flush(True)
+
         # ── Phase 1 · backtest ────────────────────────────────────────────
         cancel(); st.phase_start("backtest", f"{len(bars):,} bars · real spread costs")
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
         res = ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"])
+        m["deposit"] = _deposit
+        m["leverage"] = _leverage
+        m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
+        m["ending_balance_usd"] = round(_deposit + m["net_profit_usd"], 2)
         checks = _gate_backtest(m); low = m["trades"] < S.MIN_TRADES
         positive = (not low) and all(c["ok"] for c in checks)
         st.set_live(trades=m["trades"], cum_r=m["total_r"], equity=m["equity"], progress=1.0)
@@ -173,23 +214,6 @@ def run_job(jid):
         except Exception as _ex:
             log.warning("IS/OOS split failed: %s", _ex)
             is_oos = {"error": str(_ex)}
-
-        # ── MT5 terminal trigger (optional) ───────────────────────────────
-        mt5_trigger_result = None
-        if _mt5_trigger:
-            try:
-                from backtesting.mt5_tester import trigger_mt5_backtest
-                _ea_name = getattr(strat, "mt5_ea_name", info.get("name", "EA"))
-                _tf_map = {"1m":"M1","5m":"M5","15m":"M15","30m":"M30","1h":"H1","4h":"H4","1d":"D1","1w":"W1"}
-                _tf_mt5 = _tf_map.get(tf_label, "M15")
-                _from_str = (_start_date or (bars["time"].iloc[0].date() if hasattr(bars["time"].iloc[0], "date") else str(bars["time"].iloc[0])[:10]))
-                _to_str   = (_end_date   or (bars["time"].iloc[-1].date() if hasattr(bars["time"].iloc[-1], "date") else str(bars["time"].iloc[-1])[:10]))
-                mt5_trigger_result = trigger_mt5_backtest(symbol, _ea_name, str(_from_str), str(_to_str),
-                                                           deposit=_deposit, leverage=_leverage, timeframe=_tf_mt5)
-                st.snap["mt5_trigger"] = mt5_trigger_result; st.flush(True)
-            except Exception as _ex:
-                log.warning("MT5 trigger failed: %s", _ex)
-                mt5_trigger_result = {"ok": False, "error": str(_ex)}
 
         st.phase_done("backtest", bt_status, checks=checks, metrics=m,
                       detail={"skipped": res["skipped"], "data_period": [q["first"], q["last"]],

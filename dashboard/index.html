@@ -3790,77 +3790,85 @@ window.addEventListener('accountChanged', function(e) {
 <!-- ═══════════════════════════════════════════════════════════════════
      STRATEGY CREATOR MODAL
 ═══════════════════════════════════════════════════════════════════════ -->
-<div id="strategy-creator-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:300;overflow-y:auto;padding:40px 16px" onclick="if(event.target===this)closeStrategyCreator()">
-  <div style="max-width:700px;margin:0 auto;background:var(--surface-1);border:1px solid var(--border-default);border-radius:var(--radius-lg);overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.5)">
-    <div style="padding:20px 24px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;background:var(--surface-2)">
+<div id="strategy-creator-overlay" class="crave-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sc-modal-title" style="display:none" onclick="if(event.target===this)closeStrategyCreator()">
+  <div class="crave-modal">
+    <div class="crave-modal-header">
       <div>
-        <div style="font-size:16px;font-weight:700;color:var(--text-primary);display:flex;align-items:center;gap:8px"><i data-lucide="sparkles" width="16" height="16" style="color:var(--accent-primary)"></i> New Strategy</div>
-        <div style="font-size:12px;color:var(--text-muted);margin-top:2px">Describe your idea — the engine will validate and generate a specification</div>
+        <div id="sc-modal-title" class="crave-modal-title"><i data-lucide="sparkles" width="17" height="17" style="color:var(--accent-secondary)"></i> New Strategy Candidate</div>
+        <div class="crave-modal-sub">Define entry/exit rules and risk constraints — saved as a candidate for backtesting before any live deployment</div>
       </div>
-      <button onclick="closeStrategyCreator()" style="background:none;border:none;cursor:pointer;color:var(--text-muted);padding:6px;border-radius:var(--radius)"><i data-lucide="x" width="18" height="18"></i></button>
+      <button onclick="closeStrategyCreator()" class="crave-modal-close" aria-label="Close modal"><i data-lucide="x" width="18" height="18"></i></button>
     </div>
-    <div style="padding:24px;display:flex;flex-direction:column;gap:16px">
+    <div class="crave-modal-body">
 
-      <div style="background:rgba(245,158,11,.06);border:1px solid rgba(245,158,11,.2);border-radius:var(--radius);padding:10px 14px;font-size:12px;color:var(--amber-text);display:flex;gap:8px;align-items:flex-start">
-        <i data-lucide="shield-alert" width="14" height="14" style="flex-shrink:0;margin-top:1px"></i>
+      <div class="crave-notice warn">
+        <i data-lucide="shield-alert" width="15" height="15" style="flex-shrink:0;margin-top:2px"></i>
         <span>New strategies are created as <strong>candidates only</strong>. They require backtesting, AI Council review and your explicit approval before any paper or live deployment.</span>
       </div>
 
-      <div>
-        <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Strategy Name</label>
-        <input id="sc-name" type="text" placeholder="e.g. EMA Crossover Momentum" class="sc-input" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
-      </div>
-
-      <div>
-        <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Strategy Idea <span style="color:var(--danger)">*</span></label>
-        <textarea id="sc-idea" rows="5" placeholder="Describe your entry and exit logic in plain English.&#10;&#10;Example: Buy when the 20 EMA crosses above the 50 EMA on H1 with RSI above 50. Use a 1.5× ATR stop loss. Exit at 2R take profit or when EMA crosses back." style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;resize:vertical;box-sizing:border-box;font-family:inherit;outline:none;line-height:1.6"></textarea>
-      </div>
-
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+      <div class="crave-modal-section">
+        <div class="crave-modal-section-title">1 · Core Logic</div>
         <div>
-          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Instruments</label>
-          <input id="sc-instruments" type="text" placeholder="e.g. EURUSD, XAUUSD" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
+          <label for="sc-name" class="crave-field-label">Strategy Name</label>
+          <input id="sc-name" type="text" placeholder="e.g. EMA Crossover Momentum" class="crave-input">
         </div>
         <div>
-          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Timeframe</label>
-          <select id="sc-timeframe" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
-            <option value="M5">M5</option><option value="M15">M15</option><option value="M30">M30</option>
-            <option value="H1" selected>H1</option><option value="H4">H4</option><option value="D1">D1</option>
-          </select>
+          <label for="sc-idea" class="crave-field-label">Strategy Idea &amp; Entry Rules <span style="color:#f87171">*</span></label>
+          <textarea id="sc-idea" rows="4" class="crave-textarea" placeholder="Describe your entry and exit logic in plain English.&#10;&#10;Example: Buy when the 20 EMA crosses above the 50 EMA on H1 with RSI above 50. Use a 1.5× ATR stop loss. Exit at 2R take profit or when EMA crosses back."></textarea>
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:12px">
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Risk / Trade (%)</label>
-          <input id="sc-risk" type="number" value="1.0" min="0.1" max="5" step="0.1" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
+      <div class="crave-modal-section">
+        <div class="crave-modal-section-title">2 · Market &amp; Execution</div>
+        <div class="crave-form-grid-2">
+          <div>
+            <label for="sc-instruments" class="crave-field-label">Instruments</label>
+            <input id="sc-instruments" type="text" placeholder="e.g. EURUSD, XAUUSD" class="crave-input">
+          </div>
+          <div>
+            <label for="sc-timeframe" class="crave-field-label">Timeframe</label>
+            <select id="sc-timeframe" class="crave-select">
+              <option value="M5">M5 (5 min)</option><option value="M15">M15 (15 min)</option><option value="M30">M30 (30 min)</option>
+              <option value="H1" selected>H1 (1 hour)</option><option value="H4">H4 (4 hour)</option><option value="D1">D1 (Daily)</option>
+            </select>
+          </div>
         </div>
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Max Positions</label>
-          <input id="sc-maxpos" type="number" value="3" min="1" max="10" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
-        </div>
-        <div>
-          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Market</label>
-          <select id="sc-market" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
-            <option value="forex">Forex</option><option value="gold">Gold/Silver</option>
-            <option value="crypto">Crypto</option><option value="india">India</option><option value="us_stocks">US Stocks</option>
-          </select>
+        <div class="crave-form-grid-3">
+          <div>
+            <label for="sc-risk" class="crave-field-label">Risk / Trade (%)</label>
+            <input id="sc-risk" type="number" value="1.0" min="0.1" max="5" step="0.1" class="crave-input">
+          </div>
+          <div>
+            <label for="sc-maxpos" class="crave-field-label">Max Positions</label>
+            <input id="sc-maxpos" type="number" value="3" min="1" max="10" class="crave-input">
+          </div>
+          <div>
+            <label for="sc-market" class="crave-field-label">Market</label>
+            <select id="sc-market" class="crave-select">
+              <option value="forex">Forex</option><option value="gold">Gold/Silver</option>
+              <option value="crypto">Crypto</option><option value="india">India</option><option value="us_stocks">US Stocks</option>
+            </select>
+          </div>
         </div>
       </div>
 
-      <div>
-        <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Stop Loss Logic</label>
-        <input id="sc-stoploss" type="text" placeholder="e.g. 1.5× ATR(14) below entry, or fixed 20 pips" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
-      </div>
-
-      <div>
-        <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Take Profit Logic</label>
-        <input id="sc-takeprofit" type="text" placeholder="e.g. 2R fixed, or trailing stop at 1R" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
+      <div class="crave-modal-section">
+        <div class="crave-modal-section-title">3 · Stop Loss &amp; Take Profit</div>
+        <div class="crave-form-grid-2">
+          <div>
+            <label for="sc-stoploss" class="crave-field-label">Stop Loss Logic</label>
+            <input id="sc-stoploss" type="text" placeholder="e.g. 1.5× ATR(14) or 20 pips" class="crave-input">
+          </div>
+          <div>
+            <label for="sc-takeprofit" class="crave-field-label">Take Profit Logic</label>
+            <input id="sc-takeprofit" type="text" placeholder="e.g. 2R fixed or trailing 1R" class="crave-input">
+          </div>
+        </div>
       </div>
 
       <div id="sc-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
 
-      <div style="display:flex;gap:10px;justify-content:flex-end;border-top:1px solid var(--border-subtle);padding-top:16px;margin-top:4px">
+      <div class="crave-modal-footer">
         <button onclick="closeStrategyCreator()" class="btn btn-secondary">Cancel</button>
         <button onclick="submitStrategyCreator()" class="btn btn-primary" id="sc-submit">
           <i data-lucide="sparkles" width="14" height="14"></i> Generate Specification
@@ -3873,74 +3881,74 @@ window.addEventListener('accountChanged', function(e) {
 <!-- ═══════════════════════════════════════════════════════════════════
      ACCOUNT WIZARD MODAL
 ═══════════════════════════════════════════════════════════════════════ -->
-<div id="account-wizard-overlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:300;overflow-y:auto;padding:40px 16px" onclick="if(event.target===this)closeAccountWizard()">
-  <div style="max-width:560px;margin:0 auto;background:var(--surface-1);border:1px solid var(--border-default);border-radius:var(--radius-lg);overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.5)">
-    <div style="padding:20px 24px;border-bottom:1px solid var(--border-subtle);display:flex;align-items:center;justify-content:space-between;background:var(--surface-2)">
+<div id="account-wizard-overlay" class="crave-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="aw-modal-title" style="display:none" onclick="if(event.target===this)closeAccountWizard()">
+  <div class="crave-modal sm">
+    <div class="crave-modal-header">
       <div>
-        <div style="font-size:16px;font-weight:700;color:var(--text-primary);display:flex;align-items:center;gap:8px"><i data-lucide="wallet" width="16" height="16" style="color:var(--accent-primary)"></i> Add Broker Account</div>
-        <div style="font-size:12px;color:var(--text-muted);margin-top:2px">Connect a new broker account to the trading engine</div>
+        <div id="aw-modal-title" class="crave-modal-title"><i data-lucide="wallet" width="17" height="17" style="color:var(--accent-secondary)"></i> Add Broker Account</div>
+        <div class="crave-modal-sub">Connect a new broker account to the trading engine</div>
       </div>
-      <button onclick="closeAccountWizard()" style="background:none;border:none;cursor:pointer;color:var(--text-muted);padding:6px;border-radius:var(--radius)"><i data-lucide="x" width="18" height="18"></i></button>
+      <button onclick="closeAccountWizard()" class="crave-modal-close" aria-label="Close modal"><i data-lucide="x" width="18" height="18"></i></button>
     </div>
-    <div style="padding:24px;display:flex;flex-direction:column;gap:16px">
+    <div class="crave-modal-body">
 
-      <div style="background:rgba(239,68,68,.06);border:1px solid rgba(239,68,68,.2);border-radius:var(--radius);padding:12px 14px;font-size:12px;color:#f87171;display:flex;gap:8px;align-items:flex-start">
-        <i data-lucide="lock" width="14" height="14" style="flex-shrink:0;margin-top:1px"></i>
+      <div class="crave-notice danger">
+        <i data-lucide="lock" width="15" height="15" style="flex-shrink:0;margin-top:2px"></i>
         <span><strong>Credential Security:</strong> Broker credentials are never stored in the dashboard or sent to any AI service. They are managed securely by the local trading engine using encrypted storage.</span>
       </div>
 
       <div>
-        <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:8px">Select Broker</label>
+        <label class="crave-field-label">Select Broker</label>
         <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px" id="aw-broker-grid">
-          <button class="aw-broker-btn" data-broker="mt5" onclick="selectBroker('mt5')" style="padding:14px 10px;background:var(--surface-2);border:2px solid var(--border-default);border-radius:var(--radius);cursor:pointer;text-align:center;transition:all .15s">
+          <button class="aw-broker-btn" data-broker="mt5" onclick="selectBroker('mt5')" style="padding:14px 10px;background:#080d16;border:2px solid var(--border-default);border-radius:var(--radius);cursor:pointer;text-align:center;transition:all .15s">
             <div style="font-size:13px;font-weight:600;color:var(--text-primary)">MT5</div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px">MetaTrader 5</div>
+            <div style="font-size:10px;color:#94a3b8;margin-top:2px">MetaTrader 5</div>
           </button>
-          <button class="aw-broker-btn" data-broker="binance" onclick="selectBroker('binance')" style="padding:14px 10px;background:var(--surface-2);border:2px solid var(--border-default);border-radius:var(--radius);cursor:pointer;text-align:center;transition:all .15s">
+          <button class="aw-broker-btn" data-broker="binance" onclick="selectBroker('binance')" style="padding:14px 10px;background:#080d16;border:2px solid var(--border-default);border-radius:var(--radius);cursor:pointer;text-align:center;transition:all .15s">
             <div style="font-size:13px;font-weight:600;color:var(--text-primary)">Binance</div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px">Crypto</div>
+            <div style="font-size:10px;color:#94a3b8;margin-top:2px">Crypto</div>
           </button>
-          <button class="aw-broker-btn" data-broker="zerodha" onclick="selectBroker('zerodha')" style="padding:14px 10px;background:var(--surface-2);border:2px solid var(--border-default);border-radius:var(--radius);cursor:pointer;text-align:center;transition:all .15s">
+          <button class="aw-broker-btn" data-broker="zerodha" onclick="selectBroker('zerodha')" style="padding:14px 10px;background:#080d16;border:2px solid var(--border-default);border-radius:var(--radius);cursor:pointer;text-align:center;transition:all .15s">
             <div style="font-size:13px;font-weight:600;color:var(--text-primary)">Zerodha</div>
-            <div style="font-size:10px;color:var(--text-muted);margin-top:2px">Indian Markets</div>
+            <div style="font-size:10px;color:#94a3b8;margin-top:2px">Indian Markets</div>
           </button>
         </div>
       </div>
 
       <div id="aw-mt5-fields" style="display:none;flex-direction:column;gap:12px">
         <div>
-          <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Account Alias</label>
-          <input id="aw-alias" type="text" placeholder="e.g. XM-Live, FTMO-01" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
+          <label for="aw-alias" class="crave-field-label">Account Alias</label>
+          <input id="aw-alias" type="text" placeholder="e.g. XM-Live, FTMO-01" class="crave-input">
         </div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div class="crave-form-grid-2">
           <div>
-            <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Account Mode</label>
-            <select id="aw-mode" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
+            <label for="aw-mode" class="crave-field-label">Account Mode</label>
+            <select id="aw-mode" class="crave-select">
               <option value="paper">Paper (Safe)</option>
               <option value="live">Live (Real Money)</option>
             </select>
           </div>
           <div>
-            <label style="font-size:12px;font-weight:600;color:var(--text-secondary);display:block;margin-bottom:6px">Account Type</label>
-            <select id="aw-type" style="width:100%;padding:9px 12px;background:var(--surface-2);border:1px solid var(--border-default);border-radius:var(--radius);color:var(--text-primary);font-size:13px;box-sizing:border-box;outline:none">
+            <label for="aw-type" class="crave-field-label">Account Type</label>
+            <select id="aw-type" class="crave-select">
               <option value="live">Live Account</option>
               <option value="prop_firm">Prop Firm Challenge</option>
               <option value="demo">Demo</option>
             </select>
           </div>
         </div>
-        <div style="background:rgba(59,130,246,.06);border:1px solid rgba(59,130,246,.2);border-radius:var(--radius);padding:12px 14px;font-size:12px;color:var(--accent-secondary)">
-          <strong>MT5 Configuration:</strong> Broker credentials (login, password, server) are stored encrypted in the server <code style="background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px">.env</code> file and accessed only by the local engine process. Edit <code style="background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px">D:\Desktop\engine\.env</code> then restart the engine via <code style="background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px">Crave Quant.bat</code>.
+        <div style="background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.24);border-radius:var(--radius);padding:12px 14px;font-size:12px;color:#93c5fd">
+          <strong>MT5 Configuration:</strong> Broker credentials (login, password, server) are stored encrypted in the server <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">.env</code> file and accessed only by the local engine process. Edit <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">D:\Desktop\engine\.env</code> then restart the engine via <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">Crave Quant.bat</code>.
         </div>
       </div>
 
-      <div id="aw-other-fields" style="display:none;padding:12px 14px;background:var(--surface-2);border-radius:var(--radius);font-size:12px;color:var(--text-secondary)">
-        Configuration for this broker type is managed through the server's <code style="background:rgba(255,255,255,.05);padding:1px 4px;border-radius:3px">.env</code> file. See the project documentation for setup instructions.
+      <div id="aw-other-fields" style="display:none;padding:12px 14px;background:#080d16;border:1px solid rgba(255,255,255,0.08);border-radius:var(--radius);font-size:12px;color:var(--text-secondary)">
+        Configuration for this broker type is managed through the server's <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">.env</code> file. See the project documentation for setup instructions.
       </div>
 
       <div id="aw-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
 
-      <div style="display:flex;gap:10px;justify-content:flex-end;border-top:1px solid var(--border-subtle);padding-top:16px;margin-top:4px">
+      <div class="crave-modal-footer">
         <button onclick="closeAccountWizard()" class="btn btn-secondary">Close</button>
         <button onclick="submitAccountWizard()" class="btn btn-primary" id="aw-submit" style="display:none">
           <i data-lucide="save" width="14" height="14"></i> Save Account
@@ -3956,8 +3964,19 @@ window.addEventListener('accountChanged', function(e) {
 // ── Strategy Creator ─────────────────────────────────────────
 function openStrategyCreator() {
   const ov = document.getElementById('strategy-creator-overlay');
-  if (ov) { ov.style.display = 'block'; lucide.createIcons(); }
+  if (ov) {
+    ov.style.display = 'block';
+    lucide.createIcons();
+    setTimeout(() => document.getElementById('sc-name')?.focus(), 50);
+  }
 }
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeStrategyCreator();
+    closeAccountWizard();
+    if (typeof closeStrategyDetail === 'function') closeStrategyDetail();
+  }
+});
 function closeStrategyCreator() {
   const ov = document.getElementById('strategy-creator-overlay');
   if (ov) ov.style.display = 'none';

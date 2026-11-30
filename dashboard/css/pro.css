@@ -14,6 +14,12 @@
   --bg-hover:     #1c2b3e;
   --bg-active:    #1e3048;
   --bg-card:      #0d1420;
+  --surface-1:    #0d1420;
+  --surface-2:    #121b2b;
+  --surface-3:    #192438;
+  --success:      #10b981;
+  --danger:       #ef4444;
+  --warning:      #f59e0b;
 
   /* Sharper borders */
   --border-subtle:  rgba(255,255,255,0.045);
@@ -800,3 +806,151 @@
 .fp-ring-svg { position: relative; }
 .fp-ring-label { font-size: 11px; color: var(--text-secondary); font-weight: 600; }
 .fp-ring-sub   { font-size: 10px; color: var(--text-faint); margin-top: 2px; text-align: center; }
+
+/* ── Accessible High-Contrast Modals (Strategy Creator, Account Wizard) ── */
+.crave-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  background: rgba(3, 5, 10, 0.78);
+  backdrop-filter: blur(6px);
+  overflow-y: auto;
+  padding: 40px 16px;
+}
+.crave-modal {
+  max-width: 720px;
+  margin: 0 auto;
+  background: #0d1420;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(59, 130, 246, 0.08);
+  color: #f1f5f9;
+}
+.crave-modal.sm { max-width: 580px; }
+.crave-modal-header {
+  padding: 18px 24px;
+  background: #121b2b;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.crave-modal-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: #f8fafc;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.crave-modal-sub {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-top: 3px;
+}
+.crave-modal-close {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 8px;
+  color: #94a3b8;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.crave-modal-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: #f8fafc;
+}
+.crave-modal-body {
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.crave-modal-section {
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.crave-modal-section-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: #60a5fa;
+}
+.crave-form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.crave-form-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+@media (max-width: 640px) {
+  .crave-form-grid-2, .crave-form-grid-3 { grid-template-columns: 1fr; }
+}
+.crave-field-label {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #cbd5e1;
+  margin-bottom: 6px;
+}
+.crave-input,
+.crave-select,
+.crave-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  background: #080d16;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  color: #f1f5f9;
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.crave-input::placeholder,
+.crave-textarea::placeholder {
+  color: #64748b;
+}
+.crave-input:focus,
+.crave-select:focus,
+.crave-textarea:focus {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.18);
+}
+.crave-textarea { resize: vertical; line-height: 1.55; }
+.crave-notice {
+  border-radius: 8px;
+  padding: 11px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.crave-notice.warn {
+  background: rgba(245, 158, 11, 0.1);
+  border: 1px solid rgba(245, 158, 11, 0.28);
+  color: #fcd34d;
+}
+.crave-notice.danger {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  color: #fca5a5;
+}
+.crave-modal-footer {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  padding-top: 16px;
+  margin-top: 4px;
+}

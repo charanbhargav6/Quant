@@ -5,7 +5,7 @@
   'use strict';
   const PH = [['data', 'Data'], ['backtest', 'Backtest'], ['monte_carlo', 'Monte Carlo'], ['wfo', 'Walk-forward'], ['sensitivity', 'Sensitivity']];
   const TERMINAL = ['completed', 'negative', 'inconclusive', 'failed', 'cancelled'];
-  const st = { root: null, caps: null, jobs: [], job: null, es: null, poll: null, hist: null, err: null, sel: null, raf: 0, mounted: false };
+  const st = { root: null, caps: null, mt5: null, jobs: [], job: null, es: null, poll: null, hist: null, err: null, sel: null, raf: 0, mounted: false };
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const base = () => {
     const b = (global.CRAVE_API_BASE || '').replace(/\/$/, '');
@@ -26,76 +26,147 @@
   /* ---------- static launch panel (rendered once so inputs keep focus) ---------- */
   function _isoToday() { return new Date().toISOString().slice(0, 10); }
   function _isoOffset(days) { const d = new Date(); d.setDate(d.getDate() - days); return d.toISOString().slice(0, 10); }
+  function fillMt5Eas(termPath) {
+    const eaSel = st.root && st.root.querySelector('#bt-mt5-ea');
+    if (!eaSel) return;
+    const terms = (st.mt5 && st.mt5.terminals) || [];
+    const chosen = terms.find(t => t.path === termPath) || terms.find(t => t.default) || terms[0];
+    const eas = chosen ? (chosen.eas || []) : [];
+    const custom = eas.filter(e => e.custom);
+    const builtin = eas.filter(e => !e.custom);
+    let html = '';
+    if (custom.length) html += `<optgroup label="Custom EAs">${custom.map(e => `<option value="${esc(e.name)}">${esc(e.label || e.name)}</option>`).join('')}</optgroup>`;
+    if (builtin.length) html += `<optgroup label="Built-in Advisors">${builtin.map(e => `<option value="${esc(e.name)}">${esc(e.label || e.name)}</option>`).join('')}</optgroup>`;
+    if (!html) html = `<option value="">Auto-detect first available EA</option>`;
+    eaSel.innerHTML = html;
+  }
+  function applyMt5Status(r) {
+    st.mt5 = r || null;
+    if (!st.root) return;
+    const badge = st.root.querySelector('#bt-mt5-status-badge');
+    const termSel = st.root.querySelector('#bt-mt5-terminal');
+    if (!r || !r.terminals || !r.terminals.length) {
+      if (badge) { badge.className = 'bt-mt5-badge warn'; badge.textContent = 'No MT5 terminal found'; }
+      if (termSel) termSel.innerHTML = '<option value="">Not detected</option>';
+      fillMt5Eas('');
+      return;
+    }
+    const defTerm = r.terminals.find(t => t.path === r.path) || r.terminals[0];
+    const runningCount = r.terminals.filter(t => t.running).length;
+    if (badge) {
+      badge.className = 'bt-mt5-badge ' + (runningCount ? 'ok' : '');
+      badge.textContent = defTerm.name + (defTerm.running ? ' ● Running' : ' ○ Idle');
+    }
+    if (termSel) {
+      termSel.innerHTML = r.terminals.map(t =>
+        `<option value="${esc(t.path)}" ${t.path === defTerm.path ? 'selected' : ''}>${esc(t.name)} ${t.running ? '● Running' : '○ Idle'} (${(t.eas || []).length} EAs)</option>`
+      ).join('');
+    }
+    fillMt5Eas(defTerm.path);
+  }
   function shell() {
     st.root.innerHTML = `<div class="bt-root">
       <div id="bt-banner"></div>
       <div class="panel"><div class="panel-header"><div><div class="panel-title">Run a backtest</div>
         <div class="panel-subtitle">Real MT5 ticks &amp; spread → backtest → (if profitable) Monte Carlo → walk-forward → sensitivity</div></div></div>
-        <div class="panel-body"><div class="bt-launch">
-          <div class="bt-field"><label>Strategy</label><select id="bt-strat"></select></div>
-          <div class="bt-field"><label>Symbol</label><select id="bt-sym"></select></div>
-          <div class="bt-field"><label>Timeframe</label><select id="bt-tf">
-            <option value="1m">1 min</option>
-            <option value="5m">5 min</option>
-            <option value="15m" selected>15 min (default)</option>
-            <option value="30m">30 min</option>
-            <option value="1h">1 hour</option>
-            <option value="4h">4 hour</option>
-            <option value="1d">1 day</option>
-            <option value="1w">1 week</option>
-          </select></div>
-          <div class="bt-field"><label>From</label><input id="bt-from" type="date" value="${_isoOffset(180)}" max="${_isoToday()}"></div>
-          <div class="bt-field"><label>To</label><input id="bt-to" type="date" value="${_isoToday()}" max="${_isoToday()}"></div>
-          <div class="bt-field"><label>Data Mode</label><select id="bt-mode"><option value="ticks">Tick Data (real ticks — most accurate)</option><option value="m1">OHLC M1 bars (fast, shorter range)</option></select></div>
-          <div class="bt-sep"></div>
-          <div class="bt-section-label">Account Setup</div>
-          <div class="bt-field"><label>Deposit (\$)</label><input id="bt-deposit" type="number" value="10000" min="100" max="10000000" step="100"></div>
-          <div class="bt-field"><label>Leverage</label><select id="bt-leverage">
-            <option value="1">1:1 (no leverage)</option>
-            <option value="10">1:10</option>
-            <option value="20">1:20</option>
-            <option value="50">1:50</option>
-            <option value="100" selected>1:100</option>
-            <option value="200">1:200</option>
-            <option value="500">1:500</option>
-            <option value="1000">1:1000</option>
-          </select></div>
-          <div class="bt-sep"></div>
-          <div class="bt-section-label">Cost Parameters</div>
-          <div class="bt-field"><label>Commission per lot (RT, \$)</label><input id="bt-commission" type="number" value="" placeholder="default" min="0" max="100" step="0.5"></div>
-          <div class="bt-field"><label>Slippage (% of spread)</label><input id="bt-slippage" type="number" value="" placeholder="default" min="0" max="200" step="5"></div>
-          <div class="bt-sep"></div>
-          <div class="bt-section-label">In-Sample / Out-of-Sample Split</div>
-          <div class="bt-field bt-field-wide"><label>IS split: <span id="bt-is-pct-label">70%</span> in-sample / <span id="bt-oos-pct-label">30%</span> out-of-sample</label>
-            <input id="bt-is-pct" type="range" min="10" max="90" value="70" step="5">
+        <div class="panel-body"><div class="bt-launch-stack">
+          <div class="bt-core-grid">
+            <div class="bt-field"><label for="bt-strat">Strategy</label><select id="bt-strat"></select></div>
+            <div class="bt-field"><label for="bt-sym">Symbol</label><select id="bt-sym"></select></div>
+            <div class="bt-field"><label for="bt-tf">Timeframe</label><select id="bt-tf">
+              <option value="1m">1 min</option>
+              <option value="5m">5 min</option>
+              <option value="15m" selected>15 min (default)</option>
+              <option value="30m">30 min</option>
+              <option value="1h">1 hour</option>
+              <option value="4h">4 hour</option>
+              <option value="1d">1 day</option>
+              <option value="1w">1 week</option>
+            </select></div>
+            <div class="bt-field"><label for="bt-from">From</label><input id="bt-from" type="date" value="${_isoOffset(180)}" max="${_isoToday()}"></div>
+            <div class="bt-field"><label for="bt-to">To</label><input id="bt-to" type="date" value="${_isoToday()}" max="${_isoToday()}"></div>
+            <div class="bt-field"><label for="bt-mode">Data Mode</label><select id="bt-mode"><option value="ticks">Tick Data (real ticks — most accurate)</option><option value="m1">OHLC M1 bars (fast, shorter range)</option></select></div>
           </div>
-          <div class="bt-sep"></div>
-          <div class="bt-field bt-field-wide bt-check-row"><label><input id="bt-mt5" type="checkbox"> Also trigger MT5 Strategy Tester <span class="bt-note">(requires EA name + MT5 running)</span></label></div>
-          <div id="bt-mt5-ea-row" class="bt-field" style="display:none"><label>MT5 EA name</label><input id="bt-mt5-ea" type="text" placeholder="e.g. MyStrategyEA"></div>
-          <button class="bt-btn" id="bt-run">Run Backtest</button></div>
-          <div class="bt-hint" id="bt-hint"></div></div></div>
+
+          <div class="bt-config-cards">
+            <div class="bt-card">
+              <div class="bt-card-head"><span class="bt-card-title">Account &amp; Execution Costs</span><span class="bt-note">MT5-matched simulation</span></div>
+              <div class="bt-card-grid-2">
+                <div class="bt-field"><label for="bt-deposit">Deposit ($)</label><input id="bt-deposit" type="number" value="10000" min="100" max="10000000" step="100"></div>
+                <div class="bt-field"><label for="bt-leverage">Leverage</label><select id="bt-leverage">
+                  <option value="1">1:1 (no leverage)</option>
+                  <option value="10">1:10</option>
+                  <option value="20">1:20</option>
+                  <option value="50">1:50</option>
+                  <option value="100" selected>1:100</option>
+                  <option value="200">1:200</option>
+                  <option value="500">1:500</option>
+                  <option value="1000">1:1000</option>
+                </select></div>
+                <div class="bt-field"><label for="bt-commission">Commission / Lot (RT, $)</label><input id="bt-commission" type="number" value="" placeholder="default" min="0" max="100" step="0.5"></div>
+                <div class="bt-field"><label for="bt-slippage">Slippage (% of spread)</label><input id="bt-slippage" type="number" value="" placeholder="default" min="0" max="200" step="5"></div>
+              </div>
+            </div>
+
+            <div class="bt-card">
+              <div class="bt-card-head"><span class="bt-card-title">Validation Split &amp; MT5 Terminal</span></div>
+              <div class="bt-field">
+                <div class="bt-split-head">
+                  <label for="bt-is-pct">Chronological IS / OOS Split</label>
+                  <div class="bt-split-badges">
+                    <span class="bt-split-pill-is"><span id="bt-is-pct-label">70%</span> IS</span>
+                    <span class="bt-split-pill-oos"><span id="bt-oos-pct-label">30%</span> OOS</span>
+                  </div>
+                </div>
+                <div class="bt-split-track"><div class="bt-split-fill" id="bt-split-is-bar" style="width:70%"></div></div>
+                <input id="bt-is-pct" class="bt-range" type="range" min="10" max="90" value="70" step="5">
+              </div>
+
+              <div class="bt-mt5-box">
+                <div class="bt-mt5-toggle">
+                  <label class="bt-mt5-toggle-lbl"><input id="bt-mt5" type="checkbox"> Launch MT5 Strategy Tester</label>
+                  <span id="bt-mt5-status-badge" class="bt-mt5-badge">Checking…</span>
+                </div>
+                <div id="bt-mt5-ea-row" class="bt-mt5-panel" style="display:none">
+                  <div class="bt-card-grid-2">
+                    <div class="bt-field"><label for="bt-mt5-terminal">MT5 Terminal</label><select id="bt-mt5-terminal"><option value="">Loading…</option></select></div>
+                    <div class="bt-field"><label for="bt-mt5-ea">Expert Advisor (.ex5)</label><select id="bt-mt5-ea"><option value="">Loading…</option></select></div>
+                  </div>
+                  <label class="bt-check-inline"><input id="bt-mt5-relaunch" type="checkbox" checked> Relaunch MT5 if already running <span class="bt-note">(required on Windows so /config applies)</span></label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="bt-action-bar">
+            <div class="bt-hint" id="bt-hint"></div>
+            <button class="bt-btn" id="bt-run">Run Backtest</button>
+          </div>
+        </div></div></div>
       <div id="bt-active"></div>
       <div class="panel"><div class="panel-header"><div><div class="panel-title">Last 15 backtests</div>
         <div class="panel-subtitle">Click a row to inspect its phases</div></div></div><div class="panel-body-flush bt-scroll" id="bt-history"></div></div></div>`;
     st.root.querySelector('#bt-run').onclick = run;
-    // IS/OOS slider live label update
+    // IS/OOS slider live label & split bar update
     const isSlider = st.root.querySelector('#bt-is-pct');
     isSlider.oninput = () => {
       const v = parseInt(isSlider.value);
       st.root.querySelector('#bt-is-pct-label').textContent = v + '%';
       st.root.querySelector('#bt-oos-pct-label').textContent = (100 - v) + '%';
+      const bar = st.root.querySelector('#bt-split-is-bar');
+      if (bar) bar.style.width = v + '%';
     };
-    // MT5 trigger checkbox toggle
+    // MT5 trigger checkbox toggle + terminal switcher
     const mt5Chk = st.root.querySelector('#bt-mt5');
     mt5Chk.onchange = () => {
       st.root.querySelector('#bt-mt5-ea-row').style.display = mt5Chk.checked ? '' : 'none';
+      if (mt5Chk.checked && !st.mt5) {
+        api('/api/backtests/mt5_status').then(applyMt5Status).catch(() => {});
+      }
     };
-    // Check MT5 availability
-    api('/api/backtests/mt5_status').then(r => {
-      if (r && r.found) st.root.querySelector('#bt-mt5').nextSibling && null;
-    }).catch(() => {});
+    st.root.querySelector('#bt-mt5-terminal').onchange = e => fillMt5Eas(e.target.value);
     st.root.querySelector('#bt-strat').onchange = e => {
-      const s = (st.caps.strategies || []).find(x => x.ref === e.target.value);
+      const s = (st.caps && st.caps.strategies || []).find(x => x.ref === e.target.value);
       if (s && s.symbol) {
         const symSel = st.root.querySelector('#bt-sym');
         const allSyms = (st.caps && st.caps.all_symbols) || [];
@@ -103,6 +174,7 @@
       }
       hint();
     };
+    st.root.querySelector('#bt-sym').onchange = () => hint();
     st.root.querySelector('#bt-from').onchange = () => hint();
     st.root.querySelector('#bt-to').onchange = () => hint();
   }
@@ -141,16 +213,30 @@
   /* ---------- active job ---------- */
   function equitySVG(eq) {
     if (!eq || eq.length < 2) return '<div class="bt-note">Equity curve appears when trades exist.</div>';
-    const W = 520, H = 140, P = 8, ys = eq.map(p => p[1]), mn = Math.min(0, ...ys), mx = Math.max(0.001, ...ys);
-    const X = i => P + (W - 2 * P) * i / (eq.length - 1), Y = v => H - P - (H - 2 * P) * (v - mn) / ((mx - mn) || 1);
-    const pts = eq.map((p, i) => `${X(i).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(' '); const up = ys[ys.length - 1] >= 0;
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="140" preserveAspectRatio="none"><line x1="${P}" x2="${W - P}" y1="${Y(0)}" y2="${Y(0)}" stroke="var(--border-strong)" stroke-dasharray="3 4"/>
-      <polyline fill="none" stroke="${up ? 'var(--green)' : 'var(--red)'}" stroke-width="2" points="${pts}"/></svg><div class="bt-note">Cumulative net R (after real spread)</div>`;
+    const W = 520, H = 148, PL = 42, PR = 10, PT = 10, PB = 10;
+    const ys = eq.map(p => p[1]), mn = Math.min(0, ...ys), mx = Math.max(0.001, ...ys);
+    const X = i => PL + (W - PL - PR) * i / (eq.length - 1);
+    const Y = v => H - PB - (H - PT - PB) * (v - mn) / ((mx - mn) || 1);
+    const pts = eq.map((p, i) => `${X(i).toFixed(1)},${Y(p[1]).toFixed(1)}`).join(' ');
+    const up = ys[ys.length - 1] >= 0;
+    const fmtR = v => (v > 0 ? '+' : '') + v.toFixed(1) + 'R';
+    const yTicks = [...new Set([mx, 0, mn].map(v => +v.toFixed(2)))].map(v =>
+      `<line x1="${PL}" x2="${W - PR}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="${v === 0 ? 'var(--border-strong)' : 'rgba(255,255,255,0.04)'}" ${v === 0 ? 'stroke-dasharray="3 4"' : ''}/>` +
+      `<text x="${PL - 6}" y="${(Y(v) + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="var(--font-mono)" fill="var(--text-muted)">${fmtR(v)}</text>`
+    ).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="148" preserveAspectRatio="none">${yTicks}
+      <polyline fill="none" stroke="${up ? 'var(--green)' : 'var(--red)'}" stroke-width="2" points="${pts}"/></svg><div class="bt-note">Cumulative net R (after real spread &amp; costs)</div>`;
   }
   function checksTable(cs) {
     if (!cs || !cs.length) return '';
     return `<table class="bt-t"><thead><tr><th>Check</th><th class="r">Value</th><th class="r">Needed</th><th></th></tr></thead><tbody>` +
       cs.map(c => `<tr><td>${esc(c.name)}${c.note ? ` <span class="bt-note">· ${esc(c.note)}</span>` : ''}</td><td class="r">${num(c.value, 3)}</td><td class="r">${esc(c.op)} ${esc(num(c.threshold, 3))}</td><td class="${c.ok ? 'bt-ok' : 'bt-bad'}">${c.ok ? '✓' : '✗'}</td></tr>`).join('') + `</tbody></table>`;
+  }
+  function mt5StatusHTML(mt5r) {
+    if (!mt5r) return '';
+    return mt5r.ok
+      ? `<div class="bt-note bt-mt5-ok">🖥 MT5 Strategy Tester launched (${esc(mt5r.terminal_name || 'MT5')} · EA <code>${esc(mt5r.ea || 'auto')}</code> · ${esc(mt5r.symbol || '')} · PID ${esc(mt5r.pid)}${mt5r.relaunched ? ' · relaunched' : ''}) · report: <code>${esc(mt5r.report_path)}</code></div>`
+      : `<div class="bt-note neg">⚠ MT5 trigger failed: ${esc(mt5r.error)}</div>`;
   }
   function phaseDetail(j, key) {
     const p = (j.phases || {})[key]; if (!p) return '';
@@ -197,12 +283,7 @@
         </table>
       </div>`;
       // MT5 trigger result
-      const mt5r = p.detail.mt5_trigger;
-      if (mt5r) {
-        h += mt5r.ok
-          ? `<div class="bt-note bt-mt5-ok">🖥 MT5 Strategy Tester launched (PID ${esc(mt5r.pid)}) · report will be written to <code>${esc(mt5r.report_path)}</code></div>`
-          : `<div class="bt-note neg">⚠ MT5 trigger failed: ${esc(mt5r.error)}</div>`;
-      }
+      h += mt5StatusHTML(p.detail.mt5_trigger);
     }
     return h;
   }
@@ -262,7 +343,12 @@
       ['Expectancy R', m.expectancy_r, 3, true],
       ['Profit factor', m.profit_factor, 2, false],
       ['Max DD %', m.max_dd_pct, 2, false],
-      ['Return %', m.return_pct, 2, true]
+      ['Return %', m.return_pct, 2, true],
+      ...(m.deposit != null ? [
+        ['Deposit $', m.deposit, 0, false],
+        ['Net P&L $', m.net_profit_usd, 2, true],
+        ['Balance $', m.ending_balance_usd, 2, false]
+      ] : [])
     ].map(t => `<div class="bt-tile"><div class="l">${t[0]}</div><div class="v">${t[3] ? sgn(t[1], t[2]) : num(t[1], t[2])}</div></div>`).join('');
     // Extended trade stats only when backtest has completed
     const wins = m.trades && m.win_rate != null ? Math.round(m.trades * m.win_rate / 100) : null;
@@ -285,13 +371,14 @@
       Risk/trade <b>${esc(riskPct)}%</b> of capital
     </div>` : '';
     const diagSection = (ph.backtest || {}).detail ? `<div class="bt-note">Signals filtered: ${Object.entries(((ph.backtest || {}).detail || {}).skipped || {}).filter(e => e[1]).map(e => esc(e[0]) + ' ' + esc(e[1])).join(' · ') || 'none'}</div>` : '';
+    const mt5Live = mt5StatusHTML(j.mt5_trigger || ((ph.backtest || {}).detail || {}).mt5_trigger);
     return `<div class="panel"><div class="panel-body"><div class="bt-head"><div><div class="bt-title">${esc(j.strategy_name)} ${pill(j.status)}</div>
       <div class="bt-sub">${esc(j.symbol)} · ${esc(j.days)}d · ${esc(j.job_id)}</div></div>
       <div class="bt-overall"><div class="bt-bar"><i style="width:${num(j.overall_progress, 0)}%"></i></div><div class="bt-note">${num(j.overall_progress, 0)}% complete${j.current_phase ? ' · ' + esc(j.current_phase.replace('_', ' ')) : ''}</div></div>
       ${isRunning(j) ? '<button class="bt-btn danger" id="bt-cancel">Cancel</button>' : ''}</div>
       <div class="bt-steps" style="margin-top:12px">${steps}</div>
       <div class="bt-tiles" style="margin-top:12px">${tiles}</div>
-      ${extStats}${diagSection}
+      ${extStats}${diagSection}${mt5Live}
       <div class="bt-two" style="margin-top:12px"><div class="bt-chart">${equitySVG(live.equity || m.equity)}</div>
         <div><div class="bt-log">${(j.log || []).slice(-8).map(l => `<div class="${esc(l.level)}">${esc((l.t || '').slice(11, 19))} ${esc(l.msg)}</div>`).join('') || '<div>waiting…</div>'}</div></div></div>
       <div style="margin-top:12px">${verdict}</div><div style="margin-top:10px">${phaseDetail(j, cur)}</div>
@@ -345,6 +432,8 @@
       const slippageRaw    = parseFloat(q('#bt-slippage').value);
       const mt5Trigger     = q('#bt-mt5').checked;
       const mt5Ea          = (q('#bt-mt5-ea').value || '').trim();
+      const mt5Terminal    = (q('#bt-mt5-terminal')?.value || '').trim();
+      const mt5Relaunch    = q('#bt-mt5-relaunch') ? q('#bt-mt5-relaunch').checked : true;
       const body = {
         strategy_ref: q('#bt-strat').value,
         symbol: q('#bt-sym').value.trim() || null,
@@ -360,6 +449,8 @@
         slippage_frac:      isNaN(slippageRaw)   ? null : slippageRaw / 100,
         mt5_trigger: mt5Trigger,
         mt5_ea: mt5Ea || null,
+        mt5_terminal: mt5Terminal || null,
+        mt5_relaunch: mt5Relaunch,
       };
       const r = await api('/api/backtests/run', { method: 'POST', body: JSON.stringify(body) });
       st.err = null; st.sel = null; await loadHistory(); await open(r.job_id);
@@ -377,6 +468,7 @@
   }
   async function mount(el) {
     st.root = el; st.mounted = true; shell(); render();
+    api('/api/backtests/mt5_status').then(applyMt5Status).catch(() => applyMt5Status(null));
     try { st.caps = await api('/api/backtests/capabilities'); fillCaps(); } catch (e) { st.err = `Backtest API unreachable (${e.message}).`; render(); }
     await loadHistory();
     const live = st.jobs.find(isRunning) || st.jobs[0]; if (live) open(live.job_id);

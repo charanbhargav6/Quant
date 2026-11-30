@@ -1,51 +1,209 @@
 """
 MT5 Strategy Tester trigger.
 
-Writes a tester.ini config and launches MetaTrader 5 terminal in Strategy Tester mode.
-MT5 path is resolved from env var MT5_TERMINAL_PATH or the standard install location.
+Discovers installed MetaTrader 5 terminals, scans their MQL5\\Experts folders
+for compiled .ex5 Expert Advisors, writes a tester.ini config, and launches
+MetaTrader 5 Strategy Tester cleanly.
 
-Usage:
-    from backtesting.mt5_tester import trigger_mt5_backtest
-    result = trigger_mt5_backtest("EURUSD", "MyEA", "2024.01.01", "2024.12.31",
-                                   deposit=10000, leverage=100, timeframe="M15")
+Note on Windows single-instance behavior:
+MetaTrader 5 ignores `/config:...` when that exact `terminal64.exe` binary is
+already running. When `relaunch=True` (default for explicit tester triggers)
+and the target terminal is running, this module can gracefully close and
+relaunch it with `/config:tester.ini` (with `ShutdownTerminal=0` so it stays
+open), or target another installed terminal.
 """
+import logging
 import os
 import pathlib
 import subprocess
-import logging
+import time
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(pathlib.Path(__file__).resolve().parent.parent / ".env", override=False)
+except Exception:
+    pass
 
 log = logging.getLogger("crave.mt5_tester")
 
-# Standard MT5 install paths (Windows)
 _CANDIDATE_PATHS = [
     os.environ.get("MT5_TERMINAL_PATH", ""),
+    r"C:\Program Files\XM Global MT5\terminal64.exe",
     r"C:\Program Files\MetaTrader 5\terminal64.exe",
+    r"C:\Program Files\Vantage Markets MT5 Terminal\terminal64.exe",
     r"C:\Program Files (x86)\MetaTrader 5\terminal64.exe",
-    r"C:\MetaTrader 5\terminal64.exe",
 ]
 
 MODEL_MAP = {
-    "ticks": 0,       # Every tick (most accurate)
-    "ohlc":  1,       # OHLC M1 (open prices of M1 bars)
-    "open":  2,       # Open prices only (fastest)
-    "m1":    1,       # alias
+    "ticks": 0,   # Every tick
+    "ohlc":  1,   # 1 minute OHLC
+    "m1":    1,
+    "open":  2,   # Open prices only
 }
 
 TIMEFRAME_MAP = {
     "1m": "M1", "5m": "M5", "15m": "M15", "30m": "M30",
     "1h": "H1", "4h": "H4", "1d": "D1", "1w": "W1",
-    # already-mapped strings pass through:
     "M1": "M1", "M5": "M5", "M15": "M15", "M30": "M30",
     "H1": "H1", "H4": "H4", "D1": "D1", "W1": "W1",
 }
 
 
-def _find_terminal() -> str:
-    """Return path to terminal64.exe or empty string if not found."""
+def _safe_is_file(p: pathlib.Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(p: pathlib.Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def _dedup_paths():
+    seen = set()
+    out = []
     for p in _CANDIDATE_PATHS:
-        if p and pathlib.Path(p).is_file():
-            return str(p)
-    return ""
+        if not p:
+            continue
+        norm = str(pathlib.Path(p))
+        key = norm.lower()
+        if key not in seen and _safe_is_file(pathlib.Path(norm)):
+            seen.add(key)
+            out.append(norm)
+    return out
+
+
+def _running_terminal_pids(terminal_path: str) -> list[int]:
+    """Return PIDs of running processes whose executable matches terminal_path."""
+    target = str(pathlib.Path(terminal_path)).lower()
+    pids = []
+    try:
+        import psutil
+        for proc in psutil.process_iter(["pid", "exe"]):
+            try:
+                exe = (proc.info.get("exe") or "").lower()
+                if exe == target:
+                    pids.append(int(proc.info["pid"]))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+    except Exception:
+        pass
+    return pids
+
+
+def _terminal_data_dir(terminal_path: str) -> pathlib.Path | None:
+    """Find %APPDATA%\\MetaQuotes\\Terminal\\<HASH> matching terminal_path via origin.txt."""
+    install_dir = str(pathlib.Path(terminal_path).parent).rstrip("\\/").lower()
+    appdata = os.environ.get("APPDATA")
+    if not appdata:
+        return None
+    mq_root = pathlib.Path(appdata) / "MetaQuotes" / "Terminal"
+    if not _safe_is_dir(mq_root):
+        return None
+    try:
+        subs = list(mq_root.iterdir())
+    except OSError:
+        return None
+    for sub in subs:
+        if not _safe_is_dir(sub):
+            continue
+        orig = sub / "origin.txt"
+        if not _safe_is_file(orig):
+            continue
+        try:
+            # origin.txt may be UTF-16LE or UTF-8
+            raw = orig.read_bytes()
+            text = raw.decode("utf-16", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+            if text.strip().rstrip("\\/").lower() == install_dir:
+                return sub
+        except Exception:
+            continue
+    return None
+
+
+def list_terminal_eas(terminal_path: str = None) -> list[dict]:
+    """Scan MQL5\\Experts for compiled .ex5 Expert Advisors for the given terminal."""
+    tpath = terminal_path or find_mt5_terminal()
+    if not tpath:
+        return []
+    eas = []
+    seen = set()
+    search_roots = []
+    data_dir = _terminal_data_dir(tpath)
+    if data_dir and _safe_is_dir(data_dir / "MQL5" / "Experts"):
+        search_roots.append(data_dir / "MQL5" / "Experts")
+    prog_exp = pathlib.Path(tpath).parent / "MQL5" / "Experts"
+    if _safe_is_dir(prog_exp):
+        search_roots.append(prog_exp)
+
+    for root in search_roots:
+        try:
+            files = sorted(root.rglob("*.ex5"))
+        except OSError:
+            continue
+        for f in files:
+            rel = str(f.relative_to(root)).replace("/", "\\")
+            if rel.lower().endswith(".ex5"):
+                ea_ref = rel[:-4]
+            else:
+                ea_ref = rel
+            if ea_ref.lower() in seen:
+                continue
+            seen.add(ea_ref.lower())
+            is_custom = "\\" not in ea_ref
+            eas.append({
+                "name": ea_ref,
+                "label": ea_ref,
+                "custom": is_custom,
+            })
+
+    # Sort custom EAs at the root first, then Advisors/Examples
+    eas.sort(key=lambda x: (0 if x["custom"] else 1, x["name"].lower()))
+    return eas
+
+
+def list_terminals() -> list[dict]:
+    """List installed MT5 terminals with running status and discovered EAs."""
+    out = []
+    for idx, p in enumerate(_dedup_paths()):
+        pids = _running_terminal_pids(p)
+        eas = list_terminal_eas(p)
+        out.append({
+            "path": p,
+            "name": pathlib.Path(p).parent.name,
+            "default": idx == 0,
+            "running": bool(pids),
+            "pids": pids,
+            "eas": eas,
+        })
+    return out
+
+
+def find_mt5_terminal() -> str:
+    """Return preferred path to terminal64.exe or empty string if none found."""
+    paths = _dedup_paths()
+    return paths[0] if paths else ""
+
+
+def resolve_mt5_symbol(crave_symbol: str) -> str:
+    """Map CRAVE symbol (e.g. EURUSD=X, XAUUSD=X) to MT5 broker symbol."""
+    if not crave_symbol:
+        return ""
+    try:
+        from brokers.mt5_agent import SYMBOL_MAP
+        if crave_symbol in SYMBOL_MAP:
+            return SYMBOL_MAP[crave_symbol]
+    except Exception:
+        pass
+    return (
+        crave_symbol.replace("=X", "")
+        .replace("-USD", "USD")
+        .replace("USDT", "USD")
+    )
 
 
 def trigger_mt5_backtest(
@@ -60,65 +218,66 @@ def trigger_mt5_backtest(
     report_dir: str = None,
     login: int = None,
     server: str = None,
+    terminal_path: str = None,
+    relaunch: bool = True,
 ) -> dict:
     """
     Write a tester.ini and launch MT5 terminal in Strategy Tester mode.
-
-    Args:
-        symbol:       Trading symbol, e.g. "EURUSD"
-        strategy_ea:  EA name as it appears in MT5 (without .ex5 extension)
-        from_date:    "YYYY.MM.DD" or "YYYY-MM-DD"
-        to_date:      "YYYY.MM.DD" or "YYYY-MM-DD"
-        deposit:      Starting account balance
-        leverage:     Leverage ratio (e.g. 100 for 1:100)
-        timeframe:    "M15", "H1", etc. (or short forms like "15m", "1h")
-        data_mode:    "ticks" (every tick), "m1"/"ohlc" (OHLC M1), "open" (open prices only)
-        report_dir:   Where to save the INI + HTML report (default: State/backtests/mt5_reports)
-        login:        MT5 account number (optional)
-        server:       MT5 server name (optional)
-
-    Returns:
-        dict with keys: ok, pid (if launched), report_path, ini_path, error (if failed)
     """
-    terminal_path = _find_terminal()
-    if not terminal_path:
+    tpath = terminal_path if (terminal_path and _safe_is_file(pathlib.Path(terminal_path))) else find_mt5_terminal()
+    if not tpath:
         return {
             "ok": False,
-            "error": "MT5 terminal not found. Set MT5_TERMINAL_PATH env var or install MT5 at the standard path.",
+            "error": "MT5 terminal not found. Set MT5_TERMINAL_PATH in .env or install MetaTrader 5.",
         }
 
-    # Normalise dates: accept YYYY-MM-DD and convert to YYYY.MM.DD (MT5 format)
-    from_date_mt5 = str(from_date).replace("-", ".")
-    to_date_mt5   = str(to_date).replace("-", ".")
+    mt5_symbol = resolve_mt5_symbol(symbol)
+    if not mt5_symbol:
+        return {"ok": False, "error": "MT5 symbol is empty."}
 
-    # Resolve timeframe
+    # Resolve EA: strip trailing .ex5 if user typed it; fallback to first available EA if empty
+    ea_name = (strategy_ea or "").strip()
+    if ea_name.lower().endswith(".ex5"):
+        ea_name = ea_name[:-4]
+    if not ea_name:
+        available = list_terminal_eas(tpath)
+        preferred = next((e["name"] for e in available if e["custom"]), None) or (
+            available[0]["name"] if available else r"Advisors\ExpertMACD"
+        )
+        ea_name = preferred
+
+    from_date_mt5 = str(from_date).replace("-", ".")[:10]
+    to_date_mt5   = str(to_date).replace("-", ".")[:10]
     tf = TIMEFRAME_MAP.get(str(timeframe), str(timeframe))
-
-    # Resolve model
     model = MODEL_MAP.get(str(data_mode).lower(), 0)
 
-    # Report directory
     _report_dir = pathlib.Path(report_dir) if report_dir else pathlib.Path("State") / "backtests" / "mt5_reports"
     _report_dir.mkdir(parents=True, exist_ok=True)
 
-    _safe_sym = symbol.replace("=", "_").replace("/", "_")
-    report_path = _report_dir / f"{_safe_sym}_{from_date_mt5}_{to_date_mt5}.html"
-    ini_path    = _report_dir / "tester.ini"
+    _safe_sym = mt5_symbol.replace("=", "_").replace("/", "_")
+    # MT5 Tester writes Report relative to the terminal data folder
+    rel_report_name = f"Reports\\crave_{_safe_sym}_{from_date_mt5}_{to_date_mt5}.html"
+    data_dir = _terminal_data_dir(tpath)
+    actual_report_path = str(data_dir / rel_report_name) if data_dir else rel_report_name
+    ini_path = (_report_dir / "tester.ini").resolve()
 
-    # Build INI content
     lines = [
         "[Tester]",
-        f"Expert={strategy_ea}",
-        f"Symbol={symbol}",
+        f"Expert={ea_name}",
+        f"Symbol={mt5_symbol}",
         f"Period={tf}",
-        f"Deposit={int(deposit)}",
+        f"Deposit={max(100, int(round(float(deposit))))}",
         f"Leverage=1:{int(leverage)}",
         f"Model={model}",
         f"FromDate={from_date_mt5}",
         f"ToDate={to_date_mt5}",
-        f"Report={report_path}",
         "UseDate=1",
-        "OptimizationCriterion=0",
+        "Optimization=0",
+        "ForwardMode=0",
+        "Visual=1",
+        "ReplaceReport=1",
+        "ShutdownTerminal=0",
+        f"Report={rel_report_name}",
         "",
     ]
     if login:
@@ -126,27 +285,61 @@ def trigger_mt5_backtest(
     if server:
         lines.insert(2, f"Server={server}")
 
-    ini_content = "\r\n".join(lines)
-
     try:
-        ini_path.write_text(ini_content, encoding="utf-8")
+        ini_path.write_text("\r\n".join(lines), encoding="utf-8")
     except OSError as e:
         return {"ok": False, "error": f"Could not write tester.ini: {e}"}
 
-    log.info("Launching MT5 Strategy Tester: %s /config:%s", terminal_path, ini_path)
+    # Handle already-running terminal (MT5 ignores /config: if same exe is already open)
+    running_pids = _running_terminal_pids(tpath)
+    relaunched = False
+    if running_pids:
+        if not relaunch:
+            return {
+                "ok": False,
+                "already_running": True,
+                "ini_path": str(ini_path),
+                "error": (
+                    f"{pathlib.Path(tpath).parent.name} is already running (PID {running_pids[0]}). "
+                    "MT5 ignores /config while open — enable 'Relaunch MT5 if running' or pick an idle terminal."
+                ),
+            }
+        try:
+            import psutil
+            for pid in running_pids:
+                try:
+                    p = psutil.Process(pid)
+                    p.terminate()
+                except Exception:
+                    pass
+            # Wait briefly for terminal lock release
+            deadline = time.time() + 8.0
+            while time.time() < deadline and _running_terminal_pids(tpath):
+                time.sleep(0.35)
+            for pid in _running_terminal_pids(tpath):
+                try:
+                    psutil.Process(pid).kill()
+                except Exception:
+                    pass
+            time.sleep(0.5)
+            relaunched = True
+        except Exception as e:
+            return {"ok": False, "error": f"Could not close running MT5 terminal to apply /config: {e}"}
+
+    log.info("Launching MT5 Strategy Tester: %s /config:%s", tpath, ini_path)
     try:
-        proc = subprocess.Popen(
-            [terminal_path, f"/config:{ini_path}"],
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-        )
+        kw = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {}
+        proc = subprocess.Popen([tpath, f"/config:{ini_path}"], **kw)
         return {
             "ok": True,
             "pid": proc.pid,
-            "terminal_path": terminal_path,
-            "report_path": str(report_path),
+            "terminal_path": tpath,
+            "terminal_name": pathlib.Path(tpath).parent.name,
+            "relaunched": relaunched,
+            "report_path": actual_report_path,
             "ini_path": str(ini_path),
-            "symbol": symbol,
-            "ea": strategy_ea,
+            "symbol": mt5_symbol,
+            "ea": ea_name,
             "from_date": from_date_mt5,
             "to_date": to_date_mt5,
             "timeframe": tf,
@@ -156,8 +349,3 @@ def trigger_mt5_backtest(
         }
     except OSError as e:
         return {"ok": False, "error": f"Failed to launch MT5 terminal: {e}", "ini_path": str(ini_path)}
-
-
-def find_mt5_terminal() -> str:
-    """Public helper to check if MT5 is available."""
-    return _find_terminal()

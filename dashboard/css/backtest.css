@@ -12,77 +12,255 @@
 }
 
 /* ── Launch form ─────────────────────────────────────────── */
-.bt-launch {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-  align-items: end;
-  gap: var(--space-3);
+.bt-launch-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
+
+.bt-core-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 960px) { .bt-core-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .bt-core-grid { grid-template-columns: 1fr; } }
+
+.bt-config-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+@media (max-width: 900px) { .bt-config-cards { grid-template-columns: 1fr; } }
+
+.bt-card {
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.bt-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bt-card-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-bright, #60a5fa);
+}
+
+.bt-card-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 520px) { .bt-card-grid-2 { grid-template-columns: 1fr; } }
 
 .bt-field {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: 5px;
+  min-width: 0;
 }
 
 .bt-field label {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bt-field input,
 .bt-field select {
-  background: var(--bg-elevated);
+  width: 100%;
+  box-sizing: border-box;
+  height: 36px;
+  background: #080d16;
   border: 1px solid var(--border-default);
-  border-radius: var(--radius);
+  border-radius: 8px;
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13px;
   padding: 6px 10px;
-  min-width: 140px;
   outline: none;
-  transition: border-color 0.15s;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 
 .bt-field input:focus,
 .bt-field select:focus {
-  border-color: var(--border-focus);
+  border-color: var(--accent-secondary, #3b82f6);
+  box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16);
+}
+
+/* ── Split bar + slider ──────────────────────────────────── */
+.bt-split-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bt-split-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+.bt-split-pill-is {
+  background: rgba(59, 130, 246, 0.16);
+  color: #93c5fd;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-weight: 600;
+}
+.bt-split-pill-oos {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fcd34d;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-weight: 600;
+}
+.bt-split-track {
+  display: flex;
+  height: 4px;
+  border-radius: 99px;
+  overflow: hidden;
+  background: rgba(245, 158, 11, 0.35);
+}
+.bt-split-fill {
+  background: #3b82f6;
+  transition: width 0.12s ease;
+}
+.bt-range {
+  width: 100%;
+  margin: 2px 0 0;
+  accent-color: #3b82f6;
+  cursor: pointer;
+}
+
+/* ── MT5 Strategy Tester card section ─────────────────────── */
+.bt-mt5-box {
+  background: rgba(8, 13, 22, 0.72);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bt-mt5-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.bt-mt5-toggle-lbl {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.bt-mt5-toggle-lbl input[type="checkbox"],
+.bt-check-inline input[type="checkbox"] {
+  accent-color: var(--accent-secondary, #3b82f6);
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+}
+.bt-mt5-badge {
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  padding: 2px 8px;
+  border-radius: 99px;
+  background: var(--bg-overlay);
+  color: var(--text-muted);
+}
+.bt-mt5-badge.ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+}
+.bt-mt5-badge.warn {
+  background: rgba(245, 158, 11, 0.14);
+  color: #fbbf24;
+}
+.bt-mt5-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+.bt-check-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+/* ── Action footer bar ───────────────────────────────────── */
+.bt-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
 }
 
 /* ── Buttons ─────────────────────────────────────────────── */
 .bt-btn {
   background: var(--accent-primary);
   border: none;
-  border-radius: var(--radius);
+  border-radius: 8px;
   color: #fff;
   cursor: pointer;
   font-family: var(--font-sans);
   font-size: 13px;
   font-weight: 600;
-  padding: 7px 18px;
-  transition: opacity 0.15s, background 0.15s;
+  padding: 9px 20px;
+  transition: opacity 0.15s, background 0.15s, transform 0.1s;
   white-space: nowrap;
-  align-self: flex-end;
+  box-shadow: 0 4px 14px rgba(37, 99, 235, 0.28);
 }
 
-.bt-btn:hover  { opacity: 0.88; }
-.bt-btn:active { opacity: 0.75; }
-.bt-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.bt-btn:hover  { opacity: 0.92; }
+.bt-btn:active { opacity: 0.8; transform: translateY(1px); }
+.bt-btn:disabled { opacity: 0.4; cursor: not-allowed; box-shadow: none; }
 
 .bt-btn.danger {
   background: var(--red);
+  box-shadow: none;
 }
 
 /* ── Hint text below form ────────────────────────────────── */
 .bt-hint {
   font-size: 12px;
   color: var(--text-muted);
-  margin-top: var(--space-2);
   line-height: 1.5;
-  width: 100%;
+  flex: 1;
+  min-width: 240px;
 }
 
 /* ── Banners (error / warn) ──────────────────────────────── */

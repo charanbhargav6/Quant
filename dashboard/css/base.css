@@ -14,6 +14,9 @@
   --bg-overlay:   #1a2232;
   --bg-hover:     #1e2a3d;
   --bg-active:    #243047;
+  --surface-1:    #0b111c;
+  --surface-2:    #111827;
+  --surface-3:    #182235;
 
   /* Borders */
   --border-subtle:  rgba(255,255,255,0.04);
@@ -29,12 +32,15 @@
 
   /* Status Colors */
   --green:      #10b981;
+  --success:    #10b981;
   --green-dim:  rgba(16,185,129,0.12);
   --green-text: #34d399;
   --red:        #ef4444;
+  --danger:     #ef4444;
   --red-dim:    rgba(239,68,68,0.12);
   --red-text:   #f87171;
   --amber:      #f59e0b;
+  --warning:    #f59e0b;
   --amber-dim:  rgba(245,158,11,0.12);
   --amber-text: #fbbf24;
   --purple:     #8b5cf6;
