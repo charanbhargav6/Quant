@@ -350,6 +350,9 @@ def list_backtestable():
             out.append({"ref": "candidate:" + str(c.get("id")), "name": c.get("name"), "kind": "candidate", "backtestable": ok,
                         "symbol": (c.get("instruments") or ["EURUSD=X"])[0], "live_ready": False,
                         "reason": None if ok else f"status={c.get('status')}: no executable adapter attached"})
+    if "ema_cross_smoke" in _REG and not any(x.get("ref") in ("custom:ema_cross_smoke", "adapter:ema_cross_smoke") for x in out):
+        out.append({"ref": "custom:ema_cross_smoke", "name": "EMA Cross (Smoke Test)", "kind": "custom",
+                    "backtestable": True, "symbol": "EURUSD=X", "live_ready": False, "reason": None})
     return out
 
 # ═════════════════════════════════════════════════════════════════════════════
