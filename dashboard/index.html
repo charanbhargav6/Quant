@@ -2322,11 +2322,12 @@ async function loadStrategies() {
         timeframe: c.timeframe || '—',
         live_ready: false,
         _candidate: true,
-        static_backtest: {},
+        static_backtest: c.static_backtest || {},
+        max_drawdown: c.max_drawdown != null ? c.max_drawdown : null,
         trades_db: 0,
         today_pnl: 0,
         overall_pnl: 0,
-        backtest_period: 'Pending review',
+        backtest_period: c.backtest_summary || 'Pending review',
         description: c.idea || '',
       });
     });
@@ -3889,7 +3890,7 @@ window.addEventListener('accountChanged', function(e) {
           </label>
         </div>
         <div style="font-size:12px;color:#94a3b8;line-height:1.5">
-          Load a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">.py</code> file or paste a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">Strategy</code> subclass below.
+          Load a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">.py</code> file or paste a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">Strategy</code> subclass below (note: <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">conf</code> is 0–100, e.g. <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">80.0</code>, and <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">grade</code> is <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">1..3</code>).
           Scanned by the AST safety gate + AI Council before saving — no OS, network, or dynamic exec imports allowed.
         </div>
         <textarea id="sc-code" rows="11" class="crave-textarea"

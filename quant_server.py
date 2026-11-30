@@ -679,7 +679,7 @@ def api_strategies():
 
 @app.route("/api/strategies/candidates")
 def api_strategies_candidates():
-    """Return pending strategy candidates (user-submitted, not yet in registry)."""
+    """Return strategy candidates enriched with their latest backtest job summary."""
     try:
         if _STRATEGY_CANDIDATES_FILE.exists():
             with open(_STRATEGY_CANDIDATES_FILE, "r", encoding="utf-8") as fh:
@@ -689,9 +689,51 @@ def api_strategies_candidates():
     except Exception as e:
         return jsonify({"candidates": [], "_error": str(e)})
 
+    # Enrich each candidate with its latest backtest job from jobs DB (non-blocking)
+    jobs_by_ref = {}
+    try:
+        from backtesting.pipeline import store as _bt_store
+        for j in _bt_store.list_jobs(100):
+            ref = str(j.get("strategy_ref") or "")
+            if ref and ref not in jobs_by_ref:
+                jobs_by_ref[ref] = j
+    except Exception:
+        pass
+
+    enriched = []
+    for c in cands:
+        item = dict(c)
+        cid = str(item.get("id") or "")
+        adapter = str(item.get("adapter") or "")
+        job = jobs_by_ref.get(adapter) or jobs_by_ref.get(f"custom:{cid}") or jobs_by_ref.get(f"candidate:{cid}")
+        if job:
+            summ = job.get("summary") or {}
+            item["last_job_id"] = job.get("id")
+            item["last_job_status"] = job.get("status")
+            item["last_job_symbol"] = job.get("symbol")
+            item["last_verdict"] = job.get("verdict")
+            if summ:
+                item["static_backtest"] = {
+                    "win_rate": summ.get("win_rate"),
+                    "expectancy_r": summ.get("expectancy_r"),
+                    "profit_factor": summ.get("profit_factor"),
+                    "trades": summ.get("trades"),
+                    "return_pct": summ.get("return_pct"),
+                }
+                if summ.get("max_dd_pct") is not None:
+                    item["max_drawdown"] = -abs(float(summ["max_dd_pct"]))
+            p0, p1 = summ.get("period_first"), summ.get("period_last")
+            ntr = summ.get("trades")
+            st_lbl = job.get("status")
+            if p0 and p1:
+                item["backtest_summary"] = f"{job.get('symbol','')} · {ntr if ntr is not None else 0} trades · {st_lbl}"
+            else:
+                item["backtest_summary"] = f"Backtest {st_lbl} ({job.get('symbol','')})"
+        enriched.append(item)
+
     return jsonify({
-        "candidates": cands,
-        "count":      len(cands),
+        "candidates": enriched,
+        "count":      len(enriched),
         "ts":         datetime.now(timezone.utc).isoformat(),
     })
 

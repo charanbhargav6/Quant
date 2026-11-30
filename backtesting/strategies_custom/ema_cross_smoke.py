@@ -33,11 +33,11 @@ class EmaCrossSmoke(Strategy):
         for i in range(slow, n):
             if ema_fast[i] > ema_slow[i] and ema_fast[i - 1] <= ema_slow[i - 1]:
                 direction[i] = 1
-                conf[i]      = 0.6
-                grade[i]     = 1
+                conf[i]      = 80.0   # engine confidence scale is 0..100
+                grade[i]     = 3      # 1=B+, 2=A, 3=A+
             elif ema_fast[i] < ema_slow[i] and ema_fast[i - 1] >= ema_slow[i - 1]:
                 direction[i] = -1
-                conf[i]      = 0.6
-                grade[i]     = 1
+                conf[i]      = 80.0   # engine confidence scale is 0..100
+                grade[i]     = 3      # 1=B+, 2=A, 3=A+
 
         return Signals(direction=direction, conf=conf, grade=grade, risk_dist=risk_dist)
