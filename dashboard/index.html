@@ -3803,16 +3803,25 @@ window.addEventListener('accountChanged', function(e) {
 
       <div class="crave-notice warn">
         <i data-lucide="shield-alert" width="15" height="15" style="flex-shrink:0;margin-top:2px"></i>
-        <span>New strategies are created as <strong>candidates only</strong>. They require backtesting, AI Council review and your explicit approval before any paper or live deployment.</span>
+        <span>New strategies are created as <strong>candidates only</strong>. They require backtesting, safety/AI review and your explicit approval before any paper or live deployment.</span>
+      </div>
+
+      <div class="crave-mode-tabs" role="tablist" aria-label="Strategy input mode">
+        <button type="button" id="sc-tab-spec" class="crave-mode-tab active" onclick="toggleCodeUpload(false)">
+          <i data-lucide="sparkles" width="14" height="14"></i> Plain English Spec
+        </button>
+        <button type="button" id="sc-tab-code" class="crave-mode-tab" onclick="toggleCodeUpload(true)">
+          <i data-lucide="file-code-2" width="14" height="14"></i> Upload Python (.py)
+        </button>
       </div>
 
       <div class="crave-modal-section">
         <div class="crave-modal-section-title">1 · Core Logic</div>
         <div>
-          <label for="sc-name" class="crave-field-label">Strategy Name</label>
+          <label for="sc-name" class="crave-field-label">Strategy Name <span style="color:#f87171">*</span></label>
           <input id="sc-name" type="text" placeholder="e.g. EMA Crossover Momentum" class="crave-input">
         </div>
-        <div>
+        <div id="sc-idea-wrap">
           <label for="sc-idea" class="crave-field-label">Strategy Idea &amp; Entry Rules <span style="color:#f87171">*</span></label>
           <textarea id="sc-idea" rows="4" class="crave-textarea" placeholder="Describe your entry and exit logic in plain English.&#10;&#10;Example: Buy when the 20 EMA crosses above the 50 EMA on H1 with RSI above 50. Use a 1.5× ATR stop loss. Exit at 2R take profit or when EMA crosses back."></textarea>
         </div>
@@ -3822,8 +3831,9 @@ window.addEventListener('accountChanged', function(e) {
         <div class="crave-modal-section-title">2 · Market &amp; Execution</div>
         <div class="crave-form-grid-2">
           <div>
-            <label for="sc-instruments" class="crave-field-label">Instruments</label>
-            <input id="sc-instruments" type="text" placeholder="e.g. EURUSD, XAUUSD" class="crave-input">
+            <label for="sc-instruments" class="crave-field-label">Instruments <span style="color:#64748b;font-weight:400">(optional)</span></label>
+            <input id="sc-instruments" type="text" placeholder="Leave blank for auto (or e.g. EURUSD=X, XAUUSD=X)" class="crave-input">
+            <div class="crave-field-hint">Blank = auto-resolves benchmark symbols for the Market below.</div>
           </div>
           <div>
             <label for="sc-timeframe" class="crave-field-label">Timeframe</label>
@@ -3845,6 +3855,7 @@ window.addEventListener('accountChanged', function(e) {
           <div>
             <label for="sc-market" class="crave-field-label">Market</label>
             <select id="sc-market" class="crave-select">
+              <option value="auto" selected>Auto / Any Asset</option>
               <option value="forex">Forex</option><option value="gold">Gold/Silver</option>
               <option value="crypto">Crypto</option><option value="india">India</option><option value="us_stocks">US Stocks</option>
             </select>
@@ -3852,7 +3863,7 @@ window.addEventListener('accountChanged', function(e) {
         </div>
       </div>
 
-      <div class="crave-modal-section">
+      <div id="sc-sltp-section" class="crave-modal-section">
         <div class="crave-modal-section-title">3 · Stop Loss &amp; Take Profit</div>
         <div class="crave-form-grid-2">
           <div>
@@ -3868,7 +3879,41 @@ window.addEventListener('accountChanged', function(e) {
 
       <div id="sc-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
 
+      <!-- ── Python Code Upload Section ── -->
+      <div id="sc-code-section" class="crave-modal-section" style="display:none">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div class="crave-modal-section-title" style="margin:0">3 · Python Strategy File (.py)</div>
+          <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px">
+            <i data-lucide="upload" width="13" height="13"></i> Load .py File
+            <input type="file" id="sc-code-file" accept=".py" style="display:none" onchange="loadStrategyPyFile(this)">
+          </label>
+        </div>
+        <div style="font-size:12px;color:#94a3b8;line-height:1.5">
+          Load a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">.py</code> file or paste a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">Strategy</code> subclass below.
+          Scanned by the AST safety gate + AI Council before saving — no OS, network, or dynamic exec imports allowed.
+        </div>
+        <textarea id="sc-code" rows="11" class="crave-textarea"
+          style="font-family:var(--font-mono);font-size:12px;line-height:1.6;resize:vertical"
+          placeholder="import numpy as np&#10;import pandas as pd&#10;from backtesting.pipeline.strategies import Strategy, Signals, ParamSpec&#10;&#10;class MyStrategy(Strategy):&#10;    key = 'my_strat'&#10;    PARAMS = (ParamSpec('period', 14, 5, 40, 1, 'int'),)&#10;    def generate(self, df) -> Signals:&#10;        ..."></textarea>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:4px">
+          <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;color:#cbd5e1">
+            <input type="checkbox" id="sc-auto-backtest" checked style="accent-color:var(--accent-primary);width:15px;height:15px">
+            Auto-run backtest after safety checks pass
+          </label>
+          <span id="sc-audit-badge" style="display:none;font-size:11px;padding:2px 8px;border-radius:12px"></span>
+        </div>
+        <div id="sc-audit-result" style="display:none;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap"></div>
+      </div>
+
       <div class="crave-modal-footer">
+        <div style="display:flex;align-items:center;gap:10px;flex:1">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;color:#94a3b8"
+                 title="Upload a Python .py file instead of describing strategy in plain English">
+            <input type="checkbox" id="sc-toggle-code" onchange="toggleCodeUpload(this.checked)"
+                   style="accent-color:var(--accent-primary)">
+            Python code mode
+          </label>
+        </div>
         <button onclick="closeStrategyCreator()" class="btn btn-secondary">Cancel</button>
         <button onclick="submitStrategyCreator()" class="btn btn-primary" id="sc-submit">
           <i data-lucide="sparkles" width="14" height="14"></i> Generate Specification
@@ -3984,6 +4029,60 @@ function closeStrategyCreator() {
   if (st) st.style.display = 'none';
   const sb = document.getElementById('sc-submit');
   if (sb) { sb.disabled = false; sb.innerHTML = '<i data-lucide="sparkles" width="14" height="14"></i> Generate Specification'; }
+  // Reset code toggle
+  const tog = document.getElementById('sc-toggle-code');
+  if (tog) { tog.checked = false; toggleCodeUpload(false); }
+  const aresult = document.getElementById('sc-audit-result');
+  if (aresult) aresult.style.display = 'none';
+  const abadge = document.getElementById('sc-audit-badge');
+  if (abadge) abadge.style.display = 'none';
+}
+
+function toggleCodeUpload(enabled) {
+  const isCode = Boolean(enabled);
+  const tog         = document.getElementById('sc-toggle-code');
+  const tabSpec     = document.getElementById('sc-tab-spec');
+  const tabCode     = document.getElementById('sc-tab-code');
+  const ideaWrap    = document.getElementById('sc-idea-wrap');
+  const sltpSection = document.getElementById('sc-sltp-section');
+  const codeSection = document.getElementById('sc-code-section');
+  const btn         = document.getElementById('sc-submit');
+
+  if (tog && tog.checked !== isCode) tog.checked = isCode;
+  if (tabSpec) tabSpec.classList.toggle('active', !isCode);
+  if (tabCode) tabCode.classList.toggle('active', isCode);
+  if (ideaWrap)    ideaWrap.style.display    = isCode ? 'none' : '';
+  if (sltpSection) sltpSection.style.display = isCode ? 'none' : '';
+  if (codeSection) codeSection.style.display = isCode ? 'flex' : 'none';
+  if (btn) {
+    btn.innerHTML = isCode
+      ? '<i data-lucide="shield-check" width="14" height="14"></i> Validate &amp; Save Code'
+      : '<i data-lucide="sparkles" width="14" height="14"></i> Generate Specification';
+    lucide.createIcons();
+  }
+  const ar = document.getElementById('sc-audit-result');
+  if (ar) ar.style.display = 'none';
+  const ab = document.getElementById('sc-audit-badge');
+  if (ab) ab.style.display = 'none';
+  const st = document.getElementById('sc-status');
+  if (st) st.style.display = 'none';
+}
+
+function loadStrategyPyFile(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const codeEl = document.getElementById('sc-code');
+    if (codeEl) codeEl.value = String(reader.result || '');
+    const nameEl = document.getElementById('sc-name');
+    if (nameEl && !nameEl.value.trim()) {
+      nameEl.value = file.name.replace(/\.py$/i, '').replace(/[_-]+/g, ' ');
+    }
+    _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Click "Validate & Save Code" to run safety audit.`);
+  };
+  reader.readAsText(file);
+  input.value = '';
 }
 
 function _scStatus(type, msg) {
@@ -4000,6 +4099,86 @@ function _scStatus(type, msg) {
 }
 
 async function submitStrategyCreator() {
+  const isCodeMode = document.getElementById('sc-toggle-code')?.checked;
+
+  if (isCodeMode) {
+    // ── Code upload path ──────────────────────────────────────────────────────
+    const name   = (document.getElementById('sc-name')?.value || '').trim();
+    const code   = (document.getElementById('sc-code')?.value || '').trim();
+    const market = document.getElementById('sc-market')?.value || 'auto';
+    const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
+    const autoBacktest= document.getElementById('sc-auto-backtest')?.checked ?? true;
+
+    if (!code) { _scStatus('error', '⚠ Please paste your Python strategy code.'); return; }
+
+    const btn = document.getElementById('sc-submit');
+    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Validating code…'; }
+    _scStatus('info', 'Running AST safety gate on your code…');
+
+    try {
+      const resp = await fetch('/api/strategies/upload_code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: name || 'Unnamed Code Strategy',
+          code, market,
+          instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
+          run_backtest: autoBacktest,
+          days: 60,
+        })
+      });
+      const data = await resp.json();
+      const auditEl = document.getElementById('sc-audit-result');
+      const badge   = document.getElementById('sc-audit-badge');
+
+      if (resp.ok && data.id) {
+        // Show warnings / AI review if present
+        const notes = [];
+        if (data.ai_review?.summary) notes.push('AI Review: ' + data.ai_review.summary);
+        if (data.warnings?.length) notes.push('⚠ Warnings:\n' + data.warnings.join('\n'));
+        if (notes.length && auditEl) {
+          auditEl.style.display = 'block';
+          auditEl.style.cssText += data.warnings?.length
+            ? ';background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);color:#fbbf24'
+            : ';background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
+          auditEl.textContent = notes.join('\n\n');
+        }
+        if (badge) {
+          badge.style.display = 'inline-block';
+          badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
+          badge.textContent = '✓ Safety passed';
+        }
+        const jobMsg = data.job_ids?.length
+          ? ` · ${data.job_ids.length} backtest(s) queued`
+          : '';
+        _scStatus('success', `✓ Code saved (ID: ${data.id}, class: ${data.class_name})${jobMsg}. Check Backtests for results.`);
+        DS.invalidate('getStrategies');
+        setTimeout(() => { closeStrategyCreator(); if (typeof loadStrategies === 'function') loadStrategies(); }, 3000);
+      } else {
+        // Show errors
+        const errors = data.errors || [];
+        if (auditEl && errors.length) {
+          auditEl.style.display = 'block';
+          auditEl.style.cssText += ';background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.3);color:#f87171';
+          auditEl.textContent = '✗ Safety errors:\n' + errors.join('\n');
+        }
+        if (badge) {
+          badge.style.display = 'inline-block';
+          badge.style.cssText = 'background:rgba(239,68,68,.15);color:#f87171;border:1px solid rgba(239,68,68,.3)';
+          badge.textContent = '✗ Safety failed';
+        }
+        _scStatus('error', '✗ ' + (data.error || 'Validation failed — see errors above.'));
+      }
+    } catch(e) {
+      _scStatus('error', '✗ Network error — is the engine running? ' + e.message);
+    } finally {
+      const btn2 = document.getElementById('sc-submit');
+      if (btn2) { btn2.disabled = false; btn2.innerHTML = '<i data-lucide="shield-check" width="14" height="14"></i> Validate &amp; Save Code'; lucide.createIcons(); }
+    }
+    return;
+  }
+
+  // ── Plain-spec path (original) ────────────────────────────────────────────
   const name       = (document.getElementById('sc-name')?.value || '').trim();
   const idea       = (document.getElementById('sc-idea')?.value || '').trim();
   const instruments= (document.getElementById('sc-instruments')?.value || '').trim();

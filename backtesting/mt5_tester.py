@@ -189,6 +189,94 @@ def find_mt5_terminal() -> str:
     return paths[0] if paths else ""
 
 
+def deploy_replay_ea(terminal_path: str = None, force_compile: bool = False) -> dict:
+    """
+    Ensure mt5/CraveReplayEA.mq5 is compiled to .ex5 and deployed into the
+    target terminal's MQL5\\Experts folder.
+    """
+    import shutil
+    tpath = terminal_path if (terminal_path and _safe_is_file(pathlib.Path(terminal_path))) else find_mt5_terminal()
+    if not tpath:
+        return {"ok": False, "error": "No MT5 terminal found"}
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    mq5_path = root / "mt5" / "CraveReplayEA.mq5"
+    ex5_path = root / "mt5" / "CraveReplayEA.ex5"
+    if not _safe_is_file(mq5_path):
+        return {"ok": False, "error": f"Source missing: {mq5_path}"}
+
+    need_compile = force_compile or not _safe_is_file(ex5_path)
+    if not need_compile:
+        try:
+            need_compile = mq5_path.stat().st_mtime > ex5_path.stat().st_mtime
+        except OSError:
+            need_compile = True
+
+    if need_compile:
+        # Prefer metaeditor64.exe alongside target terminal, fallback to XM/MetaTrader 5
+        editors = [
+            pathlib.Path(tpath).parent / "metaeditor64.exe",
+            pathlib.Path(r"C:\Program Files\XM Global MT5\metaeditor64.exe"),
+            pathlib.Path(r"C:\Program Files\MetaTrader 5\metaeditor64.exe"),
+        ]
+        editor = next((e for e in editors if _safe_is_file(e)), None)
+        if not editor:
+            return {"ok": False, "error": "metaeditor64.exe not found"}
+        try:
+            kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+            subprocess.run(
+                [str(editor), f"/compile:{mq5_path}", "/log"],
+                timeout=30, check=False, **kw,
+            )
+        except Exception as e:
+            return {"ok": False, "error": f"MetaEditor compile failed: {e}"}
+        if not _safe_is_file(ex5_path):
+            log_file = mq5_path.with_suffix(".log")
+            detail = ""
+            if _safe_is_file(log_file):
+                try:
+                    detail = log_file.read_text(encoding="utf-16", errors="ignore")[-400:]
+                except Exception:
+                    detail = ""
+            return {"ok": False, "error": f"Compilation produced no .ex5. {detail}".strip()}
+
+    deployed = []
+    data_dir = _terminal_data_dir(tpath)
+    if data_dir:
+        dest_dir = data_dir / "MQL5" / "Experts"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / "CraveReplayEA.ex5"
+            shutil.copy2(ex5_path, dest)
+            deployed.append(str(dest))
+        except OSError as e:
+            log.warning("Could not copy CraveReplayEA.ex5 to data_dir: %s", e)
+
+    if not deployed:
+        return {"ok": False, "error": f"Could not deploy CraveReplayEA.ex5 to terminal data dir ({tpath})"}
+    return {"ok": True, "ex5_path": str(ex5_path), "deployed": deployed}
+
+
+def get_replay_csv_status() -> dict:
+    """Return existence and metadata of Common\\Files\\crave_replay.csv."""
+    import json
+    appdata = os.environ.get("APPDATA") or str(pathlib.Path.home() / "AppData" / "Roaming")
+    common = pathlib.Path(appdata) / "MetaQuotes" / "Terminal" / "Common" / "Files"
+    csv_path = common / "crave_replay.csv"
+    meta_path = common / "crave_replay_meta.json"
+    meta = {}
+    if _safe_is_file(meta_path):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "exists": _safe_is_file(csv_path),
+        "path": str(csv_path),
+        "meta": meta,
+    }
+
+
 def resolve_mt5_symbol(crave_symbol: str) -> str:
     """Map CRAVE symbol (e.g. EURUSD=X, XAUUSD=X) to MT5 broker symbol."""
     if not crave_symbol:
@@ -235,16 +323,21 @@ def trigger_mt5_backtest(
     if not mt5_symbol:
         return {"ok": False, "error": "MT5 symbol is empty."}
 
-    # Resolve EA: strip trailing .ex5 if user typed it; fallback to first available EA if empty
+    # Resolve EA: strip trailing .ex5 if user typed it; auto-deploy CraveReplayEA when used
     ea_name = (strategy_ea or "").strip()
     if ea_name.lower().endswith(".ex5"):
         ea_name = ea_name[:-4]
     if not ea_name:
         available = list_terminal_eas(tpath)
-        preferred = next((e["name"] for e in available if e["custom"]), None) or (
-            available[0]["name"] if available else r"Advisors\ExpertMACD"
+        replay = next((e["name"] for e in available if e["name"].lower() == "cravereplayea"), None)
+        preferred = replay or next((e["name"] for e in available if e["custom"]), None) or (
+            available[0]["name"] if available else "CraveReplayEA"
         )
         ea_name = preferred
+    if ea_name.lower() == "cravereplayea":
+        dep = deploy_replay_ea(tpath)
+        if not dep.get("ok"):
+            return {"ok": False, "error": f"CraveReplayEA deploy failed: {dep.get('error')}"}
 
     from_date_mt5 = str(from_date).replace("-", ".")[:10]
     to_date_mt5   = str(to_date).replace("-", ".")[:10]

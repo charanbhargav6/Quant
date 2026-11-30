@@ -35,10 +35,12 @@
     const custom = eas.filter(e => e.custom);
     const builtin = eas.filter(e => !e.custom);
     let html = '';
-    if (custom.length) html += `<optgroup label="Custom EAs">${custom.map(e => `<option value="${esc(e.name)}">${esc(e.label || e.name)}</option>`).join('')}</optgroup>`;
+    if (custom.length) html += `<optgroup label="Custom EAs">${custom.map(e => `<option value="${esc(e.name)}" ${e.name.toLowerCase() === 'cravereplayea' ? 'selected' : ''}>${esc(e.label || e.name)}${e.name.toLowerCase() === 'cravereplayea' ? ' (CRAVE Replay)' : ''}</option>`).join('')}</optgroup>`;
     if (builtin.length) html += `<optgroup label="Built-in Advisors">${builtin.map(e => `<option value="${esc(e.name)}">${esc(e.label || e.name)}</option>`).join('')}</optgroup>`;
-    if (!html) html = `<option value="">Auto-detect first available EA</option>`;
+    if (!html) html = `<option value="CraveReplayEA">CraveReplayEA (CRAVE Replay)</option>`;
     eaSel.innerHTML = html;
+    const replayOpt = Array.from(eaSel.options).find(o => o.value.toLowerCase() === 'cravereplayea');
+    if (replayOpt) eaSel.value = replayOpt.value;
   }
   function applyMt5Status(r) {
     st.mt5 = r || null;
@@ -186,10 +188,15 @@
       ' Needs MT5 terminal running on the bot machine.';
   }
   function fillCaps() {
-    const sel = st.root.querySelector('#bt-strat'); const g = { registry: [], candidate: [] };
-    (st.caps.strategies || []).forEach(s => g[s.kind === 'candidate' ? 'candidate' : 'registry'].push(s));
+    const sel = st.root.querySelector('#bt-strat'); const g = { registry: [], candidate: [], custom: [] };
+    (st.caps.strategies || []).forEach(s => {
+      if (s.kind === 'custom') g.custom.push(s);
+      else if (s.kind === 'candidate') g.candidate.push(s);
+      else g.registry.push(s);
+    });
     const opt = s => `<option value="${esc(s.ref)}" ${s.backtestable ? '' : 'disabled'}>${esc(s.name)}${s.backtestable ? '' : ' (no adapter)'}</option>`;
     sel.innerHTML = `<optgroup label="Registered strategies">${g.registry.map(opt).join('')}</optgroup>` +
+      (g.custom.length ? `<optgroup label="Uploaded Python strategies">${g.custom.map(opt).join('')}</optgroup>` : '') +
       (g.candidate.length ? `<optgroup label="Generated candidates">${g.candidate.map(opt).join('')}</optgroup>` : '');
     const first = (st.caps.strategies || []).find(s => s.backtestable);
     // Symbol dropdown — all known symbols, group by type

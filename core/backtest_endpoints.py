@@ -320,12 +320,13 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
 
     @app.route("/api/backtests/mt5_status", methods=["GET"])
     def bt_mt5_status():
-        """Check installed MT5 terminals, running state, and available .ex5 EAs."""
-        from backtesting.mt5_tester import find_mt5_terminal, list_terminals
+        """Check installed MT5 terminals, running state, available .ex5 EAs, and replay CSV status."""
+        from backtesting.mt5_tester import find_mt5_terminal, list_terminals, get_replay_csv_status
         path = find_mt5_terminal()
         terminals = list_terminals()
         return jsonify({
             "found": bool(path),
             "path": path or None,
             "terminals": terminals,
+            "replay_csv": get_replay_csv_status(),
         })

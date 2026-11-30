@@ -787,6 +787,15 @@ def api_strategies_create():
     instruments = data.get("instruments") or []
     if not isinstance(instruments, list):
         instruments = [str(instruments)]
+    market_raw  = str(data.get("market") or "auto")
+    # ── auto-resolve instruments when user left them blank ────────────────────
+    if not instruments:
+        try:
+            from backtesting.pipeline.instrument_resolver import resolve_instruments as _res_inst
+            instruments = _res_inst(market_raw, [])
+        except Exception as _rexc:
+            log.warning("instrument_resolver failed: %s", _rexc)
+            instruments = ["EURUSD=X"]
     timeframe   = str(data.get("timeframe") or "1H").upper()
 
     try:
@@ -821,7 +830,7 @@ def api_strategies_create():
         "name":             name,
         "idea":             idea,
         "adapter":          adapter or None,
-        "market":           str(data.get("market") or "auto"),
+        "market":           market_raw,
         "instruments":      instruments,
         "timeframe":        timeframe,
         "entry_conditions": str(data.get("entry_conditions") or ""),
@@ -850,6 +859,142 @@ def api_strategies_create():
         return jsonify({"error": f"Failed to save strategy: {e}"}), 500
 
     return jsonify({"id": candidate_id, "status": "pending_spec", "spec": spec}), 201
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# /api/strategies/upload_code  — Python strategy upload with AST safety gate
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.route("/api/strategies/upload_code", methods=["POST"])
+def api_strategies_upload_code():
+    """
+    Accept a user-uploaded Python strategy file, run AST safety validation,
+    save to strategies_custom/, and optionally auto-submit a backtest.
+
+    Request JSON:
+        name         : str    — human name (required)
+        code         : str    — Python source (required)
+        market       : str    — e.g. "forex" / "auto"
+        instruments  : list   — CRAVE tickers; [] → auto-resolved
+        run_backtest : bool   — if True, auto-submit backtest after save
+        days         : int    — lookback days for auto-backtest (default 60)
+    """
+    data = request.get_json(force=True) or {}
+
+    name = (data.get("name") or "").strip()
+    code = (data.get("code") or "").strip()
+    if not name:
+        return jsonify({"error": "Field 'name' is required"}), 400
+    if not code:
+        return jsonify({"error": "Field 'code' is required"}), 400
+
+    # ── Layer 1: AST safety gate ──────────────────────────────────────────────
+    try:
+        from backtesting.pipeline.code_validator import validate_strategy_code, ai_review_strategy_code
+        vr = validate_strategy_code(code)
+    except Exception as exc:
+        return jsonify({"error": f"Validator internal error: {exc}"}), 500
+
+    if not vr.ok:
+        return jsonify({
+            "error": "Safety validation failed (AST gate)",
+            "errors": vr.errors,
+            "warnings": vr.warnings,
+        }), 422
+
+    class_name = vr.class_name
+
+    # ── Layer 2: AI Council code audit (if configured; never executes code) ──
+    ai_review = ai_review_strategy_code(code, class_name=class_name)
+    if ai_review.get("reviewed") and not ai_review.get("safe", True):
+        return jsonify({
+            "error": "AI Council flagged code as unsafe",
+            "errors": ai_review.get("concerns") or [ai_review.get("summary", "Unsafe logic detected")],
+            "warnings": vr.warnings,
+            "ai_review": ai_review,
+        }), 422
+
+    # ── Instrument resolution ─────────────────────────────────────────────────
+    market_raw  = str(data.get("market") or "auto")
+    instruments = data.get("instruments") or []
+    if not isinstance(instruments, list):
+        instruments = [str(instruments)]
+    if not instruments:
+        try:
+            from backtesting.pipeline.instrument_resolver import resolve_instruments as _res
+            instruments = _res(market_raw, [])
+        except Exception:
+            instruments = ["EURUSD=X"]
+
+    # ── Save to strategies_custom/<id>.py ─────────────────────────────────────
+    import uuid as _uuid
+    cid = "custom_" + _uuid.uuid4().hex[:8]
+    custom_dir = Path(__file__).parent / "backtesting" / "strategies_custom"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    py_path = custom_dir / f"{cid}.py"
+    try:
+        py_path.write_text(code, encoding="utf-8")
+    except Exception as exc:
+        return jsonify({"error": f"File write failed: {exc}"}), 500
+
+    # ── Also record in strategy_candidates.json ───────────────────────────────
+    try:
+        _STRATEGY_CANDIDATES_FILE.parent.mkdir(parents=True, exist_ok=True)
+        existing = []
+        if _STRATEGY_CANDIDATES_FILE.exists():
+            with open(_STRATEGY_CANDIDATES_FILE, "r", encoding="utf-8") as fh:
+                existing = json.load(fh)
+        existing.append({
+            "id":           cid,
+            "name":         name,
+            "idea":         f"User-uploaded Python strategy. Class: {class_name}",
+            "adapter":      f"custom:{cid}",
+            "market":       market_raw,
+            "instruments":  instruments,
+            "class_name":   class_name,
+            "py_file":      str(py_path),
+            "status":       "pending_backtest",
+            "created_at":   datetime.now(timezone.utc).isoformat(),
+            "source":       "upload",
+            "ast_warnings": vr.warnings,
+            "ai_review":    ai_review,
+        })
+        with open(_STRATEGY_CANDIDATES_FILE, "w", encoding="utf-8") as fh:
+            json.dump(existing, fh, indent=2)
+    except Exception as exc:
+        log.warning("Could not update strategy_candidates.json: %s", exc)
+
+    # ── Auto-submit backtest (opt-in) ─────────────────────────────────────────
+    job_ids = []
+    if data.get("run_backtest"):
+        days = max(30, min(365, int(data.get("days") or 60)))
+        mt5_trig = bool(data.get("mt5_trigger", False))
+        try:
+            from core.backtest_endpoints import submit_backtest
+            for sym in instruments[:3]:   # max 3 symbols for auto-backtest
+                jid = submit_backtest(
+                    f"custom:{cid}",
+                    symbol=sym,
+                    days=days,
+                    deposit=10000,
+                    leverage=100,
+                    mt5_trigger=mt5_trig,
+                )
+                if jid:
+                    job_ids.append({"symbol": sym, "job_id": jid})
+        except Exception as exc:
+            log.warning("Auto-backtest submit failed: %s", exc)
+
+    return jsonify({
+        "id":          cid,
+        "class_name":  class_name,
+        "py_file":     str(py_path),
+        "instruments": instruments,
+        "warnings":    vr.warnings,
+        "ai_review":   ai_review,
+        "status":      "saved",
+        "job_ids":     job_ids,
+    }), 201
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -221,12 +221,19 @@ class LegacyAdapterStrategy(Strategy):
 for _k in ("hybrid", "structure", "orderflow"):
     pass
 
+# ── Smoke test strategy (EMA crossover — no edge, pipeline verification only) ─
+try:
+    from backtesting.strategies_custom.ema_cross_smoke import EmaCrossSmoke
+    register_strategy(EmaCrossSmoke)
+except Exception:
+    pass   # not critical if import fails
+
 # ═════════════════════════════════════════════════════════════════════════════
 REGISTRY_MAP = {                       # strategy_registry id -> (kind, key)
     "orderflow_btc":  ("legacy", "orderflow"),
     "trend_pa_forex": ("native", "trend_pa"),
 }
-CANDIDATE_ADAPTERS = {"trend_pa", "vol_breakout", "hybrid", "structure", "orderflow"}
+CANDIDATE_ADAPTERS = {"trend_pa", "vol_breakout", "hybrid", "structure", "orderflow", "ema_cross_smoke"}
 
 def _registry_def(sid):
     try:
@@ -243,7 +250,13 @@ def default_symbol(sdef: dict) -> str:
     ins = sdef.get("instruments") or []
     for i in ins:
         if i in SYMBOL_MAP: return i
-    return ins[0] if ins else "EURUSD=X"
+    if ins:
+        return ins[0]
+    try:
+        from backtesting.pipeline.instrument_resolver import resolve_instruments
+        return resolve_instruments(sdef.get("market", "auto"), [])[0]
+    except Exception:
+        return "EURUSD=X"
 
 def _load_candidates():
     try:
@@ -257,7 +270,33 @@ def build(kind, key, symbol, params=None):
     return LegacyAdapterStrategy(params=params, adapter_key=key, symbol=symbol)
 
 def resolve(ref: str, symbol: str = None):
-    """ref: registry id | 'candidate:<id>' | 'adapter:<key>'  ->  (strategy, info)"""
+    """ref: registry id | 'candidate:<id>' | 'adapter:<key>' | 'custom:<id>'  ->  (strategy, info)"""
+    # ── custom uploaded Python strategy ──────────────────────────────────────
+    if ref.startswith("custom:"):
+        cid = ref.split(":", 1)[1]
+        # Try to load from strategies_custom/<cid>.py
+        import importlib.util as _ilu
+        import pathlib as _pl
+        py_path = _pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py"
+        if not py_path.exists():
+            raise StrategyNotBacktestable(f"Custom strategy file not found: {py_path}")
+        spec_ml = _ilu.spec_from_file_location(f"strategies_custom.{cid}", py_path)
+        mod = _ilu.module_from_spec(spec_ml)
+        spec_ml.loader.exec_module(mod)   # validated by AST gate before save
+        # Find the Strategy subclass
+        strat_cls = None
+        for attr in dir(mod):
+            obj = getattr(mod, attr)
+            try:
+                if isinstance(obj, type) and issubclass(obj, Strategy) and obj is not Strategy:
+                    strat_cls = obj; break
+            except Exception:
+                pass
+        if strat_cls is None:
+            raise StrategyNotBacktestable(f"No Strategy subclass found in {py_path}")
+        sym = symbol or "EURUSD=X"
+        return strat_cls(), {"name": strat_cls.__name__, "symbol": sym, "kind": "custom", "lineage_id": cid}
+    
     if ref.startswith("adapter:"):
         key = ref.split(":", 1)[1]
         if key not in CANDIDATE_ADAPTERS: raise StrategyNotBacktestable(f"unknown adapter '{key}'")
@@ -267,7 +306,9 @@ def resolve(ref: str, symbol: str = None):
         cid = ref.split(":", 1)[-1]
         c = next((x for x in _load_candidates() if x.get("id") == cid), None)
         if not c: raise StrategyNotBacktestable(f"candidate '{cid}' not found")
-        ad = c.get("adapter")
+        ad = c.get("adapter") or ""
+        if str(ad).startswith("custom:"):
+            return resolve(ad, symbol or (c.get("instruments") or ["EURUSD=X"])[0])
         if ad not in CANDIDATE_ADAPTERS:
             raise StrategyNotBacktestable(
                 f"candidate '{c.get('name')}' has status '{c.get('status')}' and no executable adapter. "
@@ -296,10 +337,19 @@ def list_backtestable():
                     "symbol": default_symbol(s), "live_ready": s.get("live_ready"),
                     "reason": None if ok else "no adapter"})
     for c in _load_candidates():
-        ok = c.get("adapter") in CANDIDATE_ADAPTERS
-        out.append({"ref": "candidate:" + str(c.get("id")), "name": c.get("name"), "kind": "candidate", "backtestable": ok,
-                    "symbol": (c.get("instruments") or ["EURUSD=X"])[0], "live_ready": False,
-                    "reason": None if ok else f"status={c.get('status')}: no executable adapter attached"})
+        ad = str(c.get("adapter") or "")
+        if ad.startswith("custom:"):
+            import pathlib as _pl
+            cid = ad.split(":", 1)[1]
+            ok = (_pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py").exists()
+            out.append({"ref": ad, "name": c.get("name"), "kind": "custom", "backtestable": ok,
+                        "symbol": (c.get("instruments") or ["EURUSD=X"])[0], "live_ready": False,
+                        "reason": None if ok else f"custom file {cid}.py missing"})
+        else:
+            ok = ad in CANDIDATE_ADAPTERS
+            out.append({"ref": "candidate:" + str(c.get("id")), "name": c.get("name"), "kind": "candidate", "backtestable": ok,
+                        "symbol": (c.get("instruments") or ["EURUSD=X"])[0], "live_ready": False,
+                        "reason": None if ok else f"status={c.get('status')}: no executable adapter attached"})
     return out
 
 # ═════════════════════════════════════════════════════════════════════════════
