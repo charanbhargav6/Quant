@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import pandas as pd
 from . import settings as S
+from .gates import get_struct_dir as _get_struct_dir, in_kill_zone as _in_kill_zone
 from .strategies import Strategy, Signals
 
 try:
@@ -53,6 +54,7 @@ class SimConfig:
     max_cost_r: float = S.MAX_COST_R
     gap_fills: bool = True
     allow_session_gaps: bool = S.ALLOW_SESSION_GAPS
+    gate_policy: str = "legacy"
 
 UNIVERSAL = ("sl_mult", "min_confidence", "tp_scale")
 
@@ -81,22 +83,27 @@ def simulate_exit(o, h, l, c, d, entry, r, stages, gap_fills=True):
         realized += remaining * (d * (c[-1] - entry) / r)
     return realized, outcome, used, sum(trig)
 
-def regime_labels(df: pd.DataFrame):
-    """Causal 4-way regime: trend/range x high/low vol (rolling medians over ~20 days). -1 = warm-up."""
+def regime_labels(df: pd.DataFrame, bar_minutes: int = None):
+    """Causal 4-way regime: trend/range x high/low vol (scaled by bar_minutes; exact 96/1920/480 on 15m). -1 = warm-up."""
     c = df["close"]
     ret = np.log(c).diff()
-    vol = ret.rolling(96).std()
-    hv = vol > vol.rolling(1920, min_periods=480).median()
-    er = (c - c.shift(96)).abs() / c.diff().abs().rolling(96).sum()
-    tr = er > er.rolling(1920, min_periods=480).median()
-    ok = vol.rolling(1920, min_periods=480).median().notna() & er.rolling(1920, min_periods=480).median().notna()
+    bm = int(bar_minutes or S.BAR_MINUTES)
+    w_short = S.scale_bars_from_15m(96, bm, min_bars=5)
+    w_long = S.scale_bars_from_15m(1920, bm, min_bars=max(20, w_short * 4))
+    w_minp = S.scale_bars_from_15m(480, bm, min_bars=max(10, w_long // 4))
+    vol = ret.rolling(w_short).std()
+    hv = vol > vol.rolling(w_long, min_periods=w_minp).median()
+    er = (c - c.shift(w_short)).abs() / c.diff().abs().rolling(w_short).sum()
+    tr = er > er.rolling(w_long, min_periods=w_minp).median()
+    ok = vol.rolling(w_long, min_periods=w_minp).median().notna() & er.rolling(w_long, min_periods=w_minp).median().notna()
     lab = (tr.astype(int) * 2 + hv.astype(int)).where(ok, -1).to_numpy().astype(int)
     return lab, ["range/low-vol", "range/high-vol", "trend/low-vol", "trend/high-vol"]
 
 class BacktestContext:
     def __init__(self, df: pd.DataFrame, symbol: str, strategy: Strategy, contract_size=None,
                  deposit: float = None, leverage: int = None,
-                 commission_per_lot: float = None, slippage_frac: float = None):
+                 commission_per_lot: float = None, slippage_frac: float = None,
+                 bar_minutes: int = None):
         self.df = df.reset_index(drop=True); self.symbol = symbol; self.strategy = strategy
         self.deposit = float(deposit) if deposit is not None else 10000.0
         self.leverage = int(leverage) if leverage is not None else 100
@@ -104,7 +111,8 @@ class BacktestContext:
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
         self.SP = (d["spread"].to_numpy(float) if "spread" in d else np.zeros(self.n))
-        self.bar_ns = int(np.median(np.diff(self.t))) if self.n > 2 else S.BAR_MINUTES * 60 * 10**9
+        self.bar_ns = int(np.median(np.diff(self.t))) if self.n > 2 else int((bar_minutes or S.BAR_MINUTES) * 60 * 10**9)
+        self.bar_minutes = int(bar_minutes) if bar_minutes else max(1, int(round(self.bar_ns / 60e9)))
         tr = np.maximum.reduce([self.H - self.L, np.abs(self.H - np.r_[np.nan, self.C[:-1]]),
                                 np.abs(self.L - np.r_[np.nan, self.C[:-1]])])
         self.ATR = pd.Series(tr).ewm(alpha=1 / 14, adjust=False).mean().to_numpy()
@@ -113,10 +121,20 @@ class BacktestContext:
         self.asset = ap
         try: self.eff_min_conf = float(get_effective_min_confidence(symbol))
         except Exception: self.eff_min_conf = 40.0
-        self.base_cfg = SimConfig(sl_mult=float(ap.get("sl_mult", 1.5)), min_confidence=self.eff_min_conf,
-                                  min_grade_rank=max(1, {"A+": 3, "A": 2, "B+": 1}.get(ap.get("min_grade", "B+"), 1)),
-                                  commission_px=0.0,
-                                  slippage_frac=slippage_frac if slippage_frac is not None else S.SLIPPAGE_SPREAD_FRAC)
+        gate_policy = getattr(strategy, "GATE_POLICY", "legacy")
+        is_agnostic = (gate_policy == "agnostic")
+        self.base_cfg = SimConfig(
+            sl_mult=float(ap.get("sl_mult", 1.5)),
+            min_confidence=0.0 if is_agnostic else self.eff_min_conf,
+            min_grade_rank=0 if is_agnostic else max(1, {"A+": 3, "A": 2, "B+": 1}.get(ap.get("min_grade", "B+"), 1)),
+            enforce_kill_zones=False if is_agnostic else S.ENFORCE_KILL_ZONES,
+            use_mtf=False if is_agnostic else S.USE_MTF_GATE,
+            use_bias=False if is_agnostic else S.USE_BIAS_GATE,
+            lookahead=S.lookahead_bars_for_tf(self.bar_minutes),
+            commission_px=0.0,
+            slippage_frac=slippage_frac if slippage_frac is not None else S.SLIPPAGE_SPREAD_FRAC,
+            gate_policy=gate_policy,
+        )
         eff_comm = float(commission_per_lot if commission_per_lot is not None else S.COMMISSION_PER_LOT_RT)
         self.contract_size = float(contract_size) if (contract_size is not None and float(contract_size) > 0) else None
         self.contract_size_missing = self.contract_size is None
@@ -131,7 +149,7 @@ class BacktestContext:
                        for s in sorted(PARTIAL_BOOKING, key=lambda s: s["r_level"])]
         self._sig_cache = {}
         self._build_htf(); self._kz = None
-        self.regime, self.regime_names = regime_labels(self.df)
+        self.regime, self.regime_names = regime_labels(self.df, bar_minutes=self.bar_minutes)
 
     # ── causal higher-timeframe frames ──────────────────────────────────────
     def _build_htf(self):
@@ -152,7 +170,6 @@ class BacktestContext:
     def _struct(self, name, k):
         key = (name, k)
         if key not in self._struct_cache:
-            from backtesting.verify_hybrid_backtest import _get_struct_dir
             self._struct_cache[key] = _get_struct_dir(self.htf[name].iloc[max(0, k - 60):k], name)[0]
         return self._struct_cache[key]
 
@@ -171,7 +188,6 @@ class BacktestContext:
 
     def kz_ok(self, j):
         if self._kz is None:
-            from backtesting.verify_hybrid_backtest import _in_kill_zone
             self._kz = np.array([_in_kill_zone(pd.Timestamp(v, tz="UTC"), self.symbol) for v in self.t])
         return bool(self._kz[j])
 

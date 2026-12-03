@@ -72,9 +72,11 @@ def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, 
 # ══ param spaces ═════════════════════════════════════════════════════════════
 def universal_specs(ctx: BacktestContext):
     b = ctx.base_cfg
-    return [ParamSpec("sl_mult", b.sl_mult, max(0.5, b.sl_mult * 0.5), b.sl_mult * 2.0, 0.25),
-            ParamSpec("min_confidence", b.min_confidence, 25, 75, 5),
-            ParamSpec("tp_scale", 1.0, 0.5, 2.0, 0.25)]
+    specs = [ParamSpec("sl_mult", b.sl_mult, max(0.5, b.sl_mult * 0.5), b.sl_mult * 2.0, 0.25)]
+    if getattr(b, "gate_policy", "legacy") != "agnostic":
+        specs.append(ParamSpec("min_confidence", b.min_confidence, 25, 75, 5))
+    specs.append(ParamSpec("tp_scale", 1.0, 0.5, 2.0, 0.25))
+    return specs
 
 def param_space(ctx):
     internal = list(ctx.strategy.PARAMS); return internal, universal_specs(ctx)
@@ -92,17 +94,18 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
     eff_clip = bool(G.get("CLIP_IS_EXITS", False) if clip_is_exits is None else clip_is_exits)
     eff_purge = int(G.get("PURGE_BARS", 0) if purge_bars is None else purge_bars)
     eff_embargo = int(G.get("EMBARGO_BARS", 0) if embargo_bars is None else embargo_bars)
+    is_days, oos_days = S.wfo_window_days_for_tf(getattr(ctx, "bar_minutes", S.BAR_MINUTES))
     internal, uni = param_space(ctx); specs = internal + uni; base = _base(ctx, specs)
-    warm = min(300, ctx.n // 4)
+    warm = min(S.scale_bars_from_15m(300, getattr(ctx, "bar_minutes", S.BAR_MINUTES), min_bars=15), ctx.n // 4)
     t_first, t_last = int(ctx.t[warm]), int(ctx.t[ctx.n - 6])
     wins = []; k = 0
     while True:
-        s = t_first + k * G["OOS_DAYS"] * day; e = s + G["IS_DAYS"] * day; oe = e + G["OOS_DAYS"] * day
+        s = t_first + k * oos_days * day; e = s + is_days * day; oe = e + oos_days * day
         if oe > t_last: break
         wins.append((int(np.searchsorted(ctx.t, s)), int(np.searchsorted(ctx.t, e)), int(np.searchsorted(ctx.t, oe)))); k += 1
     if len(wins) < G["MIN_WINDOWS"]:
         return {"status": "INCONCLUSIVE", "checks": [], "windows": [],
-                "reason": f"{len(wins)} window(s) possible; need ≥ {G['MIN_WINDOWS']} (IS {G['IS_DAYS']}d + OOS {G['OOS_DAYS']}d). Use more days."}
+                "reason": f"{len(wins)} window(s) possible; need ≥ {G['MIN_WINDOWS']} (IS {is_days}d + OOS {oos_days}d). Use more days."}
     rng = np.random.default_rng(G["SEED"])
     trials = [dict(base)]
     while len(trials) < G["MAX_TRIALS"]:

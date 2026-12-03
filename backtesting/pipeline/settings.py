@@ -45,6 +45,33 @@ ENFORCE_KILL_ZONES = False
 USE_MTF_GATE       = True
 USE_BIAS_GATE      = True
 ALLOW_SESSION_GAPS = _b("ALLOW_SESSION_GAPS", False)   # opt-in: treat Fri->Sun FX closures as valid entry gaps
+SCALE_WINDOWS_BY_TF = _b("SCALE_WINDOWS_BY_TF", True)
+
+def scale_bars_from_15m(bars_15m: int, bar_minutes: int = None, min_bars: int = 1) -> int:
+    """Scale a 15m bar window proportionally to target timeframe while keeping 15m exact."""
+    bm = int(bar_minutes or BAR_MINUTES)
+    if bm == 15:
+        return max(min_bars, int(bars_15m))
+    return max(min_bars, int(round(float(bars_15m) * 15.0 / max(1, bm))))
+
+def lookahead_bars_for_tf(bar_minutes: int = None) -> int:
+    """Scale max holding timeout horizon for bar timeframe (exact 200 on 15m)."""
+    bm = int(bar_minutes or BAR_MINUTES)
+    if bm <= 15:
+        return scale_bars_from_15m(LOOKAHEAD_BARS, bm, min_bars=LOOKAHEAD_BARS)
+    return scale_bars_from_15m(LOOKAHEAD_BARS, bm, min_bars=20)
+
+def wfo_window_days_for_tf(bar_minutes: int = None) -> tuple[int, int]:
+    """Return (is_days, oos_days) scaled by bar timeframe without lowering MIN_*_TRADES."""
+    bm = int(bar_minutes or BAR_MINUTES)
+    is_d, oos_d = int(WFO["IS_DAYS"]), int(WFO["OOS_DAYS"])
+    if not SCALE_WINDOWS_BY_TF or bm <= 60:
+        return is_d, oos_d
+    if bm >= 10080:
+        return max(is_d, 520), max(oos_d, 130)
+    if bm >= 1440:
+        return max(is_d, 240), max(oos_d, 60)
+    return max(is_d, 120), max(oos_d, 40)
 
 # ── gates ────────────────────────────────────────────────────────────────────
 MIN_TRADES = _i("MIN_TRADES", 30)

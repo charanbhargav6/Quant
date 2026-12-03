@@ -145,7 +145,8 @@ def run_job(jid):
         try:
             ctx = BacktestContext(bars, symbol, strat, contract_size=meta.get("contract_size"),
                                  deposit=_deposit, leverage=_leverage,
-                                 commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
+                                 commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
+                                 bar_minutes=bar_minutes)
         except ValueError as _cex:
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
                           checks=[{"name": "contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])
@@ -155,7 +156,8 @@ def run_job(jid):
         if ctx.contract_size_missing:
             st.log("contract_size missing in symbol meta; commission=0 assumed unverified for USD/lot sizing", "warn")
         st.phase_progress("data", 0.96, "look-ahead guard (signals must not change with future data)")
-        cz = causality_check(strat, bars.iloc[-3000:].reset_index(drop=True), n_samples=6)
+        cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
+        cz = causality_check(strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes)
         dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars sampled"},
                    {"name": "data coverage", "value": q["coverage"], "op": ">=", "threshold": S.MIN_COVERAGE, "ok": True, "note": f"volume = {q['volume_kind']}"}]
         if ctx.contract_size_missing:

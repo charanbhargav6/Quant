@@ -49,6 +49,8 @@ class StrategyNotBacktestable(ValueError): ...
 
 class Strategy:
     key = "base"; label = "base"; PARAMS: tuple = ()
+    # "legacy" keeps MTF/Bias/conf/grade gates; "agnostic" disables legacy gates unless opted in
+    GATE_POLICY: str = "legacy"
     def __init__(self, params=None, **meta):
         self.params = {p.name: p.default for p in self.PARAMS}
         self.params.update(params or {})
@@ -229,7 +231,7 @@ except Exception:
     pass   # not critical if import fails
 
 # ═════════════════════════════════════════════════════════════════════════════
-REGISTRY_MAP = {                       # strategy_registry id -> (kind, key)
+REGISTRY_MAP = {                       # fallback adapter map for legacy IDs
     "orderflow_btc":  ("legacy", "orderflow"),
     "trend_pa_forex": ("native", "trend_pa"),
 }
@@ -260,9 +262,13 @@ def default_symbol(sdef: dict) -> str:
 
 def _load_candidates():
     try:
-        return json.loads(S.CANDIDATES_FILE.read_text(encoding="utf-8"))
+        from core.strategy_registry import list_strategies
+        return list_strategies()
     except Exception:
-        return []
+        try:
+            return json.loads(S.CANDIDATES_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            return []
 
 def build(kind, key, symbol, params=None):
     if kind == "native":
@@ -270,11 +276,10 @@ def build(kind, key, symbol, params=None):
     return LegacyAdapterStrategy(params=params, adapter_key=key, symbol=symbol)
 
 def resolve(ref: str, symbol: str = None):
-    """ref: registry id | 'candidate:<id>' | 'adapter:<key>' | 'custom:<id>'  ->  (strategy, info)"""
+    """ref: unified strategy id | 'candidate:<id>' | 'adapter:<key>' | 'custom:<id>'  ->  (strategy, info)"""
     # ── custom uploaded Python strategy ──────────────────────────────────────
     if ref.startswith("custom:"):
         cid = ref.split(":", 1)[1]
-        # Try to load from strategies_custom/<cid>.py
         import importlib.util as _ilu
         import pathlib as _pl
         py_path = _pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py"
@@ -283,7 +288,6 @@ def resolve(ref: str, symbol: str = None):
         spec_ml = _ilu.spec_from_file_location(f"strategies_custom.{cid}", py_path)
         mod = _ilu.module_from_spec(spec_ml)
         spec_ml.loader.exec_module(mod)   # validated by AST gate before save
-        # Find the Strategy subclass
         strat_cls = None
         for attr in dir(mod):
             obj = getattr(mod, attr)
@@ -296,75 +300,100 @@ def resolve(ref: str, symbol: str = None):
             raise StrategyNotBacktestable(f"No Strategy subclass found in {py_path}")
         sym = symbol or "EURUSD=X"
         return strat_cls(), {"name": strat_cls.__name__, "symbol": sym, "kind": "custom", "lineage_id": cid}
-    
+
     if ref.startswith("adapter:"):
         key = ref.split(":", 1)[1]
         if key not in CANDIDATE_ADAPTERS: raise StrategyNotBacktestable(f"unknown adapter '{key}'")
         kind = "native" if key in _REG else "legacy"
         return build(kind, key, symbol or "EURUSD=X"), {"name": f"adapter:{key}", "symbol": symbol or "EURUSD=X", "kind": "adapter"}
-    if ref.startswith("candidate:") or ref.startswith("strat_"):
-        cid = ref.split(":", 1)[-1]
-        c = next((x for x in _load_candidates() if x.get("id") == cid), None)
-        if not c: raise StrategyNotBacktestable(f"candidate '{cid}' not found")
-        ad = c.get("adapter") or ""
-        if str(ad).startswith("custom:"):
-            return resolve(ad, symbol or (c.get("instruments") or ["EURUSD=X"])[0])
-        if ad not in CANDIDATE_ADAPTERS:
-            raise StrategyNotBacktestable(
-                f"candidate '{c.get('name')}' has status '{c.get('status')}' and no executable adapter. "
-                "The strategy creator must attach spec['adapter'] (one of "
-                f"{sorted(CANDIDATE_ADAPTERS)}) and optional spec['params'] before it can be backtested.")
-        sym = symbol or (c.get("instruments") or ["EURUSD=X"])[0]
-        kind = "native" if ad in _REG else "legacy"
-        return build(kind, ad, sym, c.get("params")), {"name": c.get("name", cid), "symbol": sym, "kind": "candidate",
-                                                         "lineage_id": c.get("lineage_id") or c.get("parent_id") or cid, "candidate": c}
-    if ref in REGISTRY_MAP:
-        kind, key = REGISTRY_MAP[ref]; sdef = _registry_def(ref)
+
+    # ── unified registry lookup (handles seeded, candidate:<id>, strat_*, custom_*) ──
+    cid = ref.split(":", 1)[-1] if (ref.startswith("candidate:") or ref.startswith("strat_")) else ref
+    sdef = _registry_def(cid) or _registry_def(ref)
+    if sdef:
+        ad = str(sdef.get("adapter") or "")
         sym = symbol or default_symbol(sdef)
-        return build(kind, key, sym), {"name": sdef.get("name", ref), "symbol": sym, "kind": "registry", "lineage_id": ref,
-                                       "live_ready_flag": sdef.get("live_ready")}
-    raise StrategyNotBacktestable(f"strategy '{ref}' has no backtest adapter configured.")
+        if ad.startswith("custom:"):
+            strat, info = resolve(ad, sym)
+            info["name"] = sdef.get("name", info["name"])
+            info["lineage_id"] = sdef.get("lineage_id") or sdef.get("parent_id") or cid
+            return strat, info
+        if ad in CANDIDATE_ADAPTERS:
+            kind = "native" if ad in _REG else "legacy"
+            return build(kind, ad, sym, sdef.get("params")), {
+                "name": sdef.get("name", cid),
+                "symbol": sym,
+                "kind": "registry" if sdef.get("live_ready") else "candidate",
+                "lineage_id": sdef.get("lineage_id") or sdef.get("parent_id") or cid,
+                "live_ready_flag": sdef.get("live_ready"),
+                "candidate": sdef,
+            }
+        if cid in REGISTRY_MAP:
+            kind, key = REGISTRY_MAP[cid]
+            return build(kind, key, sym), {
+                "name": sdef.get("name", cid),
+                "symbol": sym,
+                "kind": "registry",
+                "lineage_id": cid,
+                "live_ready_flag": sdef.get("live_ready"),
+            }
+        raise StrategyNotBacktestable(
+            f"strategy '{sdef.get('name', cid)}' has status '{sdef.get('status')}' and no executable adapter. "
+            f"Attach adapter (one of {sorted(CANDIDATE_ADAPTERS)}) or upload Python code before backtesting."
+        )
+
+    if ref in REGISTRY_MAP:
+        kind, key = REGISTRY_MAP[ref]
+        sym = symbol or "EURUSD=X"
+        return build(kind, key, sym), {"name": ref, "symbol": sym, "kind": "registry", "lineage_id": ref}
+    raise StrategyNotBacktestable(f"strategy '{ref}' not found or has no backtest adapter configured.")
 
 def list_backtestable():
     out = []
-    try:
-        from core.strategy_registry import STRATEGY_DEFS
-    except Exception:
-        STRATEGY_DEFS = []
-    for s in STRATEGY_DEFS:
-        ok = s["id"] in REGISTRY_MAP
-        out.append({"ref": s["id"], "name": s.get("name", s["id"]), "kind": "registry", "backtestable": ok,
-                    "symbol": default_symbol(s), "live_ready": s.get("live_ready"),
-                    "reason": None if ok else "no adapter"})
     for c in _load_candidates():
+        sid = str(c.get("id") or "")
         ad = str(c.get("adapter") or "")
+        if not ad and sid in REGISTRY_MAP:
+            ad = REGISTRY_MAP[sid][1]
+        sym = default_symbol(c)
         if ad.startswith("custom:"):
             import pathlib as _pl
             cid = ad.split(":", 1)[1]
             ok = (_pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py").exists()
-            out.append({"ref": ad, "name": c.get("name"), "kind": "custom", "backtestable": ok,
-                        "symbol": (c.get("instruments") or ["EURUSD=X"])[0], "live_ready": False,
+            out.append({"ref": ad, "id": sid, "name": c.get("name", sid), "kind": "custom", "backtestable": ok,
+                        "symbol": sym, "live_ready": bool(c.get("live_ready")), "enabled": bool(c.get("enabled", True)),
                         "reason": None if ok else f"custom file {cid}.py missing"})
+        elif ad in CANDIDATE_ADAPTERS:
+            is_live = bool(c.get("live_ready"))
+            out.append({"ref": sid, "id": sid, "name": c.get("name", sid),
+                        "kind": "registry" if is_live else "candidate", "backtestable": True,
+                        "symbol": sym, "live_ready": is_live, "enabled": bool(c.get("enabled", True)),
+                        "reason": None})
         else:
-            ok = ad in CANDIDATE_ADAPTERS
-            out.append({"ref": "candidate:" + str(c.get("id")), "name": c.get("name"), "kind": "candidate", "backtestable": ok,
-                        "symbol": (c.get("instruments") or ["EURUSD=X"])[0], "live_ready": False,
-                        "reason": None if ok else f"status={c.get('status')}: no executable adapter attached"})
+            out.append({"ref": sid, "id": sid, "name": c.get("name", sid), "kind": "candidate", "backtestable": False,
+                        "symbol": sym, "live_ready": False, "enabled": bool(c.get("enabled", True)),
+                        "reason": f"status={c.get('status')}: no executable adapter attached"})
     if "ema_cross_smoke" in _REG and not any(x.get("ref") in ("custom:ema_cross_smoke", "adapter:ema_cross_smoke") for x in out):
         out.append({"ref": "custom:ema_cross_smoke", "name": "EMA Cross (Smoke Test)", "kind": "custom",
-                    "backtestable": True, "symbol": "EURUSD=X", "live_ready": False, "reason": None})
+                    "backtestable": True, "symbol": "EURUSD=X", "live_ready": False, "enabled": True, "reason": None})
     return out
 
 # ═════════════════════════════════════════════════════════════════════════════
-def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1):
+def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, bar_minutes: int = None):
     """Look-ahead guard: signal at bar j computed from df[:j+1] must equal the one computed from the full df."""
     n = len(df); rng = np.random.default_rng(seed)
-    lo = min(260, n // 3)
-    idx = sorted(set(rng.integers(lo, n - 2, n_samples).tolist()))
+    base_warm = S.scale_bars_from_15m(260, bar_minutes, min_bars=15) if bar_minutes else 260
+    lo = min(base_warm, max(5, n // 3))
+    hi = max(lo + 1, n - 2)
+    idx = sorted(set(rng.integers(lo, hi, n_samples).tolist()))
     full = strategy.generate(df); bad = []
     for j in idx:
         part = strategy.generate(df.iloc[: j + 1].reset_index(drop=True))
-        a = (int(full.direction[j]), round(float(full.conf[j]), 4), int(full.grade[j]))
-        b = (int(part.direction[j]), round(float(part.conf[j]), 4), int(part.grade[j]))
+        rd_f = float(full.risk_dist[j]) if len(full.risk_dist) > j else np.nan
+        rd_p = float(part.risk_dist[j]) if len(part.risk_dist) > j else np.nan
+        rd_f_cmp = None if np.isnan(rd_f) else round(rd_f, 8)
+        rd_p_cmp = None if np.isnan(rd_p) else round(rd_p, 8)
+        a = (int(full.direction[j]), round(float(full.conf[j]), 4), int(full.grade[j]), rd_f_cmp)
+        b = (int(part.direction[j]), round(float(part.conf[j]), 4), int(part.grade[j]), rd_p_cmp)
         if a != b: bad.append({"bar": int(j), "full": a, "causal": b})
     return {"samples": len(idx), "mismatches": len(bad), "details": bad[:5], "ok": not bad}
