@@ -63,16 +63,22 @@ def _child_candidate(job, strat, info, suggestions, council_resp):
         v = min(sp.hi, max(sp.lo, v)); v = int(round(v)) if sp.kind == "int" else v
         params[sp.name] = v; applied.append({**s, "value": v})
     if not applied or not S.COUNCIL_CREATE_CHILD: return None
-    path = S.CANDIDATES_FILE
-    try: cands = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    except Exception: cands = []
     cid = "strat_" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "_c"
-    cands.append({"id": cid, "name": f"{info['name']} (council v{store.lineage_count(job['lineage_id']) + 1})",
-                  "status": "council_suggested", "adapter": getattr(strat, "adapter_key", strat.key), "params": params,
-                  "instruments": [job["symbol"]], "parent_id": job["strategy_ref"], "lineage_id": job["lineage_id"],
-                  "suggested_changes": applied, "source_job": job["id"], "created_at": store.now(),
-                  "note": "Advisory council suggestion. NOT approved. Must pass the full pipeline on data it has not seen."})
-    tmp = path.with_suffix(".tmp"); tmp.write_text(json.dumps(cands, indent=2), encoding="utf-8"); os.replace(tmp, path)
+    entry = {"id": cid, "name": f"{info['name']} (council v{store.lineage_count(job['lineage_id']) + 1})",
+             "status": "council_suggested", "adapter": getattr(strat, "adapter_key", strat.key), "params": params,
+             "instruments": [job["symbol"]], "parent_id": job["strategy_ref"], "lineage_id": job["lineage_id"],
+             "suggested_changes": applied, "source_job": job["id"], "created_at": store.now(),
+             "enabled": True, "live_ready": False, "source": "council",
+             "note": "Advisory council suggestion. NOT approved. Must pass the full pipeline on data it has not seen."}
+    try:
+        from core.strategy_registry import add_strategy
+        add_strategy(entry)
+    except Exception:
+        path = S.CANDIDATES_FILE
+        try: cands = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        except Exception: cands = []
+        cands.append(entry)
+        tmp = path.with_suffix(".tmp"); tmp.write_text(json.dumps(cands, indent=2), encoding="utf-8"); os.replace(tmp, path)
     return cid
 
 def run_job(jid):
@@ -136,19 +142,34 @@ def run_job(jid):
             st.finish("failed", "NO_DATA", f"Insufficient MT5 data for {symbol}: coverage {q.get('coverage')}. {dsum.get('warning','')}".strip(), error="insufficient data")
             notify.send_telegram(f"❌ <b>Backtest could not run</b>\n{notify.e(info['name'])} · {notify.e(symbol)}\nData coverage {q.get('coverage')} (need ≥ {S.MIN_COVERAGE}).")
             return
-        ctx = BacktestContext(bars, symbol, strat, contract_size=meta.get("contract_size"),
-                             deposit=_deposit, leverage=_leverage,
-                             commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
+        try:
+            ctx = BacktestContext(bars, symbol, strat, contract_size=meta.get("contract_size"),
+                                 deposit=_deposit, leverage=_leverage,
+                                 commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
+        except ValueError as _cex:
+            st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
+                          checks=[{"name": "contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])
+            for p in PHASES[1:]: st.phase_done(p, "skipped")
+            st.finish("failed", "MISSING_CONTRACT_SIZE", str(_cex), error=str(_cex))
+            return
+        if ctx.contract_size_missing:
+            st.log("contract_size missing in symbol meta; commission=0 assumed unverified for USD/lot sizing", "warn")
         st.phase_progress("data", 0.96, "look-ahead guard (signals must not change with future data)")
         cz = causality_check(strat, bars.iloc[-3000:].reset_index(drop=True), n_samples=6)
         dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars sampled"},
                    {"name": "data coverage", "value": q["coverage"], "op": ">=", "threshold": S.MIN_COVERAGE, "ok": True, "note": f"volume = {q['volume_kind']}"}]
+        if ctx.contract_size_missing:
+            dchecks.append({"name": "contract metadata", "value": 1, "op": "==", "threshold": 1, "ok": True,
+                            "note": "WARNING: contract_size unknown (commission=0 only)"})
         st.phase_done("data", "pass" if cz["ok"] else "fail", metrics={"quality": q, "download": dsum, "causality": cz,
                                                                         "contract_size": meta.get("contract_size")}, checks=dchecks)
         if not cz["ok"]:
             for p in PHASES[1:]: st.phase_done(p, "skipped")
             st.finish("failed", "LOOKAHEAD_DETECTED", "Strategy signals change when future bars are added - look-ahead bias. Fix the strategy before backtesting.",
-                      error=json.dumps(cz["details"])); notify.send_telegram(f"🚨 <b>Look-ahead detected</b> in {notify.e(info['name'])}. Backtest aborted."); return
+                      error=json.dumps(cz["details"]))
+            notify.send_telegram(f"🚨 <b>Look-ahead detected</b> in {notify.e(info['name'])}. Backtest aborted — requesting AI Council analysis.")
+            _council_flow(st, job, info, strat, {"verdict": "LOOKAHEAD_DETECTED"}, {"lookahead_details": cz["details"]}, {"return_pct": 0, "trades": 0})
+            return
 
         # ── MT5 trigger happens AFTER Phase 1 (see below) ────────────────────────
         mt5_trigger_result = None
@@ -320,8 +341,10 @@ def _council_flow(st, job, info, strat, summary, diag, m, notified=False):
         txt = notify.summarize_council(out["response"]); sugg = notify.extract_suggestions(out["response"])
         child = _child_candidate(job, strat, info, sugg, out["response"]) if sugg else None
         council.update(summary=txt, suggestions=sugg, child_candidate=child)
-        notify.send_telegram(f"🧠 <b>AI Council review</b> - {notify.e(info['name'])}\n{notify.e(txt)}" +
-                             (f"\n\nSuggested changes saved as unapproved candidate <code>{notify.e(child)}</code>." if child else ""))
+        tg_msg = notify.format_council_telegram(f"AI Council Backtest Review — {info['name']}", out["response"])
+        if child:
+            tg_msg += f"\n\nSaved unapproved candidate: <code>{notify.e(child)}</code>"
+        notify.send_telegram(tg_msg)
     else:
         notify.send_telegram(f"🧠 Council review for {notify.e(info['name'])} is {notify.e(out['status'])}: {notify.e(out.get('error',''))}")
     (store.job_dir(jid) / "council_inbox.json").write_text(json.dumps({"job": jid, "payload": notify.council_payload(job, summary, diag), "result": out}, default=str, indent=1), encoding="utf-8")

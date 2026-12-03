@@ -102,31 +102,56 @@ def build_bars(m1: pd.DataFrame, minutes: int = None) -> pd.DataFrame:
     out["spread"] = out["spread"].fillna(out["spread"].median() if out["spread"].notna().any() else 0.0)
     return out
 
-def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date) -> dict:
-    """Honest data-quality summary. `coverage` = share of expected trading days with a usable session."""
+def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_minutes: int = None) -> dict:
+    """Honest data-quality summary. `coverage` = share of expected trading sessions with usable bars."""
+    bar_minutes = int(bar_minutes or S.BAR_MINUTES)
     crypto = is_crypto(sym)
     exp_days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
     if not crypto:
         exp_days = [d for d in exp_days if d.weekday() < 5]
     if bars.empty:
         return {"ok": False, "coverage": 0.0, "bars": 0, "expected_days": len(exp_days), "reason": "no data"}
-    per_day = bars.groupby(bars["time"].dt.date).size()
-    min_bars = 24 if crypto else 12
-    have = {d for d, n in per_day.items() if n >= min_bars}
-    cov = len([d for d in exp_days if d in have]) / max(1, len(exp_days))
+
     t = bars["time"]
+    if bar_minutes >= 10080:
+        # Weekly bars: compare ISO (year, week) buckets rather than per-day counts
+        iso_exp = {(d.isocalendar()[0], d.isocalendar()[1]) for d in exp_days}
+        iso_have = set(zip(t.dt.isocalendar().year.astype(int), t.dt.isocalendar().week.astype(int)))
+        cov = len(iso_exp & iso_have) / max(1, len(iso_exp))
+        exp_count, have_count = len(iso_exp), len(iso_exp & iso_have)
+        min_total_bars = max(4, min(20, exp_count // 2))
+    elif bar_minutes >= 1440:
+        # Daily bars: 1 bar per active session day is full coverage
+        have_days = set(t.dt.date)
+        cov = len(have_days & set(exp_days)) / max(1, len(exp_days))
+        exp_count, have_count = len(exp_days), len(have_days & set(exp_days))
+        min_total_bars = max(15, min(60, exp_count // 2))
+    else:
+        per_day = bars.groupby(t.dt.date).size()
+        if bar_minutes <= 15:
+            min_bars = 24 if crypto else 12
+        else:
+            bars_per_day_full = max(1, (1440 if crypto else 960) // bar_minutes)
+            min_bars = max(1, bars_per_day_full // 3)
+        have = {d for d, n in per_day.items() if n >= min_bars}
+        cov = len([d for d in exp_days if d in have]) / max(1, len(exp_days))
+        exp_count, have_count = len(exp_days), len(have & set(exp_days))
+        expected_bars = max(1, len(exp_days) * max(1, (1440 if crypto else 960) // bar_minutes))
+        min_total_bars = 600 if bar_minutes <= 15 else max(25, min(600, int(expected_bars * 0.25)))
+
     gaps = t.diff().dt.total_seconds().div(60)
-    # a gap is suspicious if it is >2h and NOT a weekend/holiday closure (fri 21:00 -> sun 21:00 UTC)
+    gap_limit_min = max(120, bar_minutes * 4) if bar_minutes < 1440 else (bar_minutes * 3)
+    # a gap is suspicious if it exceeds gap_limit_min and is NOT a weekend/holiday closure
     wk = (t.dt.dayofweek.isin([4, 5, 6]) | (t.shift(1).dt.dayofweek == 4))
-    bad = gaps[(gaps > 120) & ~wk] if not crypto else gaps[gaps > 120]
+    bad = gaps[(gaps > gap_limit_min) & ~wk] if not crypto else gaps[gaps > gap_limit_min]
     sp = bars["spread"]
     med = float(sp[sp > 0].median()) if (sp > 0).any() else 0.0
     vol_kind = "real" if bars["real_volume"].sum() > 0 else "tick_count"
     return {
-        "ok": cov >= S.MIN_COVERAGE and len(bars) > 600,
+        "ok": cov >= S.MIN_COVERAGE and len(bars) > min_total_bars,
         "coverage": round(float(cov), 4), "bars": int(len(bars)),
         "first": t.iloc[0].isoformat(), "last": t.iloc[-1].isoformat(),
-        "expected_days": len(exp_days), "days_with_data": len(have & set(exp_days)),
+        "expected_days": exp_count, "days_with_data": have_count,
         "suspicious_gaps": int(len(bad)),
         "dup_times": int(t.duplicated().sum()),
         "zero_spread_pct": round(float((sp <= 0).mean() * 100), 2),
@@ -151,6 +176,7 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
         start = end - timedelta(days=days)
     elif days is None:
         days = (end - start).days
+    eff_min = int(bar_minutes or S.BAR_MINUTES)
     m1 = read_days(sym, start, end, cache_dir)
-    bars = build_bars(m1, minutes=bar_minutes) if bar_minutes else build_bars(m1)
-    return bars, quality_report(bars, sym, start, end), load_meta(sym, cache_dir)
+    bars = build_bars(m1, minutes=eff_min)
+    return bars, quality_report(bars, sym, start, end, bar_minutes=eff_min), load_meta(sym, cache_dir)

@@ -52,6 +52,7 @@ class SimConfig:
     commission_px: float = 0.0            # price units, derived from contract size
     max_cost_r: float = S.MAX_COST_R
     gap_fills: bool = True
+    allow_session_gaps: bool = S.ALLOW_SESSION_GAPS
 
 UNIVERSAL = ("sl_mult", "min_confidence", "tp_scale")
 
@@ -114,8 +115,18 @@ class BacktestContext:
         except Exception: self.eff_min_conf = 40.0
         self.base_cfg = SimConfig(sl_mult=float(ap.get("sl_mult", 1.5)), min_confidence=self.eff_min_conf,
                                   min_grade_rank=max(1, {"A+": 3, "A": 2, "B+": 1}.get(ap.get("min_grade", "B+"), 1)),
-                                  commission_px=(commission_per_lot if commission_per_lot is not None else S.COMMISSION_PER_LOT_RT) / contract_size if contract_size else 0.0,
+                                  commission_px=0.0,
                                   slippage_frac=slippage_frac if slippage_frac is not None else S.SLIPPAGE_SPREAD_FRAC)
+        eff_comm = float(commission_per_lot if commission_per_lot is not None else S.COMMISSION_PER_LOT_RT)
+        self.contract_size = float(contract_size) if (contract_size is not None and float(contract_size) > 0) else None
+        self.contract_size_missing = self.contract_size is None
+        if eff_comm > 0.0 and self.contract_size is None:
+            raise ValueError(
+                f"contract_size is missing or non-positive for {symbol} while commission_per_lot={eff_comm} > 0; "
+                "refusing to guess a default contract size."
+            )
+        if self.contract_size is not None and eff_comm > 0.0:
+            self.base_cfg = replace(self.base_cfg, commission_px=eff_comm / self.contract_size)
         self.stages = [(float(s["r_level"]), s["close_pct"] / 100.0, _parse_sl(s["sl_move_to"]))
                        for s in sorted(PARTIAL_BOOKING, key=lambda s: s["r_level"])]
         self._sig_cache = {}
@@ -177,11 +188,12 @@ class BacktestContext:
         return replace(self.base_cfg, **{k: v for k, v in over.items() if v is not None})
 
     # ── the simulation ──────────────────────────────────────────────────────
-    def run(self, params=None, start=0, end=None, on_progress=None, cancel=None, **over):
+    def run(self, params=None, start=0, end=None, exit_end=None, on_progress=None, cancel=None, **over):
         params = params or {}
         cfg = self.config(**{**{k: params[k] for k in UNIVERSAL if k in params}, **over})
         sig = self.signals(params)
         end = self.n - 6 if end is None else min(end, self.n - 6)
+        max_exit_bar = self.n if exit_end is None else min(int(exit_end), self.n)
         stages = [(lv * cfg.tp_scale, fr, s * cfg.tp_scale) for lv, fr, s in self.stages] if cfg.tp_scale != 1.0 else self.stages
         idxs = np.flatnonzero(sig.direction != 0); idxs = idxs[(idxs >= max(start, 1)) & (idxs < end)]
         trades, open_exits = [], []
@@ -190,8 +202,22 @@ class BacktestContext:
         for q, j in enumerate(idxs):
             if cancel and q % 200 == 0: cancel()
             d = int(sig.direction[j]); e = j + 1
+            if e >= max_exit_bar:
+                continue
             T = self.t[j] + self.bar_ns
-            if self.t[e] - self.t[j] > 2 * self.bar_ns: skipped["data_gap"] += 1; continue
+            dt_ns = self.t[e] - self.t[j]
+            if dt_ns > 2 * self.bar_ns:
+                is_weekend_gap = False
+                if cfg.allow_session_gaps:
+                    # Expected FX/metals weekend closure (Fri -> Sun/Mon, <= 60h) or daily/weekly calendar closure
+                    ts_j = pd.Timestamp(int(self.t[j]), tz="UTC")
+                    ts_e = pd.Timestamp(int(self.t[e]), tz="UTC")
+                    if self.bar_ns >= 86_400 * 10**9:
+                        is_weekend_gap = dt_ns <= 4 * 86_400 * 10**9
+                    elif ts_j.dayofweek == 4 and ts_e.dayofweek in (6, 0) and dt_ns <= 60 * 3_600 * 10**9:
+                        is_weekend_gap = True
+                if not is_weekend_gap:
+                    skipped["data_gap"] += 1; continue
             if cfg.enforce_kill_zones and not self.kz_ok(j): skipped["kill_zone"] += 1; continue
             if cfg.use_mtf and not self.mtf_ok(d, T): skipped["mtf"] += 1; continue
             if cfg.use_bias and not self.bias_ok(d, T): skipped["bias"] += 1; continue
@@ -203,7 +229,7 @@ class BacktestContext:
             r = float(rd) if np.isfinite(rd) else float(self.ATR[j] * cfg.sl_mult)
             if not np.isfinite(r) or r <= 0: skipped["bad_atr"] += 1; continue
             entry = self.O[e]
-            fr = min(e + cfg.lookahead, self.n)
+            fr = min(e + cfg.lookahead, max_exit_bar)
             frict = (self.SP[e] * (1 + cfg.slippage_frac) + cfg.commission_px) if cfg.apply_costs else 0.0
             if frict / r > cfg.max_cost_r: skipped["cost"] += 1; continue
             gross, outcome, used, nst = simulate_exit(self.O[e:fr], self.H[e:fr], self.L[e:fr], self.C[e:fr],

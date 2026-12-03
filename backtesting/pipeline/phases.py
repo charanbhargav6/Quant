@@ -86,8 +86,12 @@ def _base(ctx, specs):
     return p
 
 # ══ Phase 3 · Walk-forward (true IS-optimise / OOS-test) ═════════════════════
-def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: None):
+def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: None,
+            clip_is_exits: bool = None, purge_bars: int = None, embargo_bars: int = None):
     G = S.WFO; day = 86_400 * 10**9
+    eff_clip = bool(G.get("CLIP_IS_EXITS", False) if clip_is_exits is None else clip_is_exits)
+    eff_purge = int(G.get("PURGE_BARS", 0) if purge_bars is None else purge_bars)
+    eff_embargo = int(G.get("EMBARGO_BARS", 0) if embargo_bars is None else embargo_bars)
     internal, uni = param_space(ctx); specs = internal + uni; base = _base(ctx, specs)
     warm = min(300, ctx.n // 4)
     t_first, t_last = int(ctx.t[warm]), int(ctx.t[ctx.n - 6])
@@ -111,14 +115,18 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
     rows, oos_all, oos_def_all, is_w = [], [], [], []
     for wi, (a, b, c) in enumerate(wins):
         progress(wi / len(wins), f"window {wi+1}/{len(wins)}: optimising {len(trials)} trials in-sample"); cancel()
+        is_end = max(a + 1, b - max(0, eff_purge))
+        is_exit_end = b if eff_clip else None
+        oos_start = min(c - 1, b + max(0, eff_embargo)) if eff_embargo > 0 else b
+        oos_exit_end = c if eff_clip else None
         best, best_score, best_is = None, -1e9, None
         for tr in trials:
-            res = ctx.run(tr, start=a, end=b); m = summarize(res["trades"], curve_points=2)
+            res = ctx.run(tr, start=a, end=is_end, exit_end=is_exit_end); m = summarize(res["trades"], curve_points=2)
             score = m["expectancy_r"] * np.sqrt(min(m["trades"], 100)) if m["trades"] >= G["MIN_IS_TRADES"] else -1e9
             if score > best_score: best, best_score, best_is = tr, score, m
         if best is None: best, best_is = trials[0], summarize([])
-        oos = ctx.run(best, start=b, end=c); mo = summarize(oos["trades"], curve_points=2)
-        oos_d = ctx.run(trials[0], start=b, end=c); md = summarize(oos_d["trades"], curve_points=2)
+        oos = ctx.run(best, start=oos_start, end=c, exit_end=oos_exit_end); mo = summarize(oos["trades"], curve_points=2)
+        oos_d = ctx.run(trials[0], start=oos_start, end=c, exit_end=oos_exit_end); md = summarize(oos_d["trades"], curve_points=2)
         oos_all += oos["trades"]; oos_def_all += oos_d["trades"]
         is_w.append((best_is["expectancy_r"], best_is["trades"]))
         rows.append({"window": wi + 1, "is_start": pd.Timestamp(ctx.t[a], tz="UTC").strftime("%Y-%m-%d"),
