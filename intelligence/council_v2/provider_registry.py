@@ -154,19 +154,18 @@ class OpenAIProvider(_BaseProvider):
 
 class ProviderRegistry:
     """
-    Manages all configured providers and routes calls by priority.
-    Thread-safe via stateless provider instances (all state in .env).
+    Manages all configured providers and routes calls via the shared LLMRouter.
     """
 
     def __init__(self):
-        self._providers: list[_BaseProvider] = [
-            GroqProvider(),
-            OpenRouterProvider(),
-            OpenAIProvider(),
-        ]
+        from intelligence.llm_router import get_llm_router
+        self._router = get_llm_router()
 
     def available_providers(self) -> list[str]:
-        return [p.name for p in self._providers if p.available()]
+        return self._router.available_providers()
+
+    def provider_status(self) -> dict:
+        return self._router.provider_status()
 
     def chat(
         self,
@@ -177,36 +176,18 @@ class ProviderRegistry:
     ) -> tuple[str, str]:
         """
         Call LLMs in priority order. Returns (response_text, provider_name).
-        prefer: try this provider first (e.g. "groq" or "openrouter")
-        exclude: skip these provider names (e.g. if already used by another agent)
         """
-        exclude = exclude or []
-        ordered = list(self._providers)
-
-        # Move preferred provider to front
-        if prefer:
-            ordered = sorted(ordered, key=lambda p: 0 if p.name == prefer else 1)
-
-        for provider in ordered:
-            if provider.name in exclude:
-                continue
-            if not provider.available():
-                continue
-            try:
-                text = provider.chat(messages, max_tokens=max_tokens)
-                if text and text.strip():
-                    log.debug(f"[Registry] {provider.name} responded ({len(text)} chars)")
-                    return text.strip(), provider.name
-            except ProviderError as e:
-                log.warning(f"[Registry] {provider.name} failed: {e}")
-                continue
-            except Exception as e:
-                log.warning(f"[Registry] {provider.name} unexpected error: {e}")
-                continue
-
-        raise ProviderError(
-            f"All providers exhausted. Available: {self.available_providers()}"
-        )
+        from intelligence.llm_router import LLMRouterError
+        try:
+            text, provider, _model = self._router.chat(
+                messages,
+                max_tokens=max_tokens,
+                prefer=prefer,
+                exclude=exclude,
+            )
+            return text, provider
+        except LLMRouterError as e:
+            raise ProviderError(str(e)) from e
 
 
 # Singleton

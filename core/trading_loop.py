@@ -297,7 +297,26 @@ class TradingLoop:
                 current_sl = pos["current_sl"]
                 current_tp = pos["current_tp"]
                 original_sl = pos.get("original_sl", current_sl)
-                
+
+                # Execute Dynamic TP exit signal immediately (even if 1m feed is temporarily unavailable)
+                if pos.get("exit_signal"):
+                    reason = pos.get("exit_signal_reason", "Manual Close")
+                    df_fb = _get_ohlcv_with_ws_fallback(symbol, "1m", 2) or _get_ohlcv_with_ws_fallback(symbol, "1h", 2)
+                    exit_px = float(df_fb['close'].iloc[-1]) if (df_fb is not None and not df_fb.empty) else float(entry)
+                    logger.info(f"[TradingLoop] Executing exit signal for {symbol} ({trade_id}) @ {exit_px} ({reason})")
+                    try:
+                        from brokers.broker_router import get_router
+                        get_router().close_position(symbol, pos.get("exchange", ""))
+                    except Exception as e:
+                        logger.error(f"[TradingLoop] Exit signal live close error: {e}")
+                    positions.close(
+                        trade_id=trade_id,
+                        exit_price=exit_px,
+                        r_multiple=pos.get("exit_signal_r", 0.0),
+                        outcome="exit_signal",
+                    )
+                    continue
+
                 df_1m = _get_ohlcv_with_ws_fallback(symbol, "1m", 2)
                 if df_1m is None or df_1m.empty:
                     try:
@@ -383,24 +402,6 @@ class TradingLoop:
                         r_multiple=r_multiple, outcome="take_profit"
                     )
                     continue
-
-                # Check Dynamic TP Exit Signals
-                if pos.get("exit_signal"):
-                    reason = pos.get("exit_signal_reason", "Manual Close")
-                    logger.info(f"[TradingLoop] Executing exit signal for {symbol} ({trade_id}) @ {current_price}")
-                    
-                    try:
-                        from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""))
-                    except Exception as e:
-                        logger.error(f"[TradingLoop] Exit signal live close error: {e}")
-                    
-                    positions.close(
-                        trade_id=trade_id,
-                        exit_price=current_price,
-                        r_multiple=pos.get("exit_signal_r", 0.0),
-                        outcome="exit_signal"
-                    )
         except Exception as e:
             logger.error(f"[TradingLoop] Error processing exit signals: {e}")
 
@@ -746,63 +747,40 @@ class TradingLoop:
             logger.warning(f"[TradingLoop] Insufficient data for {symbol}")
             return None
 
-        # ── Route by asset class to the correct strategy adapter ──────────
-        # Each asset class now runs its own dedicated engine — no more
-        # HybridStrategyAgent blending everything into one opaque score.
-        # Hybrid's blending logic (SMC + OrderFlow in one number) made it
-        # impossible to isolate which component caused a loss and prevented
-        # clean per-adapter WFO. Pure structure (StrategyAgent) is what each
-        # non-crypto adapter runs in backtesting; this wires live to match.
-        from config.config import get_asset_params as _gap
-        _is_gold   = _gap(symbol).get("label") == "Gold"
-        _is_silver = symbol in {"XAGUSD=X", "SI=F"}
+        # ── Dynamic Strategy Resolution (respects enabled & live_ready) ───────
+        from core.strategy_registry import get_strategy_for_symbol, is_live_ready
+        active_strat = get_strategy_for_symbol(symbol, only_active=True)
+        if not active_strat:
+            logger.info(f"[TradingLoop] {symbol}: No enabled live-ready strategy — skipping")
+            return None
 
-        # ── Route BTC/ETH/SOL to the validated OrderFlowAdapter ──────────
-        # Only adapter that has passed walk-forward validation.
-        _CRYPTO_ORDERFLOW_SYMBOLS = {"BTCUSDT", "ETHUSDT", "SOLUSDT"}
-        _is_crypto_orderflow = symbol in _CRYPTO_ORDERFLOW_SYMBOLS
+        strategy_id_for_signal = active_strat["id"]
+        if not is_live_ready(strategy_id_for_signal):
+            logger.info(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' disabled or not live-ready — skipping")
+            return None
 
-        # strategy_id default for forex; overridden per branch below
-        strategy_id_for_signal = "trend_pa_forex"
+        adapter_name = str(active_strat.get("adapter") or "").strip()
 
-        if _is_crypto_orderflow:
-            # Concurrency limiter — orderflow_btc's own STRATEGY_DEFS entry
-            # flags up to 24 concurrent trades observed in backtest and
-            # explicitly requires a rate-limiter before live deployment.
-            # This was never built until now; check BEFORE spending any
-            # more compute on this symbol.
+        if adapter_name == "orderflow" or strategy_id_for_signal == "orderflow_btc":
             from core.position_tracker import positions
             MAX_CONCURRENT_ORDERFLOW_BTC = int(os.environ.get("MAX_CONCURRENT_ORDERFLOW_BTC", "8"))
-            open_count = positions.count_by_strategy("orderflow_btc")
+            open_count = positions.count_by_strategy(strategy_id_for_signal)
             if open_count >= MAX_CONCURRENT_ORDERFLOW_BTC:
                 logger.info(
-                    f"[TradingLoop] {symbol}: orderflow_btc concurrency limit "
+                    f"[TradingLoop] {symbol}: {strategy_id_for_signal} concurrency limit "
                     f"reached ({open_count}/{MAX_CONCURRENT_ORDERFLOW_BTC}) — skipping"
                 )
                 return None
 
-            strategy_id_for_signal = "orderflow_btc"
             from strategy_adapters import OrderFlowAdapter
             adapter = OrderFlowAdapter()
             i = len(df_15m) - 1
             of_result = adapter.analyze({"df": df_15m, "ticker": symbol}, i)
 
             if of_result.get("direction") is None:
-                self._log_signal(symbol, "skip", "OrderFlow: no A+/A grade signal",
-                                 of_result.get("confidence", 0), str(of_result.get("grade")),
-                                 {}, df_1h=df_15m)
+                logger.debug(f"[TradingLoop] {symbol}: OrderFlow no A+/A grade signal")
                 return None
 
-            # Build a context dict shaped like the Hybrid/gold branches
-            # produce, so every downstream gate (grade/confidence checks,
-            # MTF confluence, correlation, sentiment override, risk sizing,
-            # portfolio gate) runs completely unchanged — this adapter only
-            # replaces the SIGNAL SOURCE, not any of the existing safety
-            # checks around it. Order_Blocks=[] is correct, not a shortcut:
-            # OrderFlow-only signals have no SMC order-block concept, so the
-            # "Zone 1" delta-confirmation block below is a no-op for them,
-            # same as it already would be for orderflow-alone confirmations
-            # inside the legacy Hybrid engine itself.
             context = {
                 "Confidence_Pct":  of_result["confidence"],
                 "Structure_Score": f"Grade {of_result['grade']}",
@@ -813,22 +791,37 @@ class TradingLoop:
                 "Order_Blocks":    [],
             }
 
-        elif _is_gold or _is_silver:
-            logger.info(f"[TradingLoop] {symbol}: Gold/Silver strategies removed (not live-ready) — skipping")
-            return None
-
-        else:
-            if symbol == "EURUSD=X":
-                strategy_id_for_signal = "trend_pa_forex"
-            else:
-                logger.info(f"[TradingLoop] {symbol}: Non-EURUSD forex not live-ready — skipping")
-                return None
+        elif adapter_name == "trend_pa" or strategy_id_for_signal == "trend_pa_forex":
             from engines.gold_strategy import (
                 attach_gold_indicators, analyze_gold_context
             )
             df_15m = attach_gold_indicators(df_15m)
             context = analyze_gold_context(symbol, df_15m, len(df_15m) - 1)
-            logger.info(f"[TradingLoop] {symbol}: TrendPriceAction (Forex) strategy — tagged {strategy_id_for_signal}")
+            logger.info(f"[TradingLoop] {symbol}: TrendPriceAction strategy — tagged {strategy_id_for_signal}")
+
+        else:
+            # Unified dynamic execution for any custom/uploaded/parameterized Strategy
+            try:
+                from backtesting.pipeline.strategies import resolve as _resolve_strat
+                strat_obj, _ = _resolve_strat(strategy_id_for_signal, symbol)
+                sigs = strat_obj.generate(df_15m)
+                last_dir = int(sigs.direction[-1]) if len(sigs.direction) else 0
+                if last_dir == 0:
+                    return None
+                g_rank = int(sigs.grade[-1]) if len(sigs.grade) else 1
+                g_label = {3: "A+", 2: "A", 1: "B+"}.get(g_rank, "B")
+                context = {
+                    "Confidence_Pct":  float(sigs.conf[-1]) if len(sigs.conf) else 60.0,
+                    "Structure_Score": f"Grade {g_label}",
+                    "Macro_Trend":     "Bullish" if last_dir > 0 else "Bearish",
+                    "Current_Price":   float(df_15m["close"].iloc[-1]),
+                    "Is_Swing_Trade":  False,
+                    "Liquidity_Sweep": False,
+                    "Order_Blocks":    [],
+                }
+            except Exception as _se:
+                logger.warning(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' dispatch failed: {_se}")
+                return None
 
         if "error" in context:
             return None
@@ -956,29 +949,29 @@ class TradingLoop:
             return None
 
         # ── Zone 2: Jarvis Sentiment Override ────────────────────────────
-        # Check macro narrative before executing signal.
-        try:
-            from intelligence.jarvis_llm import get_jarvis
-            jarvis = get_jarvis()
-            if jarvis.is_ready():
-                override = jarvis.get_sentiment_override(symbol, direction)
-                action   = override.get("action", "PROCEED")
-                if action == "NO_TRADE":
-                    logger.info(
-                        f"[TradingLoop] {symbol}: Jarvis veto — {override['reason']}"
-                    )
-                    return None
-                elif action == "HALF_SIZE":
-                    self._jarvis_half_size = True
-                    logger.info(
-                        f"[TradingLoop] {symbol}: Jarvis half-size — "
-                        f"{override['reason']}"
-                    )
-                else:
-                    self._jarvis_half_size = False
-        except Exception as e:
-            logger.debug(f"[TradingLoop] Jarvis check error (non-fatal): {e}")
-            self._jarvis_half_size = False
+        # Check macro narrative before executing signal (disabled by default to save LLM tokens).
+        self._jarvis_half_size = False
+        if os.environ.get("ENABLE_JARVIS_SENTIMENT", "false").lower() == "true":
+            try:
+                from intelligence.jarvis_llm import get_jarvis
+                jarvis = get_jarvis()
+                if jarvis.is_ready():
+                    override = jarvis.get_sentiment_override(symbol, direction)
+                    action   = override.get("action", "PROCEED")
+                    if action == "NO_TRADE":
+                        logger.info(
+                            f"[TradingLoop] {symbol}: Jarvis veto — {override['reason']}"
+                        )
+                        return None
+                    elif action == "HALF_SIZE":
+                        self._jarvis_half_size = True
+                        logger.info(
+                            f"[TradingLoop] {symbol}: Jarvis half-size — "
+                            f"{override['reason']}"
+                        )
+            except Exception as e:
+                logger.debug(f"[TradingLoop] Jarvis check error (non-fatal): {e}")
+                self._jarvis_half_size = False
 
         # ── Pre-calculate Risk Pct BEFORE the portfolio gate ──────────────
         from core.risk_agent import RiskAgent
@@ -1123,125 +1116,103 @@ class TradingLoop:
         signal_id = str(uuid.uuid4())[:8].upper()
         validated["signal_id"] = signal_id
 
-        # ── v12: Multi-Agent Council Gate ─────────────────────────────────
-        try:
-            from intelligence.agent_council import get_council
-            council_context = {
-                "regime":       context.get("regime", "unknown") if isinstance(context, dict) else "unknown",
-                "daily_bias":   context.get("daily_bias", "neutral") if isinstance(context, dict) else "neutral",
-                "session":      self._get_session(),
-                "drawdown_pct": self._get_drawdown_pct(),
-                "atr_ratio":    context.get("atr_ratio", 1.0) if isinstance(context, dict) else 1.0,
-                "adx":          context.get("adx", 0) if isinstance(context, dict) else 0,
-                "rsi":          context.get("rsi", 50) if isinstance(context, dict) else 50,
-            }
-            council_result = get_council().deliberate(validated, council_context)
+        # ── v12: Multi-Agent Council Gate (opt-in via ENABLE_PRETRADE_COUNCIL) ─
+        # When disabled (default), deterministic Quant strategies trade normally with 0 LLM tokens.
+        if os.environ.get("ENABLE_PRETRADE_COUNCIL", "false").lower() == "true":
+            try:
+                from intelligence.agent_council import get_council
+                council_context = {
+                    "regime":       context.get("regime", "unknown") if isinstance(context, dict) else "unknown",
+                    "daily_bias":   context.get("daily_bias", "neutral") if isinstance(context, dict) else "neutral",
+                    "session":      self._get_session(),
+                    "drawdown_pct": self._get_drawdown_pct(),
+                    "atr_ratio":    context.get("atr_ratio", 1.0) if isinstance(context, dict) else 1.0,
+                    "adx":          context.get("adx", 0) if isinstance(context, dict) else 0,
+                    "rsi":          context.get("rsi", 50) if isinstance(context, dict) else 50,
+                }
+                council_result = get_council().deliberate(validated, council_context)
 
-            # ── ADVISORY_ONLY guard (Stage 1A) ──────────────────────────────
-            # When COUNCIL_ADVISORY_ONLY=true the Council still runs its full
-            # debate (for dashboard display, Telegram, logging) but its verdict
-            # cannot veto a trade or mutate SL/TP levels.
-            # Set COUNCIL_ADVISORY_ONLY=false to restore full Council authority.
-            if os.environ.get("COUNCIL_ADVISORY_ONLY", "true").lower() == "true":
-                council_result["decision"]      = "execute"   # override veto
-                council_result["sl_multiplier"] = 1.0         # no SL widening
-                council_result["tp_multiplier"] = 1.0         # no TP extension
-                logger.info(
-                    f"[TradingLoop] COUNCIL_ADVISORY_ONLY=true — debate logged, "
-                    f"original verdict={council_result.get('_original_decision','?')} "
-                    f"overridden to execute."
-                )
-            else:
-                council_result["_original_decision"] = council_result.get("decision", "reject")
-            # ────────────────────────────────────────────────────────────────
+                if os.environ.get("COUNCIL_ADVISORY_ONLY", "true").lower() == "true":
+                    council_result["decision"]      = "execute"
+                    council_result["sl_multiplier"] = 1.0
+                    council_result["tp_multiplier"] = 1.0
+                    logger.info(
+                        f"[TradingLoop] COUNCIL_ADVISORY_ONLY=true — debate logged, "
+                        f"original verdict={council_result.get('_original_decision','?')} "
+                        f"overridden to execute."
+                    )
+                else:
+                    council_result["_original_decision"] = council_result.get("decision", "reject")
 
-            if str(council_result.get("decision", "reject")).lower() != "execute":
-                logger.info(
-                    f"[TradingLoop] ❌ COUNCIL REJECTED: {symbol} {direction.upper()} "
-                    f"({council_result['approvals']}/6 approve) — {council_result['reasoning']}"
-                )
-                
-                try:
-                    from quant_server import push_council
-                    for v in council_result.get("votes", []):
-                        push_council(v["agent"], f"Vote: {v['vote'].upper()} | {v['reasoning']}")
-                    push_council("Director", f"Verdict: REJECTED | {council_result['reasoning']}")
-                except Exception as e:
-                    pass
-                    
-                self._log_signal(
-                    symbol, "council_rejected", council_result["reasoning"],
-                    confidence, grade_str, context if isinstance(context, dict) else {},
-                    result={"status": "council_rejected"}
-                )
-                # Send Telegram notification
-                try:
-                    from interfaces.telegram_interface import tg
-                    tg.send(get_council().get_telegram_summary(council_result))
-                except Exception:
-                    pass
-                return None
-            else:
-                logger.info(
-                    f"[TradingLoop] ✅ COUNCIL APPROVED: {symbol} {direction.upper()} "
-                    f"({council_result.get('approvals', 6)}/6 approve)"
-                )
-                
-                try:
-                    from quant_server import push_council
-                    for v in council_result.get("votes", []):
-                        push_council(v["agent"], f"Vote: {v['vote'].upper()} | {v['reasoning']}")
-                    push_council("Director", f"Verdict: APPROVED | {council_result['reasoning']}")
-                except Exception as e:
-                    pass
-                
-                # Apply dynamic SL/TP adjustments from the Director
-                sl_mult = council_result.get("sl_multiplier", 1.0)
-                tp_mult = council_result.get("tp_multiplier", 1.0)
-                
-                if sl_mult != 1.0 or tp_mult != 1.0:
-                    entry = validated.get("limit_price") or current_price
-                    sl = validated["stop_loss"]
-                    
-                    sl_dist = abs(entry - sl)
-                    new_sl_dist = sl_dist * sl_mult
-                    
-                    if direction in ("buy", "long"):
-                        validated["stop_loss"] = entry - new_sl_dist
-                        validated["take_profit_1"] = entry + (new_sl_dist * tp_mult)
-                        validated["take_profit_2"] = entry + (new_sl_dist * tp_mult * 1.5)
-                    else:
-                        validated["stop_loss"] = entry + new_sl_dist
-                        validated["take_profit_1"] = entry - (new_sl_dist * tp_mult)
-                        validated["take_profit_2"] = entry - (new_sl_dist * tp_mult * 1.5)
-                        
-                    logger.info(f"[TradingLoop] Council adjusted risk: SLx{sl_mult} TPx{tp_mult}")
-
-                    # RR RE-CHECK: Council can push SL wider / TP tighter.
-                    # validate_trade_signal() already approved the original RR,
-                    # but that approval is now stale after the adjustment.
-                    # Re-check the 1.5 minimum against the modified levels.
-                    _entry_ref = validated.get("limit_price") or current_price
-                    _sl_dist   = abs(validated["stop_loss"] - _entry_ref)
-                    _tp_dist   = abs(validated.get("take_profit_2", _entry_ref) - _entry_ref)
-                    if _sl_dist > 0:
-                        _post_council_rr = _tp_dist / _sl_dist
-                        if _post_council_rr < 1.5:
+                if str(council_result.get("decision", "reject")).lower() != "execute":
+                    logger.info(
+                        f"[TradingLoop] ❌ COUNCIL REJECTED: {symbol} {direction.upper()} "
+                        f"({council_result['approvals']}/6 approve) — {council_result['reasoning']}"
+                    )
+                    try:
+                        from quant_server import push_council
+                        for v in council_result.get("votes", []):
+                            push_council(v["agent"], f"Vote: {v['vote'].upper()} | {v['reasoning']}")
+                        push_council("Director", f"Verdict: REJECTED | {council_result['reasoning']}")
+                    except Exception:
+                        pass
+                    self._log_signal(
+                        symbol, "council_rejected", council_result["reasoning"],
+                        confidence, grade_str, context if isinstance(context, dict) else {},
+                    )
+                    try:
+                        from interfaces.telegram_interface import tg
+                        tg.send(get_council().get_telegram_summary(council_result))
+                    except Exception:
+                        pass
+                    return None
+                else:
+                    logger.info(
+                        f"[TradingLoop] ✅ COUNCIL APPROVED: {symbol} {direction.upper()} "
+                        f"({council_result.get('approvals', 6)}/6 approve)"
+                    )
+                    try:
+                        from quant_server import push_council
+                        for v in council_result.get("votes", []):
+                            push_council(v["agent"], f"Vote: {v['vote'].upper()} | {v['reasoning']}")
+                        push_council("Director", f"Verdict: APPROVED | {council_result['reasoning']}")
+                    except Exception:
+                        pass
+                    sl_mult = council_result.get("sl_multiplier", 1.0)
+                    tp_mult = council_result.get("tp_multiplier", 1.0)
+                    if sl_mult != 1.0 or tp_mult != 1.0:
+                        entry = validated.get("limit_price") or current_price
+                        sl = validated["stop_loss"]
+                        sl_dist = abs(entry - sl)
+                        new_sl_dist = sl_dist * sl_mult
+                        if direction in ("buy", "long"):
+                            validated["stop_loss"] = entry - new_sl_dist
+                            validated["take_profit_1"] = entry + (new_sl_dist * tp_mult)
+                            validated["take_profit_2"] = entry + (new_sl_dist * tp_mult * 1.5)
+                        else:
+                            validated["stop_loss"] = entry + new_sl_dist
+                            validated["take_profit_1"] = entry - (new_sl_dist * tp_mult)
+                            validated["take_profit_2"] = entry - (new_sl_dist * tp_mult * 1.5)
+                        logger.info(f"[TradingLoop] Council adjusted risk: SLx{sl_mult} TPx{tp_mult}")
+                        _entry_ref = validated.get("limit_price") or current_price
+                        _sl_dist   = abs(validated["stop_loss"] - _entry_ref)
+                        _tp_dist   = abs(validated.get("take_profit_2", _entry_ref) - _entry_ref)
+                        if _sl_dist > 0 and (_tp_dist / _sl_dist) < 1.5:
                             logger.warning(
                                 f"[TradingLoop] {symbol}: Council adjustment produced "
-                                f"RR {_post_council_rr:.2f}:1 < 1.5 minimum — rejecting trade."
+                                f"RR {_tp_dist / _sl_dist:.2f}:1 < 1.5 minimum — rejecting trade."
                             )
                             return None
-        except Exception as e:
-            # The council is a configured pre-trade gate. If its call fails,
-            # do not silently turn an unavailable judge into an approval.
-            logger.warning(f"[TradingLoop] Council gate error — rejecting signal: {e}")
-            self._log_signal(
-                symbol, "council_error", str(e), confidence, grade_str,
-                context if isinstance(context, dict) else {}, df_1h=df_1h,
-                signal_id=signal_id,
-            )
-            return None
+            except Exception as e:
+                logger.warning(f"[TradingLoop] Council gate error — rejecting signal: {e}")
+                self._log_signal(
+                    symbol, "council_error", str(e), confidence, grade_str,
+                    context if isinstance(context, dict) else {}, df_1h=df_1h,
+                    signal_id=signal_id,
+                )
+                return None
+        else:
+            logger.debug(f"[TradingLoop] {symbol}: Pre-trade AI council bypassed (ENABLE_PRETRADE_COUNCIL=false)")
 
         result = self._execute(validated, current_price)
 

@@ -234,10 +234,15 @@ ANALYZE:
 
 Reply in 3-5 concise sentences. Focus on the actionable lesson."""
 
-        # Try Gemini first, then OpenAI
-        analysis = self._call_gemini(prompt)
-        if not analysis:
-            analysis = self._call_openai(prompt)
+        # Unified LLM Router (Gemini -> Groq -> OpenRouter -> OpenAI -> Ollama)
+        analysis = None
+        try:
+            from intelligence.llm_router import get_llm_router
+            analysis, _prov, _mod = get_llm_router().chat_simple(
+                prompt, max_tokens=500, temperature=0.3, timeout=20.0
+            )
+        except Exception as e:
+            logger.debug(f"[Autopsy] Unified router failed: {e}")
         if not analysis:
             # Basic rule-based analysis
             analysis = self._rule_based_analysis(trade, context)

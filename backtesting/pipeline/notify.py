@@ -48,31 +48,69 @@ def forward_to_council(job, summary, diagnostics, wait_s=240):
     review = council_payload(job, summary, diagnostics)
     base = S.COUNCIL_URL.rstrip("/")
     deadline = time.time() + wait_s
+    server_up = True
     try:
         st = requests.get(base + "/api/council/status", headers=_hdr(), timeout=5)
         if st.status_code == 200:
             cd = float(st.json().get("cooldown_remaining_s", 0) or 0)
             if cd > 0 and cd < wait_s: time.sleep(cd + 1)
+    except Exception:
+        server_up = False
+
+    if server_up:
+        attempts = [("/api/council/strategy_review", review),
+                    ("/api/council/assess", {"topic": f"strategy_review:{job['strategy_name']}",
+                                             "context": {"signal": {"symbol": job["symbol"], "direction": "research",
+                                                                    "strategy_review": review},
+                                                         "market": {"note": "backtest review - see signal.strategy_review"}}})]
+        for path, body in attempts:
+            while time.time() < deadline:
+                try:
+                    r = requests.post(base + path, headers=_hdr(), data=json.dumps(body, default=str), timeout=180)
+                except Exception:
+                    break
+                if r.status_code == 404: break
+                if r.status_code == 429:
+                    time.sleep(min(60, float(r.json().get("cooldown_remaining_s", 20)) + 1)); continue
+                if r.status_code == 200:
+                    return {"status": "received", "endpoint": path, "response": r.json()}
+                return {"status": "unavailable", "error": f"HTTP {r.status_code}: {r.text[:200]}", "endpoint": path}
+
+    # Fallback: run in-process DebateEngine.review_strategy when :8766 is offline
+    try:
+        from intelligence.council_v2.debate_engine import get_debate_engine
+        resp = get_debate_engine().review_strategy(review)
+        return {"status": "received", "endpoint": "in-process", "response": resp}
     except Exception as ex:
-        return {"status": "unavailable", "error": f"council not reachable: {ex}"}
-    attempts = [("/api/council/strategy_review", review),               # dedicated mode (council team may add it)
-                ("/api/council/assess", {"topic": f"strategy_review:{job['strategy_name']}",
-                                         "context": {"signal": {"symbol": job["symbol"], "direction": "research",
-                                                                "strategy_review": review},
-                                                     "market": {"note": "backtest review - see signal.strategy_review"}}})]
-    for path, body in attempts:
-        while time.time() < deadline:
-            try:
-                r = requests.post(base + path, headers=_hdr(), data=json.dumps(body, default=str), timeout=180)
-            except Exception as ex:
-                return {"status": "unavailable", "error": str(ex), "endpoint": path}
-            if r.status_code == 404: break                                   # try the next endpoint
-            if r.status_code == 429:
-                time.sleep(min(60, float(r.json().get("cooldown_remaining_s", 20)) + 1)); continue
-            if r.status_code == 200:
-                return {"status": "received", "endpoint": path, "response": r.json()}
-            return {"status": "unavailable", "error": f"HTTP {r.status_code}: {r.text[:200]}", "endpoint": path}
-    return {"status": "rate_limited", "error": "council cooldown did not clear in time"}
+        return {"status": "unavailable", "error": f"council unavailable: {ex}"}
+
+def format_council_telegram(header: str, resp: dict) -> str:
+    """Format Council v2 review response (agent opinions, verdict, suggestions) into HTML for Telegram."""
+    if not isinstance(resp, dict):
+        return f"🧠 <b>{e(header)}</b>\nNo council response."
+    rec = str(resp.get("recommendation") or "revise").upper()
+    conf = resp.get("confidence", 0)
+    summary = str(resp.get("summary") or resp.get("reasoning") or "").strip()[:800]
+    lines = [f"🧠 <b>{e(header)}</b>", f"Verdict: <b>{e(rec)}</b> ({e(conf)}% conf)"]
+    if summary:
+        lines.append(f"\n<b>Director:</b> {e(summary)}")
+
+    r1 = ((resp.get("transcript") or {}).get("round1") or {})
+    if r1:
+        lines.append("\n<b>Agent Opinions:</b>")
+        for ag, data in r1.items():
+            st = str(data.get("stance", "?")).upper()
+            cf = data.get("confidence", 0)
+            an = str(data.get("analysis") or "").strip()[:220]
+            lines.append(f"• <b>{e(ag)}</b> [{e(st)} {e(cf)}%]: {e(an)}")
+
+    sugg = extract_suggestions(resp)
+    if sugg:
+        lines.append("\n<b>Suggested Changes:</b>")
+        for s in sugg:
+            lines.append(f"• <code>{e(s['param'])}</code> → <code>{e(s['value'])}</code>: {e(s['rationale'][:160])}")
+
+    return "\n".join(lines)[:3850]
 
 def extract_suggestions(resp) -> list:
     """Pull structured suggestions if the council returned them; otherwise []. Text is stored verbatim elsewhere."""

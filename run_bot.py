@@ -184,8 +184,11 @@ def run_full_bot(node: str, mode: str):
     event_hedge.start()
     trading_loop.start()
     
-    from engines.jarvis_manager import jarvis_manager
-    jarvis_manager.start()
+    if os.environ.get("ENABLE_OPEN_TRADE_AI", "false").lower() == "true":
+        from engines.jarvis_manager import jarvis_manager
+        jarvis_manager.start()
+    else:
+        logger.info("[Main] JarvisManager open-trade AI scanning paused (ENABLE_OPEN_TRADE_AI=false)")
 
     # ── v12 Intelligence Layer ────────────────────────────────────────────
     # News Sentinel — hybrid news scraper (5 sources)

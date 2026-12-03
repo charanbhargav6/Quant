@@ -43,41 +43,24 @@ class BaseAgent:
             self.config = {}
 
     def _call_llm(self, prompt: str, system_prompt: str = "") -> Optional[str]:
-        """Try LLMs in order: assigned model → Groq → Gemini → Ollama."""
-        model_choice = self.config.get(self.name, "groq").lower()
-
-        # Build ordered fallback chain
-        chain = []
-        if model_choice not in chain:
-            chain.append(model_choice)
-        for fallback in ["groq", "gemini", "openrouter", "openai_compat", "ollama"]:
-            if fallback not in chain:
-                chain.append(fallback)
-
-        for provider in chain:
-            try:
-                if provider == "groq":
-                    res = self._call_groq(prompt, system_prompt)
-                elif provider == "gemini":
-                    res = self._call_gemini(prompt, system_prompt)
-                elif provider == "ollama":
-                    res = self._call_ollama(prompt, system_prompt)
-                elif provider == "openrouter":
-                    res = self._call_openrouter(prompt, system_prompt)
-                elif provider == "openai_compat":
-                    res = self._call_openai_compat(prompt, system_prompt)
-                else:
-                    res = None
-
-                if res and len(res.strip()) > 5:
-                    self._last_call_ok = True
-                    return res
-                logger.debug(f"[Council] {self.name}: {provider} returned empty, trying next")
-            except Exception as e:
-                logger.debug(f"[Council] {self.name}: {provider} error: {e}")
+        """Route via unified LLMRouter (assigned provider -> Gemini -> Groq -> OpenRouter -> OpenAI -> Ollama)."""
+        prefer = str(self.config.get(self.name, "groq")).lower()
+        if prefer == "openai_compat":
+            prefer = "openai"
+        try:
+            from intelligence.llm_router import get_llm_router, LLMRouterError
+            text, _prov, _mod = get_llm_router().chat_simple(
+                prompt, system=system_prompt, max_tokens=450, temperature=0.2, prefer=prefer, timeout=20.0
+            )
+            if text and len(text.strip()) > 5:
+                self._last_call_ok = True
+                return text.strip()
+        except LLMRouterError as exc:
+            logger.warning(f"[Council] {self.name}: {exc}")
+        except Exception as exc:
+            logger.warning(f"[Council] {self.name}: LLM router error: {exc}")
 
         self._last_call_ok = False
-        logger.warning(f"[Council] {self.name}: ALL LLMs failed; no model-backed evidence available")
         return None
 
     # ── Groq (ultra-fast, free tier) ─────────────────────────────────────

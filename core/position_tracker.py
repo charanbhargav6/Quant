@@ -44,13 +44,16 @@ class PositionTracker:
     def __init__(self, positions_file: Optional[str] = None):
         from config.config import POSITIONS_FILE
         self.positions_file = Path(positions_file or POSITIONS_FILE)
+        self._closed_ids_file = self.positions_file.parent / "closed_trade_ids.json"
         self._positions: Dict[str, dict] = {}
+        self._closed_ids: List[str] = []
 
         # PRIORITY 1: RLock — re-entrant so partial_close can call update_sl
         # without deadlock. All methods that mutate _positions acquire this lock.
         self._lock = threading.RLock()
 
         self._load()
+        self._load_closed_ids()
         logger.info(
             f"[Positions] Loaded {len(self._positions)} open position(s) "
             f"(thread-safe v10.2)."
@@ -90,6 +93,38 @@ class PositionTracker:
             tmp.replace(self.positions_file)
         except Exception as e:
             logger.error(f"[Positions] Save failed: {e}")
+
+    def _load_closed_ids(self):
+        if self._closed_ids_file.exists():
+            try:
+                data = json.loads(self._closed_ids_file.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    self._closed_ids = [str(x) for x in data[-500:]]
+            except Exception:
+                self._closed_ids = []
+
+    def _save_closed_ids(self):
+        """Always called while holding self._lock."""
+        try:
+            self._closed_ids_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._closed_ids_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._closed_ids[-500:]), encoding="utf-8")
+            tmp.replace(self._closed_ids_file)
+        except Exception as e:
+            logger.debug(f"[Positions] closed_ids save failed: {e}")
+
+    def set_exit_signal(self, trade_id: str, reason: str, current_r: float) -> bool:
+        """Mark exit_signal once atomically. Returns True only on first transition."""
+        with self._lock:
+            pos = self._positions.get(trade_id)
+            if not pos or pos.get("exit_signal"):
+                return False
+            pos["exit_signal"] = True
+            pos["exit_signal_reason"] = reason
+            pos["exit_signal_r"] = round(float(current_r), 2)
+            pos["last_updated"] = datetime.now(timezone.utc).isoformat()
+            self._save()
+            return True
 
     # ─────────────────────────────────────────────────────────────────────────
     # OPEN
@@ -365,6 +400,7 @@ class PositionTracker:
                 logger.warning(f"[Positions] close: {trade_id} not found.")
                 return None
 
+            already_closed = trade_id in self._closed_ids
             open_time  = datetime.fromisoformat(pos["open_time"])
             close_time = datetime.now(timezone.utc)
             hold_h     = (close_time - open_time).total_seconds() / 3600
@@ -382,6 +418,18 @@ class PositionTracker:
 
             del self._positions[trade_id]
             self._save()
+            if not already_closed:
+                self._closed_ids.append(trade_id)
+                self._save_closed_ids()
+
+        if already_closed:
+            logger.info(f"[Positions] Suppressing duplicate close notifications for {trade_id}")
+            try:
+                from core.database_manager import db
+                db.delete_position(trade_id)
+            except Exception:
+                pass
+            return closed_trade
 
         # ── All downstream work outside the lock ──────────────────────────
         # This prevents holding the lock during DB writes, HTTP calls, etc.

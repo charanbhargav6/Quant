@@ -761,12 +761,9 @@ class DynamicTPEngine:
         if not pos:
             return
 
-        # Add exit signal to position
-        pos["exit_signal"]        = True
-        pos["exit_signal_reason"] = reason
-        pos["exit_signal_r"]      = round(current_r, 2)
-        pos["last_updated"]       = datetime.now(timezone.utc).isoformat()
-        positions._save()
+        # Guard against repeated notifications every 15 minutes / restart
+        if not positions.set_exit_signal(trade_id, reason, current_r):
+            return
 
         # Notify
         try:

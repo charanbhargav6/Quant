@@ -125,35 +125,247 @@ class DebateEngine:
     def get_last_result(self) -> Optional[dict]:
         return self._last_result
 
+    def _enrich_topic_context(self, topic: str, context: dict) -> dict:
+        """Populate real DB, strategy, and backtest context when caller passes minimal context."""
+        ctx = dict(context or {})
+        sig = dict(ctx.get("signal") or {})
+        sym = str(sig.get("symbol") or topic or "market").strip()
+        sig.setdefault("symbol", sym)
+        sig.setdefault("direction", "research")
+        ctx["signal"] = sig
+
+        market = dict(ctx.get("market") or {})
+        try:
+            from core.strategy_registry import list_strategies
+            strats = list_strategies()
+            matched = next(
+                (s for s in strats if s.get("id", "").lower() == topic.lower()
+                 or topic.lower() in str(s.get("name", "")).lower()
+                 or sym in (s.get("instruments") or [])),
+                None,
+            )
+            if matched:
+                market["strategy"] = {
+                    "id": matched.get("id"),
+                    "name": matched.get("name"),
+                    "adapter": matched.get("adapter"),
+                    "instruments": matched.get("instruments"),
+                    "timeframe": matched.get("timeframe"),
+                    "enabled": matched.get("enabled"),
+                    "live_ready": matched.get("live_ready"),
+                    "static_backtest": matched.get("static_backtest"),
+                }
+        except Exception:
+            pass
+
+        try:
+            from backtesting.pipeline import store as _bt_store
+            jobs = _bt_store.list_jobs(15)
+            rel_jobs = [
+                {
+                    "id": j.get("id"),
+                    "strategy": j.get("strategy_name"),
+                    "symbol": j.get("symbol"),
+                    "verdict": j.get("verdict") or j.get("status"),
+                    "summary": j.get("summary"),
+                }
+                for j in jobs
+                if sym.lower() in str(j.get("symbol", "")).lower()
+                or topic.lower() in str(j.get("strategy_ref", "")).lower()
+                or topic.lower() in str(j.get("strategy_name", "")).lower()
+            ]
+            if rel_jobs:
+                market["recent_backtests"] = rel_jobs[:3]
+        except Exception:
+            pass
+
+        try:
+            from core.database_manager import db
+            trades = db.get_recent_trades(limit=20)
+            rel_trades = [
+                {
+                    "symbol": t.get("symbol"),
+                    "direction": t.get("direction"),
+                    "r_multiple": t.get("r_multiple"),
+                    "outcome": t.get("outcome"),
+                }
+                for t in trades
+                if sym.lower() in str(t.get("symbol", "")).lower() or sym == "market"
+            ]
+            if rel_trades:
+                market["recent_closed_trades"] = rel_trades[:8]
+        except Exception:
+            pass
+
+        if market:
+            ctx["market"] = market
+        return ctx
+
     def quick_market_assessment(self, topic: str, context: dict = None) -> dict:
         """
-        Lightweight 1-round research query (no trade signal needed).
-        Uses QuantAnalyst + SentimentAnalyst + DevilsAdvocate only.
-        Returns a summary dict.
+        Full multi-agent assessment (Round 1 independent views -> Round 2 cross-exam ->
+        Director synthesis) with real strategy/backtest/trade context.
         """
-        context = context or {}
-        context.setdefault("signal", {"symbol": topic, "direction": "research"})
+        t0 = time.time()
+        ctx = self._enrich_topic_context(topic, context or {})
 
-        agents_to_use = ["QuantAnalyst", "SentimentAnalyst", "DevilsAdvocate"]
-        results = {}
-        for name in agents_to_use:
-            agent = self._agents.get(name)
-            if agent:
-                results[name] = agent.analyze(context)
+        round1 = self._run_round1(ctx)
+        round2 = self._run_round2(round1, ctx)
+        round3 = self._run_round3(round1, round2, ctx)
+        transcript = {"round1": round1, "round2": round2, "round3": round3}
+        verdict = self._director.synthesise(transcript, ctx)
 
-        # Director summarises
-        transcript = {"round1": results, "round2": {}, "round3": {}}
-        verdict = self._director.synthesise(transcript, context)
-
-        return {
+        result = {
             "topic":          topic,
+            "symbol":         ctx["signal"].get("symbol", topic),
+            "direction":      ctx["signal"].get("direction", "research"),
             "recommendation": verdict["recommendation"],
             "confidence":     verdict["confidence"],
             "reasoning":      verdict["reasoning"],
-            "agent_views":    {k: v.get("stance") for k, v in results.items()},
+            "key_factors":    verdict.get("key_factors", []),
+            "dissent":        verdict.get("dissent", ""),
+            "agent_views":    {k: v.get("stance", "neutral") for k, v in round1.items()},
+            "transcript":     transcript,
+            "providers_used": {
+                name: data.get("provider", "none")
+                for name, data in {**round1, **round2, "Director": verdict}.items()
+            },
+            "timing":         {"total_s": round(time.time() - t0, 1)},
             "timestamp":      datetime.now(timezone.utc).isoformat(),
             "advisory_only":  True,
         }
+        self._last_result = result
+        return result
+
+    def review_strategy(self, payload: dict) -> dict:
+        """
+        Structured multi-agent review for:
+          - backtest failures / negative runs (type='strategy_backtest_review')
+          - newly added strategies (type='new_strategy_review')
+          - closed-trade + backtest optimization (type='strategy_optimization')
+        Returns full agent opinions, Director synthesis, and structured suggested_changes.
+        """
+        import json as _json
+        from .agents import _safe_json
+
+        t0 = time.time()
+        review_type = str(payload.get("type") or "strategy_backtest_review")
+        strat_name = str(payload.get("strategy") or payload.get("name") or "Unknown Strategy")
+        symbol = str(payload.get("symbol") or ", ".join(payload.get("instruments") or []) or "multi")
+
+        compact_payload = _json.dumps(payload, default=str)[:4500]
+        role_prompts = {
+            "QuantAnalyst": (
+                "You are a senior quantitative researcher reviewing a trading strategy or backtest. "
+                "Diagnose edge quality, cost drag (spread/slippage vs gross expectancy), IS/OOS WFE decay, "
+                "parameter spike/overfitting risks, or look-ahead flaws. Reply ONLY with valid JSON: "
+                '{"stance": "approve|caution|reject", "confidence": 0-100, "analysis": "...", '
+                '"key_points": ["..."], "suggested_changes": [{"param": "name", "value": "val", "rationale": "why"}]}'
+            ),
+            "RiskManager": (
+                "You are a quantitative Risk Manager reviewing strategy drawdown, R:R, exit mix, and regime stability. "
+                "Identify structural risk failures and concrete stop/risk fixes. Reply ONLY with valid JSON: "
+                '{"stance": "approve|caution|reject", "confidence": 0-100, "analysis": "...", '
+                '"key_points": ["..."], "suggested_changes": [{"param": "name", "value": "val", "rationale": "why"}]}'
+            ),
+            "DevilsAdvocate": (
+                "You are the Devil's Advocate. Challenge optimistic assumptions, expose hidden overfitting/data-snooping, "
+                "regime fragility, or missing execution guards. Reply ONLY with valid JSON: "
+                '{"stance": "caution|reject", "confidence": 0-100, "analysis": "...", "key_points": ["..."]}'
+            ),
+        }
+
+        user_msg = (
+            f"REVIEW TYPE: {review_type}\n"
+            f"STRATEGY: {strat_name}\n"
+            f"SYMBOL(S): {symbol}\n\n"
+            f"DATA / DIAGNOSTICS:\n{compact_payload}\n\n"
+            "Analyze the exact numbers/rules given. Do NOT invent metrics. Propose concrete, testable changes."
+        )
+
+        round1: dict = {}
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            futs = {}
+            for role_name, sys_p in role_prompts.items():
+                ag = self._agents.get(role_name)
+                if ag:
+                    futs[ex.submit(ag._call, sys_p, user_msg, 700)] = role_name
+            for fut in as_completed(futs):
+                rname = futs[fut]
+                try:
+                    raw, prov = fut.result(timeout=45)
+                    parsed = _safe_json(raw)
+                    round1[rname] = {
+                        "agent": rname,
+                        "stance": parsed.get("stance", "caution"),
+                        "confidence": int(parsed.get("confidence", 50)),
+                        "analysis": parsed.get("analysis", raw[:400]),
+                        "key_points": parsed.get("key_points", [])[:4],
+                        "suggested_changes": parsed.get("suggested_changes", [])[:3],
+                        "provider": prov,
+                    }
+                except Exception as exc:
+                    round1[rname] = {
+                        "agent": rname,
+                        "stance": "neutral",
+                        "confidence": 0,
+                        "analysis": f"[unavailable: {exc}]",
+                        "key_points": [],
+                        "suggested_changes": [],
+                        "provider": "none",
+                    }
+
+        # Director synthesises final verdict + merged suggested_changes
+        r1_text = "\n".join(
+            f"[{k}] {v.get('stance','?').upper()} ({v.get('confidence',0)}%): {v.get('analysis','')[:300]}"
+            for k, v in round1.items()
+        )
+        dir_sys = (
+            "You are the Director of a quantitative research council. Synthesise the specialist reviews into a clear, "
+            "actionable verdict and up to 3 concrete parameter/logic changes. Reply ONLY with valid JSON: "
+            '{"recommendation": "proceed|revise|avoid", "confidence": 0-100, "summary": "...", '
+            '"dissent": "...", "suggested_changes": [{"param": "name", "value": "val", "rationale": "why"}]}'
+        )
+        dir_user = f"Strategy: {strat_name} ({symbol}) | Type: {review_type}\n\nSpecialist Reviews:\n{r1_text}\n\nPayload snippet:\n{compact_payload[:1500]}"
+        try:
+            raw_d, prov_d = self._director._call(dir_sys, dir_user, max_tokens=800)
+            dd = _safe_json(raw_d)
+            verdict_rec = dd.get("recommendation", "revise")
+            verdict_conf = int(dd.get("confidence", 60))
+            verdict_summary = dd.get("summary") or dd.get("reasoning") or raw_d[:500]
+            verdict_dissent = dd.get("dissent", "")
+            sugg = dd.get("suggested_changes") or []
+        except Exception as exc:
+            prov_d = "none"
+            verdict_rec = "revise"
+            verdict_conf = 0
+            verdict_summary = f"Director unavailable: {exc}"
+            verdict_dissent = ""
+            sugg = []
+
+        if not sugg:
+            for v in round1.values():
+                sugg.extend(v.get("suggested_changes") or [])
+            sugg = sugg[:3]
+
+        result = {
+            "type": review_type,
+            "strategy": strat_name,
+            "symbol": symbol,
+            "recommendation": verdict_rec,
+            "confidence": verdict_conf,
+            "summary": verdict_summary,
+            "reasoning": verdict_summary,
+            "dissent": verdict_dissent,
+            "suggested_changes": sugg[:3],
+            "transcript": {"round1": round1, "round2": {}, "round3": {}},
+            "providers_used": {**{k: v.get("provider", "none") for k, v in round1.items()}, "Director": prov_d},
+            "timing": {"total_s": round(time.time() - t0, 1)},
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "advisory_only": True,
+        }
+        self._last_result = result
+        return result
 
     # ── Private round runners ──────────────────────────────────────────────────
 

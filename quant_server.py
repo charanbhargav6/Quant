@@ -254,20 +254,13 @@ _CRAVE_GRADE_RE   = re.compile(r"^CRAVE(\s+(A\+|A|B|C|\?))?$", re.IGNORECASE)
 
 
 def _strategy_name_map() -> dict:
-    """Build {strategy_id: display_name} from STRATEGY_DEFS + candidate strategies."""
+    """Build {strategy_id: display_name} from the unified strategy registry."""
     names = {}
     try:
-        from core.strategy_registry import STRATEGY_DEFS
-        for s in STRATEGY_DEFS:
-            names[s["id"]] = s.get("name", s["id"])
-    except Exception:
-        pass
-    try:
-        cand_file = Path(__file__).parent / "State" / "strategy_candidates.json"
-        if cand_file.exists():
-            for c in json.loads(cand_file.read_text(encoding="utf-8")):
-                if c.get("id"):
-                    names[c["id"]] = c.get("name", c["id"])
+        from core.strategy_registry import list_strategies
+        for s in list_strategies():
+            if s.get("id"):
+                names[s["id"]] = s.get("name", s["id"])
     except Exception:
         pass
     return names
@@ -489,8 +482,10 @@ def api_command_center():
         }
 
     # Actual trading mode from environment (paper disabled in live mode)
+    from core.strategy_registry import list_strategies
+    _all_strats  = list_strategies()
     trading_mode = os.environ.get("TRADING_MODE", "live").lower()
-    live_strats  = sum(1 for s in STRATEGY_DEFS if s.get("live_ready"))
+    live_strats  = sum(1 for s in _all_strats if s.get("live_ready") and s.get("enabled", True))
 
     # Bot running status — check if run_bot.py process is alive
     bot_running = False
@@ -516,7 +511,7 @@ def api_command_center():
         "open_positions":     len(live_pos),
         "paper_positions":    0,
         "live_strategies":    live_strats,
-        "total_strategies":   len(STRATEGY_DEFS),
+        "total_strategies":   len(_all_strats),
         "alerts":             alerts,
         "top_movers":         movers,
         "performance":        perf,
@@ -616,80 +611,16 @@ def api_portfolio():
 # STRATEGY_DEFS moved to core/strategy_registry.py (Phase 5) so
 # brokers/broker_router.py can enforce live_ready at execution time from the
 # SAME data this endpoint displays — see that module's docstring for why.
-from core.strategy_registry import STRATEGY_DEFS
+from core.strategy_registry import (
+    STRATEGY_DEFS,
+    list_strategies as _list_strategies,
+    get_strategy as _get_strategy,
+    add_strategy as _add_strategy,
+    set_strategy_enabled as _set_strategy_enabled,
+    delete_strategy as _delete_strategy,
+)
 
-@app.route("/api/strategies")
-def api_strategies():
-    """Return all strategy definitions with live trade counts."""
-    db = get_db_agent()
-    mt5 = get_broker_agent()
-
-    # Get closed trades only if MT5 is connected — never block here
-    mt5_closed = []
-    try:
-        if mt5 and mt5.is_connected():
-            mt5_closed = mt5.get_closed_trades(days=365) or []
-    except Exception:
-        pass
-
-    out = []
-    for s in STRATEGY_DEFS:
-        d = s.copy()
-
-        # Enforce realistic R:R (0.2R expected per trade is great)
-        exp_r = d.get("static_backtest", {}).get("expectancy_r") or 0.0
-        d["eligible"] = "Live Ready" if exp_r >= 0.2 else "Backtest Data"
-
-        # Real trades from DB — fallback to 0
-        trades_count = 0
-        try:
-            if db:
-                rows = db.query(
-                    "SELECT COUNT(*) as n FROM trades WHERE node=? AND is_paper=0",
-                    (s["id"],)
-                )
-                trades_count = rows[0]["n"] if rows else 0
-        except Exception:
-            pass
-
-        d["trades_db"] = trades_count
-
-        # Real P&L for this strategy from DB
-        today_pnl = 0.0
-        overall_pnl = 0.0
-        try:
-            if db:
-                pnl_rows = db.query(
-                    "SELECT SUM(CASE WHEN date(close_time)=date('now') THEN pnl_pct ELSE 0 END) as today, "
-                    "SUM(pnl_pct) as overall FROM trades WHERE node=? AND is_paper=0",
-                    (s["id"],)
-                )
-                if pnl_rows:
-                    today_pnl   = round(float(pnl_rows[0].get("today") or 0), 4)
-                    overall_pnl = round(float(pnl_rows[0].get("overall") or 0), 4)
-        except Exception:
-            pass
-
-        d["today_pnl"]   = today_pnl
-        d["overall_pnl"] = overall_pnl
-
-        out.append(d)
-
-    return jsonify({"strategies": out})
-
-@app.route("/api/strategies/candidates")
-def api_strategies_candidates():
-    """Return strategy candidates enriched with their latest backtest job summary."""
-    try:
-        if _STRATEGY_CANDIDATES_FILE.exists():
-            with open(_STRATEGY_CANDIDATES_FILE, "r", encoding="utf-8") as fh:
-                cands = json.load(fh)
-        else:
-            cands = []
-    except Exception as e:
-        return jsonify({"candidates": [], "_error": str(e)})
-
-    # Enrich each candidate with its latest backtest job from jobs DB (non-blocking)
+def _latest_jobs_by_ref() -> dict:
     jobs_by_ref = {}
     try:
         from backtesting.pipeline import store as _bt_store
@@ -699,43 +630,108 @@ def api_strategies_candidates():
                 jobs_by_ref[ref] = j
     except Exception:
         pass
+    return jobs_by_ref
 
-    enriched = []
-    for c in cands:
-        item = dict(c)
-        cid = str(item.get("id") or "")
-        adapter = str(item.get("adapter") or "")
-        job = jobs_by_ref.get(adapter) or jobs_by_ref.get(f"custom:{cid}") or jobs_by_ref.get(f"candidate:{cid}")
-        if job:
-            summ = job.get("summary") or {}
-            item["last_job_id"] = job.get("id")
-            item["last_job_status"] = job.get("status")
-            item["last_job_symbol"] = job.get("symbol")
-            item["last_verdict"] = job.get("verdict")
-            if summ:
-                item["static_backtest"] = {
-                    "win_rate": summ.get("win_rate"),
-                    "expectancy_r": summ.get("expectancy_r"),
-                    "profit_factor": summ.get("profit_factor"),
-                    "trades": summ.get("trades"),
-                    "return_pct": summ.get("return_pct"),
-                }
-                if summ.get("max_dd_pct") is not None:
-                    item["max_drawdown"] = -abs(float(summ["max_dd_pct"]))
-            p0, p1 = summ.get("period_first"), summ.get("period_last")
-            ntr = summ.get("trades")
-            st_lbl = job.get("status")
-            if p0 and p1:
-                item["backtest_summary"] = f"{job.get('symbol','')} · {ntr if ntr is not None else 0} trades · {st_lbl}"
-            else:
-                item["backtest_summary"] = f"Backtest {st_lbl} ({job.get('symbol','')})"
-        enriched.append(item)
+def _enrich_strategy_item(s: dict, db, jobs_by_ref: dict) -> dict:
+    d = dict(s)
+    sid = str(d.get("id") or "")
+    adapter = str(d.get("adapter") or "")
 
+    # Enrich with latest backtest job if available
+    job = jobs_by_ref.get(sid) or (jobs_by_ref.get(adapter) if adapter else None) or jobs_by_ref.get(f"custom:{sid}") or jobs_by_ref.get(f"candidate:{sid}")
+    if job:
+        summ = job.get("summary") or {}
+        d["last_job_id"] = job.get("id")
+        d["last_job_status"] = job.get("status")
+        d["last_job_symbol"] = job.get("symbol")
+        d["last_verdict"] = job.get("verdict")
+        if summ and not d.get("static_backtest"):
+            d["static_backtest"] = {
+                "win_rate": summ.get("win_rate"),
+                "expectancy_r": summ.get("expectancy_r"),
+                "profit_factor": summ.get("profit_factor"),
+                "trades": summ.get("trades"),
+                "return_pct": summ.get("return_pct"),
+            }
+        if summ.get("max_dd_pct") is not None and d.get("max_drawdown") is None:
+            d["max_drawdown"] = -abs(float(summ["max_dd_pct"]))
+        p0, p1 = summ.get("period_first"), summ.get("period_last")
+        ntr = summ.get("trades")
+        st_lbl = job.get("status")
+        if not d.get("backtest_period"):
+            d["backtest_period"] = f"{job.get('symbol','')} · {ntr if ntr is not None else 0} trades · {st_lbl}" if (p0 and p1) else f"Backtest {st_lbl} ({job.get('symbol','')})"
+
+    exp_r = (d.get("static_backtest") or {}).get("expectancy_r") or 0.0
+    d["eligible"] = "Disabled" if not d.get("enabled", True) else ("Live Ready" if d.get("live_ready") else ("Backtest Ready" if exp_r >= 0.2 else "Candidate"))
+
+    trades_count = 0
+    today_pnl = 0.0
+    overall_pnl = 0.0
+    try:
+        if db and sid:
+            rows = db.query("SELECT COUNT(*) as n FROM trades WHERE node=? AND is_paper=0", (sid,))
+            trades_count = rows[0]["n"] if rows else 0
+            pnl_rows = db.query(
+                "SELECT SUM(CASE WHEN date(close_time)=date('now') THEN pnl_pct ELSE 0 END) as today, "
+                "SUM(pnl_pct) as overall FROM trades WHERE node=? AND is_paper=0",
+                (sid,),
+            )
+            if pnl_rows:
+                today_pnl = round(float(pnl_rows[0].get("today") or 0), 4)
+                overall_pnl = round(float(pnl_rows[0].get("overall") or 0), 4)
+    except Exception:
+        pass
+    d["trades_db"] = trades_count
+    d["today_pnl"] = today_pnl
+    d["overall_pnl"] = overall_pnl
+    return d
+
+@app.route("/api/strategies")
+def api_strategies():
+    """Return ALL strategies from the unified State/strategies.json store."""
+    db = get_db_agent()
+    jobs_by_ref = _latest_jobs_by_ref()
+    out = [_enrich_strategy_item(s, db, jobs_by_ref) for s in _list_strategies()]
+    return jsonify({"strategies": out, "count": len(out)})
+
+@app.route("/api/strategies/candidates")
+def api_strategies_candidates():
+    """Return non-live / candidate strategies enriched with latest backtest job summary."""
+    db = get_db_agent()
+    jobs_by_ref = _latest_jobs_by_ref()
+    enriched = [
+        _enrich_strategy_item(s, db, jobs_by_ref)
+        for s in _list_strategies()
+        if not s.get("live_ready") or s.get("source") in ("spec", "upload", "council")
+    ]
     return jsonify({
         "candidates": enriched,
         "count":      len(enriched),
         "ts":         datetime.now(timezone.utc).isoformat(),
     })
+
+@app.route("/api/strategies/<sid>/toggle", methods=["POST"])
+def api_strategy_toggle(sid: str):
+    """Enable or disable any strategy (disabled strategies never take trades)."""
+    from core.backtest_endpoints import _guard
+    _guard()
+    s = _get_strategy(sid)
+    if not s:
+        return jsonify({"ok": False, "error": f"Strategy '{sid}' not found"}), 404
+    body = request.get_json(silent=True) or {}
+    new_enabled = bool(body["enabled"]) if "enabled" in body else (not bool(s.get("enabled", True)))
+    updated = _set_strategy_enabled(sid, new_enabled)
+    return jsonify({"ok": True, "strategy": updated, "enabled": new_enabled})
+
+@app.route("/api/strategies/<sid>", methods=["DELETE"])
+def api_strategy_delete(sid: str):
+    """Permanently delete any strategy from State/strategies.json (and custom .py file)."""
+    from core.backtest_endpoints import _guard
+    _guard()
+    res = _delete_strategy(sid)
+    if not res.get("ok"):
+        return jsonify(res), 404
+    return jsonify(res), 200
 
 @app.route("/api/strategies/<sid>/detail")
 def api_strategy_detail(sid: str):
@@ -812,6 +808,81 @@ def api_strategy_detail(sid: str):
 
 _STRATEGY_CANDIDATES_FILE = Path(__file__).parent / "State" / "strategy_candidates.json"
 
+def _trigger_new_strategy_council_and_telegram(strategy_entry: dict, code_snippet: str = ""):
+    """Background worker: analyze a newly added strategy via Council v2 and notify Telegram."""
+    def _run():
+        sid = strategy_entry.get("id", "")
+        sname = strategy_entry.get("name", sid)
+        payload = {
+            "type": "new_strategy_review",
+            "strategy": sname,
+            "strategy_id": sid,
+            "instruments": strategy_entry.get("instruments") or [],
+            "timeframe": strategy_entry.get("timeframe", "M15"),
+            "market": strategy_entry.get("market", "auto"),
+            "idea": strategy_entry.get("idea") or strategy_entry.get("description") or "",
+            "adapter": strategy_entry.get("adapter"),
+            "entry_conditions": strategy_entry.get("entry_conditions", ""),
+            "exit_conditions": strategy_entry.get("exit_conditions", ""),
+            "stop_loss": strategy_entry.get("stop_loss", ""),
+            "take_profit": strategy_entry.get("take_profit", ""),
+            "risk_per_trade": strategy_entry.get("risk_per_trade"),
+            "ast_warnings": strategy_entry.get("ast_warnings", []),
+        }
+        if code_snippet:
+            payload["code_excerpt"] = code_snippet[:3000]
+
+        review_resp = None
+        try:
+            import requests as _req
+            council_port = int(os.environ.get("COUNCIL_PORT", "8766"))
+            hdrs = {"Content-Type": "application/json"}
+            sec = os.environ.get("COUNCIL_API_SECRET", "").strip()
+            if sec:
+                hdrs["X-Council-Secret"] = sec
+            r = _req.post(
+                f"http://127.0.0.1:{council_port}/api/council/strategy_review",
+                json=payload, headers=hdrs, timeout=90,
+            )
+            if r.status_code == 200:
+                review_resp = r.json()
+        except Exception:
+            pass
+
+        if review_resp is None:
+            try:
+                from intelligence.council_v2.debate_engine import get_debate_engine
+                review_resp = get_debate_engine().review_strategy(payload)
+            except Exception as exc:
+                log.warning(f"[NewStrategyReview] Council review failed for {sid}: {exc}")
+                return
+
+        try:
+            from core.strategy_registry import update_strategy
+            update_strategy(sid, council_review=review_resp)
+        except Exception:
+            pass
+
+        try:
+            summary = str(review_resp.get("summary") or review_resp.get("reasoning") or "")[:300]
+            push_council("Director", f"[{sname}] New Strategy Verdict: {str(review_resp.get('recommendation','revise')).upper()} — {summary}")
+        except Exception:
+            pass
+
+        try:
+            from backtesting.pipeline import notify as _bt_notify
+            tg_html = _bt_notify.format_council_telegram(f"New Strategy Added — {sname}", review_resp)
+            inst_s = ", ".join(strategy_entry.get("instruments") or ["auto"])
+            tg_html = f"🆕 <b>Strategy:</b> {_bt_notify.e(sname)} (<code>{_bt_notify.e(sid)}</code> · {_bt_notify.e(inst_s)})\n\n" + tg_html
+            if not _bt_notify.send_telegram(tg_html):
+                from interfaces.telegram_interface import tg
+                tg.send(tg_html, dedup=False)
+        except Exception as exc:
+            log.warning(f"[NewStrategyReview] Telegram send failed for {sid}: {exc}")
+
+    threading.Thread(target=_run, daemon=True, name=f"NewStratCouncil-{strategy_entry.get('id','')}").start()
+
+
 @app.route("/api/strategies/create", methods=["POST"])
 def api_strategies_create():
     """Accept a plain-English or structured strategy spec, validate it,
@@ -871,6 +942,7 @@ def api_strategies_create():
         "id":               candidate_id,
         "name":             name,
         "idea":             idea,
+        "description":      idea,
         "adapter":          adapter or None,
         "market":           market_raw,
         "instruments":      instruments,
@@ -881,26 +953,22 @@ def api_strategies_create():
         "take_profit":      str(data.get("take_profit") or ""),
         "risk_per_trade":   risk_per_trade,
         "max_positions":    max_positions,
+        "enabled":          True,
+        "live_ready":       False,
         "status":           "pending_spec",
+        "source":           "spec",
         "created_at":       datetime.now(timezone.utc).isoformat(),
     }
 
-    # ── Persist to strategy_candidates.json ─────────────────────────────────
+    # ── Persist to unified State/strategies.json ─────────────────────────────
     try:
-        _STRATEGY_CANDIDATES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        if _STRATEGY_CANDIDATES_FILE.exists():
-            with open(_STRATEGY_CANDIDATES_FILE, "r", encoding="utf-8") as fh:
-                existing = json.load(fh)
-        else:
-            existing = []
-        existing.append(spec)
-        with open(_STRATEGY_CANDIDATES_FILE, "w", encoding="utf-8") as fh:
-            json.dump(existing, fh, indent=2)
+        saved = _add_strategy(spec)
     except Exception as e:
-        log.error(f"[API] strategy_candidates write error: {e}")
+        log.error(f"[API] strategies write error: {e}")
         return jsonify({"error": f"Failed to save strategy: {e}"}), 500
 
-    return jsonify({"id": candidate_id, "status": "pending_spec", "spec": spec}), 201
+    _trigger_new_strategy_council_and_telegram(saved)
+    return jsonify({"id": candidate_id, "status": "pending_spec", "spec": saved}), 201
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -979,32 +1047,31 @@ def api_strategies_upload_code():
     except Exception as exc:
         return jsonify({"error": f"File write failed: {exc}"}), 500
 
-    # ── Also record in strategy_candidates.json ───────────────────────────────
+    # ── Record in unified State/strategies.json ──────────────────────────────
+    saved_entry = {
+        "id":           cid,
+        "name":         name,
+        "idea":         f"User-uploaded Python strategy. Class: {class_name}",
+        "description":  f"Uploaded Python Strategy ({class_name})",
+        "adapter":      f"custom:{cid}",
+        "market":       market_raw,
+        "instruments":  instruments,
+        "class_name":   class_name,
+        "py_file":      str(py_path),
+        "enabled":      True,
+        "live_ready":   False,
+        "status":       "pending_backtest",
+        "created_at":   datetime.now(timezone.utc).isoformat(),
+        "source":       "upload",
+        "ast_warnings": vr.warnings,
+        "ai_review":    ai_review,
+    }
     try:
-        _STRATEGY_CANDIDATES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        existing = []
-        if _STRATEGY_CANDIDATES_FILE.exists():
-            with open(_STRATEGY_CANDIDATES_FILE, "r", encoding="utf-8") as fh:
-                existing = json.load(fh)
-        existing.append({
-            "id":           cid,
-            "name":         name,
-            "idea":         f"User-uploaded Python strategy. Class: {class_name}",
-            "adapter":      f"custom:{cid}",
-            "market":       market_raw,
-            "instruments":  instruments,
-            "class_name":   class_name,
-            "py_file":      str(py_path),
-            "status":       "pending_backtest",
-            "created_at":   datetime.now(timezone.utc).isoformat(),
-            "source":       "upload",
-            "ast_warnings": vr.warnings,
-            "ai_review":    ai_review,
-        })
-        with open(_STRATEGY_CANDIDATES_FILE, "w", encoding="utf-8") as fh:
-            json.dump(existing, fh, indent=2)
+        _add_strategy(saved_entry)
     except Exception as exc:
-        log.warning("Could not update strategy_candidates.json: %s", exc)
+        log.warning("Could not update strategies.json: %s", exc)
+
+    _trigger_new_strategy_council_and_telegram(saved_entry, code_snippet=code)
 
     # ── Auto-submit backtest (opt-in) ─────────────────────────────────────────
     job_ids = []
@@ -1535,22 +1602,6 @@ def api_intelligence():
             body = r.json()
             if body.get("status") != "no_debate_yet":
                 council_v2_last = body
-                # Flatten debate into council message format for the panel
-                r1 = body.get("transcript", {}).get("round1", {})
-                for agent_name, data in r1.items():
-                    msgs.append({
-                        "agent": agent_name,
-                        "text":  f"[{data.get('stance','?').upper()}] {data.get('analysis','')[:300]}",
-                        "time":  body.get("timestamp", "")[:16],
-                    })
-                # Director verdict
-                verdict = body.get("recommendation", "hold")
-                conf    = body.get("confidence", 0)
-                msgs.append({
-                    "agent": "Director",
-                    "text":  f"VERDICT: {verdict.upper()} ({conf}% confidence) — {body.get('reasoning','')[:300]}",
-                    "time":  body.get("timestamp", "")[:16],
-                })
         # Provider status
         rp = _req.get(f"http://127.0.0.1:{council_port}/api/council/providers", timeout=2)
         if rp.status_code == 200:
@@ -1559,20 +1610,43 @@ def api_intelligence():
     except Exception:
         pass  # Council v2 optional — degrade gracefully
 
-    # Latest signals from DB
+    # Fallback: read in-process debate if :8766 wasn't running
+    if not council_v2_last:
+        try:
+            from intelligence.council_v2.debate_engine import get_debate_engine
+            council_v2_last = get_debate_engine().get_last_result()
+        except Exception:
+            pass
+
+    # Latest signals from DB (filters out 'OrderFlow: no A+/A grade signal' noise by default)
+    exclude_noise = request.args.get("exclude_noise", "1") != "0"
+    traded_only = request.args.get("traded_only", "0") == "1"
+    sym_filter = (request.args.get("symbol") or "").strip()
     signals = []
     if db:
+        clauses, params = [], []
+        if exclude_noise:
+            clauses.append("(skip_reason IS NULL OR skip_reason NOT LIKE 'OrderFlow: no %')")
+        if traded_only:
+            clauses.append("was_traded = 1")
+        if sym_filter:
+            clauses.append("UPPER(symbol) = UPPER(?)")
+            params.append(sym_filter)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = db.query(
-            "SELECT symbol, direction, grade, confidence, was_traded, skip_reason, signal_time FROM signals ORDER BY signal_time DESC LIMIT 30",
-            ()
+            f"SELECT signal_id, symbol, direction, grade, confidence, was_traded, skip_reason, signal_time, entry_price "
+            f"FROM signals {where} ORDER BY signal_time DESC LIMIT 40",
+            tuple(params),
         )
         for r in rows:
             signals.append({
+                "id":          r.get("signal_id"),
                 "time":        (r.get("signal_time") or "")[:16],
                 "symbol":      r.get("symbol"),
                 "direction":   r.get("direction"),
                 "grade":       r.get("grade"),
                 "confidence":  r.get("confidence"),
+                "entry_price": r.get("entry_price"),
                 "traded":      bool(r.get("was_traded")),
                 "skip_reason": r.get("skip_reason"),
             })
@@ -1606,19 +1680,13 @@ def push_council_msg():
     d = request.get_json() or {}
     agent = d.get("agent", "System")
     text  = d.get("text", "")
-
-    # Support "Request Council Review" from strategy detail drawer
     strategy_id   = d.get("strategy_id")
     strategy_name = d.get("strategy_name")
-    source        = d.get("source", "api")
 
     if strategy_id and not text:
-        agent = "Director"
-        text  = (
-            f"Council review requested for strategy '{strategy_name or strategy_id}' "
-            f"(source: {source}). Please analyse this strategy's edge, risk profile "
-            "and market fit, then give a collective recommendation."
-        )
+        s = _get_strategy(strategy_id) or {"id": strategy_id, "name": strategy_name or strategy_id}
+        _trigger_new_strategy_council_and_telegram(s)
+        return jsonify({"ok": True, "status": "queued", "agent": "Director"})
 
     if text:
         push_council(agent, text)
@@ -1742,6 +1810,7 @@ def api_accounts():
                 strats = ["all"]
 
             accounts.append({
+                "db_id":         acc_id,
                 "id":            login,
                 "name":          acc["server"],
                 "type":          acc["account_type"],
@@ -1892,7 +1961,7 @@ def api_account_detail(acc_id: str):
         "id": s["id"],
         "name": s["name"],
         "enabled": "all" in acc_strats_enabled or s["id"] in acc_strats_enabled
-    } for s in STRATEGY_DEFS]
+    } for s in _list_strategies()]
 
     return jsonify({
         "info":       info,
@@ -1946,7 +2015,7 @@ def api_account_strategies(acc_id):
         enabled = ["all"] if is_enabled else []
     else:
         if "all" in enabled:
-            enabled = [s["id"] for s in STRATEGY_DEFS]
+            enabled = [s["id"] for s in _list_strategies()]
             
         if is_enabled and strategy_id not in enabled:
             enabled.append(strategy_id)
@@ -2047,13 +2116,10 @@ def api_chat():
     if not msg:
         return jsonify({"reply": "Please type a message."})
 
-    key = os.environ.get("GEMINI_API_KEY")
-    if not key:
-        return jsonify({"reply": "Jarvis is offline. Please set GEMINI_API_KEY in your .env file."})
-
-    ip      = request.remote_addr or "unknown"
+    key = os.environ.get("GEMINI_API_KEY", "")
+    ip = request.remote_addr or "unknown"
     mt5_agent = get_broker_agent() if check_conn().get("mt5") else None
-    result  = handle_chat(msg=msg, ctx=ctx, ip=ip, api_key=key, mt5_agent=mt5_agent)
+    result = handle_chat(msg=msg, ctx=ctx, ip=ip, api_key=key, mt5_agent=mt5_agent)
     return jsonify(result)
 
 
@@ -2064,13 +2130,12 @@ def api_chat():
 
 @app.route("/api/optimizer/propose", methods=["GET"])
 def api_optimizer_propose():
-    """Return real optimization proposals based on actual strategy performance."""
+    """Return real optimization proposals based on strategies, backtest results, and closed trades."""
     db = get_db_agent()
+    all_strats = _list_strategies()
 
-    # Find strategies that need attention — low win rate, inconsistent, or degrading
-    candidates = []
     inconsistent_strats = []
-    for s in STRATEGY_DEFS:
+    for s in all_strats:
         bt = s.get("static_backtest", {})
         exp_r = bt.get("expectancy_r", 0) or 0
         win_r = bt.get("win_rate", 0) or 0
@@ -2083,11 +2148,30 @@ def api_optimizer_propose():
                 "win_rate":      win_r,
             })
 
-    # Also check live strategy DB performance for degradation
+    # Also pull recent failing/negative backtests from backtest_runs.db
+    try:
+        from backtesting.pipeline import store as _bt_store
+        for j in _bt_store.list_jobs(25):
+            v = j.get("verdict") or ""
+            if v in ("NEGATIVE", "INCONCLUSIVE_LOW_SAMPLE") or v.startswith("FAILED"):
+                summ = j.get("summary") or {}
+                inconsistent_strats.append({
+                    "strategy_id":   j.get("strategy_ref"),
+                    "strategy_name": f"{j.get('strategy_name')} ({j.get('symbol')})",
+                    "issue":         f"Backtest {v} (ret={summ.get('return_pct',0):+.2f}%, exp={summ.get('expectancy_r',0):+.3f}R)",
+                    "expectancy_r":  summ.get("expectancy_r"),
+                    "win_rate":      summ.get("win_rate"),
+                    "job_id":        j.get("id"),
+                })
+    except Exception:
+        pass
+
     degrading = []
+    closed_trades = []
     if db:
         try:
-            for s in STRATEGY_DEFS:
+            closed_trades = db.get_recent_trades(limit=50)
+            for s in all_strats:
                 if s.get("live_ready"):
                     rows = db.query(
                         "SELECT COUNT(*) as n, SUM(CASE WHEN r_multiple > 0 THEN 1 ELSE 0 END) as wins "
@@ -2099,7 +2183,6 @@ def api_optimizer_propose():
                         wins = rows[0].get("wins") or 0
                         live_wr = round(wins / n * 100, 1) if n else 0
                         bt_wr = s.get("static_backtest", {}).get("win_rate", 0) or 0
-                        # Flag if live win rate dropped > 10% below backtest
                         if bt_wr and live_wr < bt_wr - 10:
                             degrading.append({
                                 "strategy_id":   s["id"],
@@ -2112,30 +2195,99 @@ def api_optimizer_propose():
         except Exception:
             pass
 
-    # Load pending strategy candidates
-    pending_count = 0
-    try:
-        if _STRATEGY_CANDIDATES_FILE.exists():
-            import json as _j
-            cands = _j.loads(_STRATEGY_CANDIDATES_FILE.read_text(encoding="utf-8"))
-            pending_count = len([c for c in cands if c.get("status") == "pending_spec"])
-    except Exception:
-        pass
+    pending_count = len([s for s in all_strats if not s.get("live_ready")])
 
     return jsonify({
         "status":            "ready",
         "proposals_pending": pending_count,
-        "inconsistent_strategies": inconsistent_strats[:5],
-        "degrading_strategies":    degrading[:3],
+        "inconsistent_strategies": inconsistent_strats[:8],
+        "degrading_strategies":    degrading[:5],
+        "closed_trades_analyzed":  len(closed_trades),
         "summary": {
-            "total_strategies":      len(STRATEGY_DEFS),
-            "live_ready":            sum(1 for s in STRATEGY_DEFS if s.get("live_ready")),
+            "total_strategies":      len(all_strats),
+            "live_ready":            sum(1 for s in all_strats if s.get("live_ready") and s.get("enabled", True)),
             "needs_optimization":    len(inconsistent_strats),
             "degrading":             len(degrading),
             "pending_candidates":    pending_count,
+            "closed_trades_count":   len(closed_trades),
         },
-        "_note": "Optimizer proposals based on real WFO results and live performance data.",
+        "_note": "Optimizer proposals based on real WFO results, backtest snapshots, and closed trades.",
     })
+
+@app.route("/api/optimizer/run", methods=["POST"])
+def api_optimizer_run():
+    """Run AI Council optimization over strategies, closed trades, and backtest results."""
+    from core.backtest_endpoints import _guard, submit_backtest
+    _guard()
+    body = request.get_json(silent=True) or {}
+    sid = (body.get("strategy_id") or "").strip()
+    run_bt = bool(body.get("run_backtest", False))
+    notify_tg = bool(body.get("notify_telegram", True))
+
+    strat = _get_strategy(sid) if sid else None
+    db = get_db_agent()
+    closed = db.get_recent_trades(limit=30) if db else []
+    autopsies = []
+    try:
+        aut_dir = Path(__file__).parent / "State" / "autopsies"
+        for p in sorted(aut_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:10]:
+            autopsies.append(json.loads(p.read_text(encoding="utf-8")))
+    except Exception:
+        pass
+
+    bt_jobs = []
+    try:
+        from backtesting.pipeline import store as _bt_store
+        for j in _bt_store.list_jobs(15):
+            if not sid or j.get("strategy_ref") == sid or j.get("strategy_ref") == (strat or {}).get("adapter"):
+                bt_jobs.append({
+                    "job_id": j.get("id"),
+                    "strategy": j.get("strategy_name"),
+                    "symbol": j.get("symbol"),
+                    "verdict": j.get("verdict") or j.get("status"),
+                    "summary": j.get("summary"),
+                })
+    except Exception:
+        pass
+
+    payload = {
+        "type": "strategy_optimization",
+        "strategy": (strat or {}).get("name") or sid or "Portfolio Strategies",
+        "strategy_id": sid or "all",
+        "strategy_config": strat,
+        "backtest_results": bt_jobs[:6],
+        "closed_trades_summary": [
+            {"symbol": t.get("symbol"), "direction": t.get("direction"), "r": t.get("r_multiple"), "outcome": t.get("outcome"), "grade": t.get("grade")}
+            for t in closed[:20]
+        ],
+        "recent_autopsies": [
+            {"symbol": a.get("symbol"), "r": a.get("r_multiple"), "outcome": a.get("outcome"), "analysis": a.get("llm_analysis")}
+            for a in autopsies[:6]
+        ],
+    }
+
+    from intelligence.council_v2.debate_engine import get_debate_engine
+    review = get_debate_engine().review_strategy(payload)
+
+    queued_jobs = []
+    if run_bt and sid:
+        try:
+            jid = submit_backtest(sid)
+            queued_jobs.append(jid)
+        except Exception as exc:
+            log.warning(f"[Optimizer] Verification backtest submit failed: {exc}")
+
+    if notify_tg:
+        try:
+            from backtesting.pipeline import notify as _bt_notify
+            msg = _bt_notify.format_council_telegram(f"Strategy Optimizer — {payload['strategy']}", review)
+            if not _bt_notify.send_telegram(msg):
+                from interfaces.telegram_interface import tg
+                tg.send(msg, dedup=False)
+        except Exception:
+            pass
+
+    return jsonify({"ok": True, "review": review, "queued_backtests": queued_jobs})
 
 @app.route("/api/optimizer/approve", methods=["POST"])
 def api_optimizer_approve():
@@ -4028,20 +4180,34 @@ def api_health():
 def api_signals():
     """Alias: recent signal feed (dashboard Signal Feed widget)."""
     db = get_db_agent()
+    exclude_noise = request.args.get("exclude_noise", "1") != "0"
+    traded_only = request.args.get("traded_only", "0") == "1"
+    sym_filter = (request.args.get("symbol") or "").strip()
     signals = []
     if db:
+        clauses, params = [], []
+        if exclude_noise:
+            clauses.append("(skip_reason IS NULL OR skip_reason NOT LIKE 'OrderFlow: no %')")
+        if traded_only:
+            clauses.append("was_traded = 1")
+        if sym_filter:
+            clauses.append("UPPER(symbol) = UPPER(?)")
+            params.append(sym_filter)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         rows = db.query(
-            "SELECT symbol, direction, grade, confidence, was_traded, "
-            "skip_reason, signal_time FROM signals ORDER BY signal_time DESC LIMIT 50",
-            ()
+            f"SELECT signal_id, symbol, direction, grade, confidence, was_traded, "
+            f"skip_reason, signal_time, entry_price FROM signals {where} ORDER BY signal_time DESC LIMIT 50",
+            tuple(params),
         )
         for r in rows:
             signals.append({
+                "id":          r.get("signal_id"),
                 "time":        (r.get("signal_time") or "")[:16],
                 "symbol":      r.get("symbol"),
                 "direction":   r.get("direction"),
                 "grade":       r.get("grade"),
                 "confidence":  r.get("confidence"),
+                "entry_price": r.get("entry_price"),
                 "traded":      bool(r.get("was_traded")),
                 "skip_reason": r.get("skip_reason"),
             })

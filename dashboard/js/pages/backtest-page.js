@@ -105,8 +105,8 @@
                   <option value="500">1:500</option>
                   <option value="1000">1:1000</option>
                 </select></div>
-                <div class="bt-field"><label for="bt-commission">Commission / Lot (RT, $)</label><input id="bt-commission" type="number" value="" placeholder="default" min="0" max="100" step="0.5"></div>
-                <div class="bt-field"><label for="bt-slippage">Slippage (% of spread)</label><input id="bt-slippage" type="number" value="" placeholder="default" min="0" max="200" step="5"></div>
+                <div class="bt-field"><label for="bt-commission">Commission / Lot (RT, $)</label><input id="bt-commission" type="number" value="" placeholder="$0.00 (default)" min="0" max="100" step="0.5"></div>
+                <div class="bt-field"><label for="bt-slippage">Slippage (% of spread)</label><input id="bt-slippage" type="number" value="" placeholder="25% (default)" min="0" max="200" step="5"></div>
               </div>
             </div>
 
@@ -188,6 +188,15 @@
       ' Needs MT5 terminal running on the bot machine.';
   }
   function fillCaps() {
+    const defs = (st.caps && st.caps.defaults) || {};
+    const commEl = st.root.querySelector('#bt-commission');
+    const slipEl = st.root.querySelector('#bt-slippage');
+    if (commEl && defs.commission_per_lot != null) {
+      commEl.placeholder = `$${Number(defs.commission_per_lot).toFixed(2)} (default)`;
+    }
+    if (slipEl && defs.slippage_frac != null) {
+      slipEl.placeholder = `${Math.round(Number(defs.slippage_frac) * 100)}% (default)`;
+    }
     const sel = st.root.querySelector('#bt-strat'); const g = { registry: [], candidate: [], custom: [] };
     (st.caps.strategies || []).forEach(s => {
       if (s.kind === 'custom') g.custom.push(s);

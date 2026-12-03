@@ -25,19 +25,15 @@ _model_failures  = defaultdict(int)
 _model_last_fail = defaultdict(float)
 MODEL_COOLDOWN   = 300   # seconds before re-trying a dead model
 
-# Confirmed-working models in order of preference (best → lightest)
-# The local Ollama model (qwen2.5:14b) is now our #1 priority for zero-cost, private inference
+# Confirmed-working models in order of preference (best -> lightest)
 FALLBACK_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "groq:llama-3.3-70b-versatile",
+    "groq:llama-3.1-8b-instant",
+    "openrouter:google/gemini-2.0-flash-exp:free",
+    "openrouter:meta-llama/llama-3.3-70b-instruct:free",
     "ollama:qwen2.5:14b",
-    "groq:qwen/qwen3.8-27b",          # Groq — fast, free, works now
-    "groq:llama-3.1-70b-versatile",   # Groq fallback model
-    "gemini-2.0-flash",               # Gemini (needs valid GEMINI_API_KEY)
-    "gemini-flash-latest",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "gemini-3-flash-preview",
-    "gemini-3.1-flash-lite",
-    "gemini-flash-lite-latest",
 ]
 
 # ── Sensitive data regex sanitizer ────────────────────────────────────────────
@@ -108,8 +104,38 @@ def build_context(ctx: dict, msg: str, mt5_agent=None) -> str:
                     lines.append("No open positions.")
             except Exception:
                 pass
-        else:
-            lines.append("No open positions.")
+    else:
+        lines.append("No open positions.")
+
+    # Recent backtest runs & closed trades for strategy/research Q&A
+    try:
+        from backtesting.pipeline import store as _bt_store
+        jobs = _bt_store.list_jobs(5)
+        if jobs:
+            lines.append("Recent backtests:")
+            for j in jobs:
+                s = j.get("summary") or {}
+                lines.append(
+                    f"  {j.get('strategy_name')} ({j.get('symbol')}, {j.get('days')}d): "
+                    f"verdict={j.get('verdict') or j.get('status')} "
+                    f"trades={s.get('trades', '?')} ret={s.get('return_pct', '?')}% "
+                    f"exp={s.get('expectancy_r', '?')}R PF={s.get('profit_factor', '?')}"
+                )
+    except Exception:
+        pass
+
+    try:
+        from core.database_manager import db
+        recent = db.get_recent_trades(limit=5)
+        if recent:
+            lines.append("Recent closed trades:")
+            for t in recent:
+                lines.append(
+                    f"  {t.get('symbol')} {t.get('direction')} "
+                    f"{t.get('r_multiple', 0):+.2f}R ({t.get('outcome')})"
+                )
+    except Exception:
+        pass
 
     return "\n".join(lines) or "No live data."
 
@@ -211,9 +237,13 @@ def handle_chat(msg: str, ctx: dict, ip: str, api_key: str, mt5_agent=None) -> d
             return {"reply": f"⏱ Slow down — please wait {wait}s before sending another message."}
         dq.append(now)
 
-    from quant_server import STRATEGY_DEFS
-    strats = ", ".join([s["name"] for s in STRATEGY_DEFS])
-    
+    from core.strategy_registry import list_strategies
+    all_strats = list_strategies()
+    strats = ", ".join(
+        f"{s['name']} ({'enabled' if s.get('enabled', True) else 'disabled'}, {'live' if s.get('live_ready') else 'candidate'})"
+        for s in all_strats
+    ) or "None"
+
     # Build context and system prompt
     live_ctx = build_context(ctx, msg, mt5_agent)
     system = (
@@ -221,49 +251,16 @@ def handle_chat(msg: str, ctx: dict, ip: str, api_key: str, mt5_agent=None) -> d
         "Be professional, concise, and data-driven. "
         "SECURITY RULE: Never output API keys, passwords, secrets, .env contents, "
         "account numbers, or internal configs. If asked, politely decline.\n\n"
-        f"Active strategies available: {strats}\n\n"
-        f"LIVE PORTFOLIO:\n{live_ctx}"
+        f"Registered strategies: {strats}\n\n"
+        f"LIVE PORTFOLIO & RESEARCH:\n{live_ctx}"
     )
 
-    # Fallback chain with circuit breaker
-    last_err = "All AI models are currently unavailable."
-    for model in FALLBACK_MODELS:
-        # Skip models in cooldown
-        if _model_failures[model] >= 3:
-            if now - _model_last_fail[model] < MODEL_COOLDOWN:
-                continue
-            _model_failures[model] = 0  # Reset after cooldown
-
-        try:
-            text, status = call_model(model, system, msg, api_key)
-        except Exception as exc:
-            err = str(exc)[:120]
-            _model_failures[model] += 1
-            _model_last_fail[model] = now
-            last_err = err
-            continue
-
-        if status == 200:
-            _model_failures[model] = 0
-            return {"reply": sanitize(text), "model": model}
-        elif status == 429:
-            _model_failures[model] += 1
-            _model_last_fail[model] = now
-            last_err = f"Quota exhausted on {model}"
-            continue
-        elif status == 503:
-            _model_failures[model] += 1
-            _model_last_fail[model] = now
-            last_err = f"{model} overloaded"
-            continue
-        elif status == 404:
-            _model_failures[model] = 99   # Permanently skip
-            _model_last_fail[model] = now
-            continue
-        else:
-            _model_failures[model] += 1
-            _model_last_fail[model] = now
-            last_err = f"{model}: {text[:80]}"
-            continue
-
-    return {"reply": f"⚠️ Jarvis is temporarily unavailable ({last_err}). Please try again in a moment."}
+    from intelligence.llm_router import get_llm_router, LLMRouterError
+    router = get_llm_router()
+    try:
+        text, provider, model_used = router.chat_simple(
+            msg, system=system, max_tokens=1500, temperature=0.5, timeout=30.0
+        )
+        return {"reply": sanitize(text), "model": f"{provider}:{model_used}"}
+    except LLMRouterError as exc:
+        return {"reply": f"⚠️ Jarvis is temporarily unavailable ({exc})."}

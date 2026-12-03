@@ -276,17 +276,21 @@ def register_account_routes(app, get_db_agent, log):
         if account_id:
             db.execute("UPDATE accounts SET broker=?, profile=? WHERE id=?", (broker, profile, account_id))
 
-        # ── Launch (Phase 1 supervisor) — MT5 only. Zerodha/Binance don't
-        # need process isolation (Phase 2 multi-tenant manager handles those
-        # in-process). A verified MT5 account that never gets launched would
-        # just sit in the DB looking "connected" without ever actually
-        # trading — this is the step that closes that gap.
+        # ── Launch isolated process ONLY when a separate portable MT5 terminal
+        # path is explicitly provided. When sharing the single default terminal,
+        # broker_router._execute_mt5() handles sequential account switching
+        # cleanly in-process without port/IPC collisions.
         launch_result = None
-        if account_id and broker == "mt5":
+        custom_path = str(data.get("path") or "").strip()
+        primary_path = str(os.environ.get("MT5_TERMINAL_PATH") or "").strip()
+        needs_isolated_proc = bool(custom_path and custom_path.lower() != primary_path.lower())
+        if account_id and broker == "mt5" and needs_isolated_proc:
             from core.process_supervisor import get_supervisor
             launch_result = get_supervisor(db).launch(account_id)
             if not launch_result["ok"]:
                 log.error(f"[Accounts] Verified but failed to launch account {account_id}: {launch_result['reason']}")
+        elif account_id and broker == "mt5":
+            launch_result = {"ok": True, "mode": "shared_terminal", "reason": "Managed via broker_router sequential MT5 switching"}
 
         return jsonify({
             "status": "success",
@@ -449,8 +453,15 @@ def register_account_routes(app, get_db_agent, log):
     @app.route("/api/accounts/<int:account_id>", methods=["DELETE"])
     def api_accounts_delete(account_id):
         try:
-            # 1. Lookup account
-            account = get_db_agent().get_account(account_id)
+            # 1. Lookup account by DB id first, then fallback to broker login
+            db = get_db_agent()
+            account = db.get_account(account_id)
+            if not account:
+                for row in (db.get_accounts() or []):
+                    if str(row.get("login", "")) == str(account_id):
+                        account = row
+                        account_id = row["id"]
+                        break
             if not account:
                 return jsonify({"ok": False, "reason": "Account not found"}), 404
 

@@ -137,18 +137,17 @@ class JarvisManager:
         )
 
         try:
-            import os
-            from intelligence.jarvis_chat import call_model
-            
+            from intelligence.llm_router import get_llm_router, LLMRouterError
+
             # --- PHASE 1: RATE LIMITER & STATE CACHE ---
             global _llm_tokens, _last_token_refill, _llm_state_cache
-            
+
             # Refill bucket
             now = time.time()
             if now - _last_token_refill > 60:
                 _llm_tokens = 10  # 10 calls per min
                 _last_token_refill = now
-                
+
             # Check Hash
             state_hash = hashlib.sha256(user_prompt.encode()).hexdigest()
             if state_hash in _llm_state_cache:
@@ -156,21 +155,17 @@ class JarvisManager:
                 logger.debug(f"[JarvisManager] Cache hit for {symbol}. Bypassing LLM.")
                 self._execute_llm_decision(reply, pos, broker)
                 return
-                
+
             if _llm_tokens <= 0:
                 logger.warning(f"[JarvisManager] LLM rate limit hit! Skipping {symbol} this cycle.")
                 return
-                
+
             _llm_tokens -= 1
             # -------------------------------------------
-            
-            api_key = os.environ.get("GEMINI_API_KEY", "")
-            
-            # Using standard gemini flash for fast background inference
-            reply, status = call_model("gemini-3.5-flash", system_prompt, user_prompt, api_key)
-            if status != 200:
-                logger.error(f"[JarvisManager] LLM call failed: {reply}")
-                return
+
+            reply, _prov, _mod = get_llm_router().chat_simple(
+                user_prompt, system=system_prompt, max_tokens=500, temperature=0.2, timeout=25.0
+            )
                 
             # Store in cache
             _llm_state_cache[state_hash] = reply
@@ -217,9 +212,14 @@ class JarvisManager:
                 
             elif action == "CLOSE_EARLY":
                 # Close via MT5 and immediately update local state
+                entry = float(pos.get("entry_price") or 0.0)
+                curr_px = float(pos.get("current_price") or entry)
+                orig_sl = float(pos.get("original_sl") or pos.get("current_sl") or entry)
+                sl_dist = abs(entry - orig_sl) if abs(entry - orig_sl) > 0 else max(entry * 0.001, 1e-6)
+                r_mult = ((curr_px - entry) / sl_dist) if pos.get("direction") in ("buy", "long") else ((entry - curr_px) / sl_dist)
                 result = broker.close_position(ticket=ticket)
                 if result:
-                    positions.close(trade_id, pos.get("current_price", entry), reason)
+                    positions.close(trade_id, curr_px, r_mult, f"jarvis_early_close: {reason}")
                     push_council("Jarvis AI", f"[{symbol}] ⚠️ CLOSED EARLY. {reason}")
                 else:
                     logger.error(f"[JarvisManager] Failed to close {symbol}.")

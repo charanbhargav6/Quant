@@ -35,11 +35,13 @@ USAGE:
 """
 
 import os
+import hashlib
 import logging
 import threading
 import time
 import queue
 import requests
+from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional, Callable, Dict
 
@@ -59,6 +61,11 @@ class TelegramInterface:
         self._handlers: Dict[str, Callable] = {}
         self._last_send_time = 0
         self._send_interval  = 0.3   # 300ms between sends — Telegram rate limit
+        self._dedup_lock     = threading.Lock()
+        self._recent_hashes: Dict[str, float] = {}
+        self._dedup_window_s = float(os.environ.get("TELEGRAM_DEDUP_WINDOW_S", "600"))
+        self._poller_lock_fh = None
+        self._in_command_reply = threading.local()
 
         # PRIORITY 6: Non-blocking message queue
         # Callers drop messages here and return immediately.
@@ -145,18 +152,33 @@ class TelegramInterface:
                 return False
         return False
 
-    def send(self, text: str, parse_mode: str = "HTML") -> bool:
+    def send(self, text: str, parse_mode: str = "HTML", dedup: Optional[bool] = None) -> bool:
         """
         Non-blocking send. Drops message into queue and returns immediately.
         Calling thread never waits for HTTP. Sender thread handles delivery.
 
-        PRIORITY 6: Queue-based non-blocking send.
-        Old: callers blocked up to 10s per message during alert storms.
-        New: callers return in <1μs. Sender thread handles delivery at 300ms pace.
+        Deduplicates identical automated alerts within _dedup_window_s (default 10m)
+        unless dedup=False or called inside an interactive /command handler.
         """
         if not self._token or not self._chat_id:
             logger.info(f"[TG→LOG] {text[:100]}")
             return False
+
+        in_cmd = getattr(self._in_command_reply, "active", False)
+        use_dedup = (not in_cmd) if dedup is None else dedup
+        if use_dedup and self._dedup_window_s > 0:
+            now = time.time()
+            digest = hashlib.sha256(str(text).encode("utf-8", errors="replace")).hexdigest()
+            with self._dedup_lock:
+                # Prune expired entries
+                cutoff = now - self._dedup_window_s
+                for k in [k for k, ts in self._recent_hashes.items() if ts < cutoff]:
+                    del self._recent_hashes[k]
+                if digest in self._recent_hashes:
+                    logger.debug(f"[Telegram] Suppressed duplicate alert within {self._dedup_window_s:.0f}s")
+                    return True
+                self._recent_hashes[digest] = now
+
         try:
             self._send_queue.put_nowait((text, parse_mode))
             return True
@@ -718,6 +740,27 @@ class TelegramInterface:
     # POLLING LOOP
     # ─────────────────────────────────────────────────────────────────────────
 
+    def _acquire_poller_lock(self) -> bool:
+        """Ensure only one process on this host polls Telegram getUpdates for this token."""
+        try:
+            import psutil
+            lock_path = Path(__file__).resolve().parent.parent / "State" / "telegram_poller.pid"
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            if lock_path.exists():
+                try:
+                    old_pid = int(lock_path.read_text(encoding="utf-8").strip())
+                    if old_pid != os.getpid() and psutil.pid_exists(old_pid):
+                        proc = psutil.Process(old_pid)
+                        if "python" in (proc.name() or "").lower():
+                            logger.warning(f"[Telegram] Another poller process (PID {old_pid}) is already running — skipping duplicate poller.")
+                            return False
+                except Exception:
+                    pass
+            lock_path.write_text(str(os.getpid()), encoding="utf-8")
+        except Exception:
+            pass
+        return True
+
     def start(self):
         """Start polling for commands in a background thread."""
         if not self._token or not self._chat_id:
@@ -725,6 +768,9 @@ class TelegramInterface:
             return
 
         if self._thread and self._thread.is_alive():
+            return
+
+        if not self._acquire_poller_lock():
             return
 
         self._running = True
@@ -794,14 +840,18 @@ class TelegramInterface:
         logger.info(f"[Telegram] Command: {command} {args}")
 
         handler = self._handlers.get(command)
-        if handler:
-            try:
-                handler(args)
-            except Exception as e:
-                logger.error(f"[Telegram] Handler {command} failed: {e}")
-                self.send(f"❌ Command failed: {e}")
-        else:
-            self.send(f"Unknown command: {command}\nUse /help for all commands.")
+        self._in_command_reply.active = True
+        try:
+            if handler:
+                try:
+                    handler(args)
+                except Exception as e:
+                    logger.error(f"[Telegram] Handler {command} failed: {e}")
+                    self.send(f"❌ Command failed: {e}", dedup=False)
+            else:
+                self.send(f"Unknown command: {command}\nUse /help for all commands.", dedup=False)
+        finally:
+            self._in_command_reply.active = False
 
     # ─────────────────────────────────────────────────────────────────────────
     # SCHEDULED SUMMARIES

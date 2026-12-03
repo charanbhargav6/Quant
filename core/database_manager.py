@@ -23,6 +23,7 @@ TABLES:
 
 import sqlite3
 import json
+import uuid
 import logging
 import threading
 from datetime import datetime, timezone

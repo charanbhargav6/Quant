@@ -701,42 +701,15 @@ Be concise. List 3-5 actionable recommendations."""
         return clamped
 
     def _call_llm(self, prompt: str) -> Optional[str]:
-        result = None
-        if self._gemini_key:
-            try:
-                import requests
-                url = (
-                    f"https://generativelanguage.googleapis.com/v1beta/"
-                    f"models/gemini-flash-latest:generateContent"
-                    f"?key={self._gemini_key}"
-                )
-                resp = requests.post(url, json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"maxOutputTokens": 600, "temperature": 0.3}
-                }, timeout=15)
-                if resp.status_code == 200:
-                    result = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception:
-                pass
-
-        if not result and self._openai_key:
-            try:
-                import requests
-                resp = requests.post("https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {self._openai_key}"},
-                    json={
-                        "model": "gpt-4o-mini",
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 600, "temperature": 0.3,
-                    },
-                    timeout=15,
-                )
-                if resp.status_code == 200:
-                    result = resp.json()["choices"][0]["message"]["content"]
-            except Exception:
-                pass
-
-        return result
+        try:
+            from intelligence.llm_router import get_llm_router
+            text, _prov, _mod = get_llm_router().chat_simple(
+                prompt, max_tokens=800, temperature=0.3, timeout=25.0
+            )
+            return text
+        except Exception as exc:
+            logger.debug(f"[Evolver] Unified router failed: {exc}")
+            return None
 
     def _send_report(self, report: dict):
         """Send evolution report via Telegram."""

@@ -715,7 +715,7 @@
                   <tr>
                     <th>Strategy</th><th>Market</th><th>TF</th><th>Trades</th>
                     <th>Win Rate</th><th>Expectancy R</th><th>Max DD</th>
-                    <th>Status</th><th>Live Ready</th>
+                    <th>Status</th><th>Live Ready</th><th>Actions</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
@@ -1139,6 +1139,7 @@
       <!-- Top control bar: providers + topic + run -->
       <div style="display:flex;align-items:center;gap:var(--space-3);flex-wrap:wrap;margin-bottom:var(--space-4);padding:10px 14px;background:var(--surface-1);border:1px solid var(--border-subtle);border-radius:var(--radius)">
         <span class="text-muted" style="font-size:11px">Providers:</span>
+        <span class="badge badge-muted" id="council-prov-gemini" title="Gemini">Gemini —</span>
         <span class="badge badge-muted" id="council-prov-groq" title="Groq">Groq —</span>
         <span class="badge badge-muted" id="council-prov-openrouter" title="OpenRouter">OpenRouter —</span>
         <span class="badge badge-muted" id="council-prov-openai" title="OpenAI">OpenAI —</span>
@@ -1224,13 +1225,21 @@
 
       <!-- Signal Feed — full width below -->
       <div class="panel" style="margin-top:var(--space-4)">
-        <div class="panel-header">
+        <div class="panel-header" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
           <div class="panel-title"><i data-lucide="zap" width="14" height="14"></i> Signal Feed</div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <select id="signal-feed-filter" class="crave-select" style="font-size:11px;padding:3px 8px;height:26px;width:auto" onchange="loadSignalFeed()">
+              <option value="actionable">Actionable Only</option>
+              <option value="traded">Traded Only</option>
+              <option value="all">Include All Noise</option>
+            </select>
+            <button class="btn btn-ghost btn-sm" style="height:26px;padding:2px 8px" onclick="loadSignalFeed()">↺</button>
+          </div>
         </div>
         <div class="panel-body-flush">
           <div class="data-table-wrap" style="max-height:280px">
             <table class="data-table" id="council-signals-table">
-              <thead><tr><th>Time</th><th>Symbol</th><th>Dir</th><th>Grade</th><th>Confidence</th><th>Traded</th><th>Skip Reason</th></tr></thead>
+              <thead><tr><th>Time</th><th>Symbol</th><th>Dir</th><th>Grade</th><th>Confidence</th><th>Traded</th><th>Skip Reason</th><th>Action</th></tr></thead>
               <tbody></tbody>
             </table>
           </div>
@@ -1248,11 +1257,22 @@
           <h1 class="page-title">AI Optimizer</h1>
           <p class="page-subtitle">Strategy optimization proposals — all changes require explicit approval</p>
         </div>
-        <div class="page-actions">
+        <div class="page-actions" style="display:flex;gap:8px;align-items:center">
+          <button class="btn btn-primary btn-sm" id="opt-run-btn" onclick="runOptimizerAnalysis()">
+            <i data-lucide="sparkles" width="13" height="13"></i> Run AI Optimization
+          </button>
           <button class="btn btn-secondary btn-sm" onclick="loadOptimizer()">
             <i data-lucide="refresh-cw" width="13" height="13"></i> Refresh
           </button>
         </div>
+      </div>
+
+      <div id="optimizer-ai-result" class="panel" style="display:none;margin-bottom:var(--space-4)">
+        <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title"><i data-lucide="brain" width="14" height="14"></i> AI Council Optimization Diagnosis</div>
+          <span class="badge badge-purple" id="opt-ai-badge">Ready</span>
+        </div>
+        <div class="panel-body" id="optimizer-ai-body"></div>
       </div>
 
       <div class="alert-banner alert-amber">
@@ -2305,52 +2325,91 @@ async function loadOrders() {
 }
 
 // ── STRATEGIES ───────────────────────────────────────────────
+function _escHtml(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+async function toggleStrategyEnabled(sid, enable) {
+  try {
+    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid) + '/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: !!enable })
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    await loadStrategies();
+  } catch (e) {
+    alert('Failed to update strategy: ' + e.message);
+  }
+}
+
+function armDeleteStrategy(sid, scope) {
+  const el = document.getElementById('strat-del-' + scope + '-' + sid);
+  if (!el) return;
+  el.innerHTML = `
+    <button class="btn btn-sm" style="background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);color:#f87171"
+      onclick="confirmDeleteStrategy('${_escHtml(sid)}')">Confirm</button>
+    <button class="btn btn-ghost btn-sm" onclick="cancelDeleteStrategy('${_escHtml(sid)}','${_escHtml(scope)}')">Cancel</button>
+  `;
+}
+
+function cancelDeleteStrategy(sid, scope) {
+  const el = document.getElementById('strat-del-' + scope + '-' + sid);
+  if (!el) return;
+  el.innerHTML = `
+    <button class="btn btn-ghost btn-sm" title="Delete strategy" style="color:#f87171"
+      onclick="armDeleteStrategy('${_escHtml(sid)}','${_escHtml(scope)}')">
+      <i data-lucide="trash-2" width="13" height="13"></i>
+    </button>
+  `;
+  if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+async function confirmDeleteStrategy(sid) {
+  try {
+    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid), { method: 'DELETE' });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    await loadStrategies();
+    if (window.BacktestPage && document.getElementById('bt-root')) {
+      try { loadBacktests(); } catch (_) {}
+    }
+  } catch (e) {
+    alert('Failed to delete strategy: ' + e.message);
+  }
+}
+
 async function loadStrategies() {
   const data = await DS.getStrategies();
-  let strategies = data.strategies || [];
+  const strategies = data.strategies || [];
   const fmt = DS.fmt;
-
-  // Also fetch candidates and merge them in with a visual badge
-  try {
-    const cands = await fetch('/api/strategies/candidates').then(r => r.ok ? r.json() : {candidates:[]});
-    const candidateList = cands.candidates || [];
-    candidateList.forEach(c => {
-      strategies.push({
-        id: c.id || c.name,
-        name: c.name,
-        instruments: c.instruments ? (Array.isArray(c.instruments) ? c.instruments : [c.instruments]) : ['—'],
-        timeframe: c.timeframe || '—',
-        live_ready: false,
-        _candidate: true,
-        static_backtest: c.static_backtest || {},
-        max_drawdown: c.max_drawdown != null ? c.max_drawdown : null,
-        trades_db: 0,
-        today_pnl: 0,
-        overall_pnl: 0,
-        backtest_period: c.backtest_summary || 'Pending review',
-        description: c.idea || '',
-      });
-    });
-  } catch(e) { /* no candidates — silent */ }
 
   // Strategy cards
   document.getElementById('strategy-cards-grid').innerHTML = strategies.length ? strategies.map(s => {
     const bt = s.static_backtest || {};
-    const isLive = s.live_ready;
+    const isEnabled = s.enabled !== false;
+    const isLive = s.live_ready && isEnabled;
     const isCandidate = s._candidate;
+    const sid = s.id || s.name || '';
     const pnlClass = (s.overall_pnl || 0) >= 0 ? 'text-green' : 'text-red';
+    const badgeHtml = !isEnabled
+      ? '<span class="badge badge-muted">Disabled</span>'
+      : isCandidate
+        ? '<span class="badge badge-purple">🧪 Candidate</span>'
+        : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Paper Only'}</span>`;
     return `
-      <div class="strategy-card animate-fade-in${isCandidate ? ' strategy-card-candidate' : ''}" data-strategy="${s.id}">
+      <div class="strategy-card animate-fade-in${isCandidate ? ' strategy-card-candidate' : ''}" data-strategy="${_escHtml(sid)}" style="${isEnabled ? '' : 'opacity:0.55;filter:grayscale(35%);'}">
         <div class="strategy-card-header">
           <div>
-            <div class="strategy-card-name">${s.name}</div>
-            <div class="strategy-card-meta">${s.instruments?.slice(0,2).join(', ') || '—'} · ${s.timeframe}</div>
+            <div class="strategy-card-name">${_escHtml(s.name)}</div>
+            <div class="strategy-card-meta">${_escHtml((s.instruments || []).slice(0,2).join(', ') || '—')} · ${_escHtml(s.timeframe || '—')}</div>
           </div>
-          ${isCandidate
-            ? '<span class="badge badge-purple">🧪 Candidate</span>'
-            : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Paper Only'}</span>`}
+          ${badgeHtml}
         </div>
-        ${isCandidate && s.description ? `<div style="font-size:11px;color:var(--text-muted);margin:6px 0 8px;padding:8px;background:var(--surface-2);border-radius:var(--radius);line-height:1.4">${s.description}</div>` : ''}
+        ${(s.description || s.idea) ? `<div style="font-size:11px;color:var(--text-muted);margin:6px 0 8px;padding:8px;background:var(--surface-2);border-radius:var(--radius);line-height:1.4">${_escHtml((s.description || s.idea || '').slice(0, 140))}</div>` : ''}
         <div class="strategy-stats-grid">
           <div class="strategy-stat">
             <div class="strategy-stat-label">Win Rate</div>
@@ -2378,13 +2437,27 @@ async function loadStrategies() {
           </div>
         </div>
         <div class="divider"></div>
-        <div class="flex items-center justify-between">
-          <span class="text-xs text-muted">${s.backtest_period || 'Not tested'}</span>
-          <button class="btn btn-ghost btn-sm"
-            data-sid="${s.id||''}" data-sname="${s.name||''}"
-            onclick="showStrategyDetail(this.dataset.sid, this.dataset.sname)">
-            <i data-lucide="info" width="12" height="12"></i> Details
-          </button>
+        <div class="flex items-center justify-between" style="gap:6px;flex-wrap:wrap">
+          <span class="text-xs text-muted">${_escHtml(s.backtest_period || 'Not tested')}</span>
+          <div style="display:flex;align-items:center;gap:4px">
+            <button class="btn btn-ghost btn-sm"
+              style="color:${isEnabled ? '#fbbf24' : '#34d399'}"
+              title="${isEnabled ? 'Disable strategy (no trades will be taken)' : 'Enable strategy'}"
+              onclick="toggleStrategyEnabled('${_escHtml(sid)}', ${isEnabled ? 'false' : 'true'})">
+              ${isEnabled ? 'Disable' : 'Enable'}
+            </button>
+            <span id="strat-del-card-${_escHtml(sid)}" style="display:inline-flex;gap:4px">
+              <button class="btn btn-ghost btn-sm" title="Delete strategy" style="color:#f87171"
+                onclick="armDeleteStrategy('${_escHtml(sid)}','card')">
+                <i data-lucide="trash-2" width="13" height="13"></i>
+              </button>
+            </span>
+            <button class="btn btn-ghost btn-sm"
+              data-sid="${_escHtml(sid)}" data-sname="${_escHtml(s.name||'')}"
+              onclick="showStrategyDetail(this.dataset.sid, this.dataset.sname)">
+              <i data-lucide="info" width="12" height="12"></i> Details
+            </button>
+          </div>
         </div>
       </div>
     `;
@@ -2394,18 +2467,34 @@ async function loadStrategies() {
   const tbody = document.querySelector('#strategies-table-el tbody');
   tbody.innerHTML = strategies.map(s => {
     const bt = s.static_backtest || {};
-    return `<tr${s._candidate ? ' style="opacity:.75"' : ''}>
-      <td class="td-primary">${s.name}${s._candidate ? ' <span class="badge badge-purple" style="font-size:9px">CAND</span>' : ''}</td>
-      <td>${s.instruments?.slice(0,1).join(', ') || '—'}</td>
-      <td class="mono">${s.timeframe}</td>
+    const isEnabled = s.enabled !== false;
+    const isLive = s.live_ready && isEnabled;
+    const sid = s.id || s.name || '';
+    return `<tr style="${!isEnabled ? 'opacity:.5;' : s._candidate ? 'opacity:.82;' : ''}">
+      <td class="td-primary">${_escHtml(s.name)}${s._candidate ? ' <span class="badge badge-purple" style="font-size:9px">CAND</span>' : ''}${!isEnabled ? ' <span class="badge badge-muted" style="font-size:9px">OFF</span>' : ''}</td>
+      <td>${_escHtml((s.instruments || []).slice(0,1).join(', ') || '—')}</td>
+      <td class="mono">${_escHtml(s.timeframe || '—')}</td>
       <td class="mono">${s.trades_db || 0}</td>
       <td class="mono">${bt.win_rate != null ? bt.win_rate + '%' : '—'}</td>
       <td class="mono ${(bt.expectancy_r||0) >= 0.2 ? 'td-positive' : 'td-negative'}">${bt.expectancy_r != null ? (bt.expectancy_r > 0 ? '+' : '') + bt.expectancy_r + 'R' : '—'}</td>
       <td class="mono ${(s.max_drawdown||0) < -15 ? 'td-negative' : ''}">${s.max_drawdown != null ? s.max_drawdown + '%' : '—'}</td>
-      <td><span class="badge badge-muted">${s.eligible || (s._candidate ? 'Pending' : 'Unknown')}</span></td>
-      <td><span class="badge ${s._candidate ? 'badge-purple' : s.live_ready ? 'badge-green' : 'badge-amber'}">${s._candidate ? '🧪 Cand' : s.live_ready ? '✓ Live' : '◌ Paper'}</span></td>
+      <td><span class="badge badge-muted">${_escHtml(!isEnabled ? 'Disabled' : (s.eligible || (s._candidate ? 'Pending' : 'Active')))}</span></td>
+      <td><span class="badge ${!isEnabled ? 'badge-muted' : s._candidate ? 'badge-purple' : isLive ? 'badge-green' : 'badge-amber'}">${!isEnabled ? 'Disabled' : s._candidate ? '🧪 Cand' : isLive ? '✓ Live' : '◌ Paper'}</span></td>
+      <td>
+        <div style="display:flex;align-items:center;gap:4px">
+          <button class="btn btn-ghost btn-sm" style="color:${isEnabled ? '#fbbf24' : '#34d399'}"
+            onclick="toggleStrategyEnabled('${_escHtml(sid)}', ${isEnabled ? 'false' : 'true'})">${isEnabled ? 'Disable' : 'Enable'}</button>
+          <span id="strat-del-row-${_escHtml(sid)}" style="display:inline-flex;gap:4px">
+            <button class="btn btn-ghost btn-sm" title="Delete strategy" style="color:#f87171"
+              onclick="armDeleteStrategy('${_escHtml(sid)}','row')">
+              <i data-lucide="trash-2" width="13" height="13"></i>
+            </button>
+          </span>
+        </div>
+      </td>
     </tr>`;
   }).join('');
+  if (typeof lucide !== 'undefined') lucide.createIcons();
 }
 
 // ── ACCOUNTS ─────────────────────────────────────────────────
@@ -2559,15 +2648,46 @@ function openAcctDetail(idx) {
       </div>
     </div>
 
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}" style="font-size:12px;padding:4px 12px">${a.connected ? 'Connected' : 'Offline'}</span>
-      <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Risk: ${a.risk_status || '—'}</span>
-      <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Strategies: ${Array.isArray(a.strategies_enabled) && a.strategies_enabled[0]==='all' ? 'All' : (a.strategies_enabled||[]).length}</span>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:8px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}" style="font-size:12px;padding:4px 12px">${a.connected ? 'Connected' : 'Offline'}</span>
+        <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Risk: ${_escHtml(a.risk_status || '—')}</span>
+        <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Strategies: ${Array.isArray(a.strategies_enabled) && a.strategies_enabled[0]==='all' ? 'All' : (a.strategies_enabled||[]).length}</span>
+      </div>
+      <div id="acct-del-wrap" style="display:flex;gap:6px;align-items:center">
+        <button class="btn btn-ghost btn-sm" style="color:#f87171"
+          onclick="armDeleteAccount('${_escHtml(a.db_id != null ? a.db_id : a.id)}')">
+          <i data-lucide="trash-2" width="13" height="13"></i> Delete Account
+        </button>
+      </div>
     </div>
   `;
 
   overlay.classList.add('open');
   if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function armDeleteAccount(accRef) {
+  const w = document.getElementById('acct-del-wrap');
+  if (!w) return;
+  w.innerHTML = `
+    <span style="font-size:11px;color:#f87171">Remove account &amp; .env profile?</span>
+    <button class="btn btn-sm" style="background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);color:#f87171"
+      onclick="confirmDeleteAccount('${_escHtml(accRef)}')">Confirm Delete</button>
+    <button class="btn btn-ghost btn-sm" onclick="document.getElementById('acct-detail-overlay').classList.remove('open')">Cancel</button>
+  `;
+}
+
+async function confirmDeleteAccount(accRef) {
+  try {
+    const resp = await fetch('/api/accounts/' + encodeURIComponent(accRef), { method: 'DELETE' });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    document.getElementById('acct-detail-overlay')?.classList.remove('open');
+    await loadAccounts();
+  } catch (e) {
+    alert('Failed to delete account: ' + e.message);
+  }
 }
 
 function _halfDonutSVG(pct) {
@@ -2990,26 +3110,38 @@ function _renderV2Debate(flow, debate) {
   _councilSteps(4);
   const scoreMap = { proceed: 1, approve: 0.9, hold: 0, watch: 0.1, avoid: -0.9, reject: -1 };
   _setGauge(scoreMap[(debate.recommendation || 'hold').toLowerCase()] || 0);
+  if (debate.degraded && debate.error) {
+    _councilMsg('Director', '⚠️ Provider notice: ' + _escHtml(debate.error), ['DEGRADED']);
+  }
   if (Object.keys(round1).length) {
     _councilDivider('Round 1 — Analysis');
     for (const [nm, d] of Object.entries(round1)) {
-      _councilMsg(nm, d.analysis || d.content || '[no data]', (d.key_points || []).slice(0, 3));
+      const tags = [String(d.stance || 'neutral').toUpperCase()];
+      if (d.confidence != null) tags.push(d.confidence + '% conf');
+      if (d.provider) tags.push(d.provider);
+      const pts = (d.key_points || []).slice(0, 3).map(p => '• ' + _escHtml(p)).join('<br>');
+      const body = _escHtml(d.analysis || d.content || '[no data]') + (pts ? '<div style="margin-top:6px;font-size:11px;color:var(--text-muted)">' + pts + '</div>' : '');
+      _councilMsg(nm, body, tags);
     }
   }
   if (Object.keys(round2).length) {
     _councilDivider('Round 2 — Cross-Examination');
     for (const [nm, d] of Object.entries(round2)) {
-      _councilMsg(nm, d.challenge || d.content || '[no data]', d.targets || []);
+      _councilMsg(nm, _escHtml(d.challenge || d.content || '[no data]'), (d.targets || []).map(t => _escHtml(t)));
     }
   }
   if (Object.keys(round3).length) {
     _councilDivider('Round 3 — Rebuttals');
     for (const [nm, d] of Object.entries(round3)) {
-      _councilMsg(nm, d.rebuttal || d.content || d.analysis || '[no data]', []);
+      _councilMsg(nm, _escHtml(d.rebuttal || d.content || d.analysis || '[no data]'), d.revised_stance ? [String(d.revised_stance).toUpperCase()] : []);
     }
   }
   _councilDivider('Director Verdict');
-  _councilMsg('Director', verdict.reasoning || 'Debate concluded.', [(verdict.recommendation || 'hold').toUpperCase()]);
+  const dTags = [(verdict.recommendation || 'hold').toUpperCase(), (verdict.confidence || 0) + '% conf'];
+  if (debate.dissent) dTags.push('Dissent noted');
+  const vBody = _escHtml(verdict.reasoning || 'Debate concluded.') +
+    (debate.dissent ? '<div style="margin-top:6px;font-size:11px;color:#fbbf24"><strong>Dissent:</strong> ' + _escHtml(debate.dissent) + '</div>' : '');
+  _councilMsg('Director', vBody, dTags);
   _showDecision(verdict);
 }
 
@@ -3026,7 +3158,7 @@ async function runCouncilAssessment(topic) {
   const badge = document.getElementById('council-decision-badge');
   if (badge) { badge.textContent = '—'; badge.removeAttribute('style'); badge.className = 'badge badge-blue'; }
   _councilDivider('Brief');
-  _councilMsg('Director', 'Council convened. Topic: ' + topic + '. Agents, deliver your independent assessments.', []);
+  _councilMsg('Director', 'Council convened. Topic: ' + _escHtml(topic) + '. Agents, deliver your independent assessments.', []);
   _councilSteps(1);
   try {
     const resp = await fetch('http://127.0.0.1:8766/api/council/assess', {
@@ -3036,22 +3168,27 @@ async function runCouncilAssessment(topic) {
     });
     if (!resp.ok) throw new Error('Council server returned ' + resp.status);
     const data = await resp.json();
-    _councilSteps(4);
-    const views = data.agent_views || {};
-    if (Object.keys(views).length) {
-      _councilDivider('Round 1 — Agent Views');
-      for (const [nm, stance] of Object.entries(views)) {
-        _councilMsg(nm, 'Stance on ' + topic + ': ' + (stance || 'neutral').toUpperCase(), [stance || 'neutral']);
+    if (data.transcript && (data.transcript.round1 || data.transcript.round2 || data.transcript.round3)) {
+      _renderV2Debate(flow, data);
+    } else {
+      _councilSteps(4);
+      const views = data.agent_views || {};
+      if (Object.keys(views).length) {
+        _councilDivider('Round 1 — Agent Views');
+        for (const [nm, stance] of Object.entries(views)) {
+          _councilMsg(nm, 'Stance on ' + _escHtml(topic) + ': ' + _escHtml((stance || 'neutral').toUpperCase()), [_escHtml(stance || 'neutral')]);
+        }
+        _buildRoster(views);
       }
-      _buildRoster(views);
+      _councilDivider('Director Verdict');
+      _councilMsg('Director', _escHtml(data.reasoning || 'Assessment complete.'), [_escHtml((data.recommendation || 'hold').toUpperCase())]);
+      const scoreMap = { proceed: 1, approve: 0.9, hold: 0, watch: 0.1, avoid: -0.9, reject: -1 };
+      _setGauge(scoreMap[(data.recommendation || 'hold').toLowerCase()] || 0);
+      _showDecision({ recommendation: data.recommendation, confidence: data.confidence, reasoning: data.reasoning });
     }
-    _councilDivider('Director Verdict');
-    _councilMsg('Director', data.reasoning || 'Assessment complete.', [(data.recommendation || 'hold').toUpperCase()]);
-    const scoreMap = { proceed: 1, approve: 0.9, hold: 0, watch: 0.1, avoid: -0.9, reject: -1 };
-    _setGauge(scoreMap[(data.recommendation || 'hold').toLowerCase()] || 0);
-    _showDecision({ recommendation: data.recommendation, confidence: data.confidence, reasoning: data.reasoning });
+    _updateCouncilProviderBadges();
   } catch(e) {
-    _councilMsg('Director', 'Council unavailable: ' + e.message + '. Make sure the bot is running.', ['ERROR']);
+    _councilMsg('Director', 'Council unavailable: ' + _escHtml(e.message) + '. Make sure the bot is running.', ['ERROR']);
   }
 }
 
@@ -3063,7 +3200,9 @@ async function _updateCouncilProviderBadges() {
     const pdata = await r.json();
     const providers  = pdata.configured || {};
     const available  = pdata.available  || [];
+    const statusMap  = pdata.status     || {};
     const badges = {
+      gemini:      'council-prov-gemini',
       groq:        'council-prov-groq',
       openrouter:  'council-prov-openrouter',
       openai:      'council-prov-openai',
@@ -3071,11 +3210,69 @@ async function _updateCouncilProviderBadges() {
     for (const [key, elemId] of Object.entries(badges)) {
       const el = document.getElementById(elemId);
       if (!el) continue;
+      const st = statusMap[key] || {};
       const ok = available.includes(key) || providers[key] === true;
-      el.className   = ok ? 'badge badge-green' : 'badge badge-muted';
-      el.textContent = key.charAt(0).toUpperCase() + key.slice(1) + ' ' + (ok ? '✓' : '—');
+      const inCd = !!st.in_cooldown;
+      el.className   = ok && !inCd ? 'badge badge-green' : inCd ? 'badge badge-amber' : 'badge badge-muted';
+      const label    = key === 'openrouter' ? 'OpenRouter' : key === 'openai' ? 'OpenAI' : (key.charAt(0).toUpperCase() + key.slice(1));
+      el.textContent = label + ' ' + (ok && !inCd ? '✓' : inCd ? '⏳' : '—');
+      if (st.last_error) el.title = label + ': ' + st.last_error;
+      else el.title = label + (ok ? ' ready' : ' not configured');
     }
   } catch(_) { /* council server not up — badges stay grey */ }
+}
+
+function debateSignalRow(symbol, direction, grade, conf, reason) {
+  const topic = `${symbol} ${direction} (Grade ${grade || '?'}, ${conf || 0}%): ${reason || 'evaluate signal quality'}`;
+  const inp = document.getElementById('council-topic-input');
+  if (inp) inp.value = topic.slice(0, 140);
+  runCouncilAssessment(topic);
+}
+
+async function loadSignalFeed(fallbackSignals) {
+  const sigTbody = document.querySelector('#council-signals-table tbody');
+  if (!sigTbody) return;
+  const fmt = DS.fmt;
+  const mode = document.getElementById('signal-feed-filter')?.value || 'actionable';
+  let signals = [];
+  try {
+    const qs = mode === 'traded' ? 'traded_only=1&exclude_noise=1&limit=40'
+      : mode === 'all' ? 'exclude_noise=0&limit=50'
+      : 'exclude_noise=1&limit=40';
+    const r = await fetch('/api/signals?' + qs);
+    if (r.ok) {
+      const d = await r.json();
+      signals = d.signals || [];
+    } else if (fallbackSignals) {
+      signals = fallbackSignals;
+    }
+  } catch(_) {
+    signals = fallbackSignals || [];
+  }
+  sigTbody.innerHTML = signals.length ? signals.map(s => {
+    const sym = _escHtml(s.symbol || '');
+    const dir = _escHtml(s.direction || '');
+    const grd = _escHtml(s.grade || '—');
+    const cnf = Number(s.confidence || 0);
+    const rsn = _escHtml(s.skip_reason || '');
+    return `
+    <tr>
+      <td class="text-muted">${s.time ? fmtISTFull(s.time) : '—'}</td>
+      <td class="td-primary">${sym}</td>
+      <td>${fmt.direction(s.direction)}</td>
+      <td><span class="badge ${s.grade==='A+'?'badge-green':s.grade==='A'?'badge-blue':'badge-amber'}">${grd}</span></td>
+      <td class="mono">${cnf}%</td>
+      <td><span class="badge ${s.traded ? 'badge-green' : 'badge-muted'}">${s.traded ? 'Traded' : 'Skipped'}</span></td>
+      <td class="text-muted" style="max-width:220px" title="${rsn}">${s.skip_reason ? _escHtml(s.skip_reason.slice(0,36)) + (s.skip_reason.length>36?'…':'') : '—'}</td>
+      <td>
+        <button class="btn btn-ghost btn-sm" style="font-size:11px;padding:2px 8px"
+          data-sym="${sym}" data-dir="${dir}" data-grd="${grd}" data-cnf="${cnf}" data-rsn="${rsn}"
+          onclick="debateSignalRow(this.dataset.sym, this.dataset.dir, this.dataset.grd, this.dataset.cnf, this.dataset.rsn)">
+          Debate
+        </button>
+      </td>
+    </tr>`;
+  }).join('') : '<tr><td colspan="8" class="table-empty">No actionable signals found</td></tr>';
 }
 
 // ── AI COUNCIL ───────────────────────────────────────────────────────
@@ -3087,46 +3284,34 @@ async function loadCouncil() {
 
   const data = await DS.getIntelligence();
   const council = data.council || [];
-  const fmt = DS.fmt;
   const flow = document.getElementById('council-flow');
 
-  if (council.length > 0) {
-    if (flow) flow.innerHTML = '';
-    council.forEach(msg => {
-      _councilMsg(msg.agent || 'Agent', msg.text || '', []);
-    });
+  const v2 = data.council_v2 || {};
+  const lastDebate = v2.last_debate;
+  if (lastDebate && lastDebate.transcript) {
+    _renderV2Debate(flow, lastDebate);
   } else {
-    const v2 = data.council_v2 || {};
-    const lastDebate = v2.last_debate;
-    if (lastDebate && lastDebate.transcript) {
-      _renderV2Debate(flow, lastDebate);
-    } else {
-      try {
-        const r2 = await fetch('http://127.0.0.1:8766/api/council/last', { signal: AbortSignal.timeout(3000) });
-        if (r2.ok) {
-          const ld = await r2.json();
-          if (ld && ld.transcript) { _renderV2Debate(flow, ld); }
-          else if (flow) { flow.innerHTML = "<div class='empty-state'><div class='empty-icon'>&#x1F916;</div><div class='empty-title'>No council session yet</div><div class='empty-desc'>Enter a topic above and click Run Assessment</div></div>"; }
-        } else { throw new Error('no data'); }
-      } catch(_) {
-        if (flow) flow.innerHTML = "<div class='empty-state'><div class='empty-icon'>&#x1F916;</div><div class='empty-title'>No council session yet</div><div class='empty-desc'>Enter a topic above and click Run Assessment</div></div>";
+    let rendered = false;
+    try {
+      const r2 = await fetch('http://127.0.0.1:8766/api/council/last', { signal: AbortSignal.timeout(3000) });
+      if (r2.ok) {
+        const ld = await r2.json();
+        if (ld && ld.transcript) { _renderV2Debate(flow, ld); rendered = true; }
+      }
+    } catch(_) {}
+    if (!rendered) {
+      if (council.length > 0) {
+        if (flow) flow.innerHTML = '';
+        council.forEach(msg => {
+          _councilMsg(msg.agent || 'Agent', _escHtml(msg.text || ''), []);
+        });
+      } else if (flow) {
+        flow.innerHTML = "<div class='empty-state'><div class='empty-icon'>&#x1F916;</div><div class='empty-title'>No council session yet</div><div class='empty-desc'>Enter a topic above and click Run Assessment</div></div>";
       }
     }
   }
 
-  // Signals table
-  const sigTbody = document.querySelector('#council-signals-table tbody');
-  if (sigTbody) sigTbody.innerHTML = (data.signals || []).map(s => `
-    <tr>
-      <td class="text-muted">${s.time ? fmtISTFull(s.time) : '—'}</td>
-      <td class="td-primary">${s.symbol}</td>
-      <td>${fmt.direction(s.direction)}</td>
-      <td><span class="badge ${s.grade==='A+'?'badge-green':s.grade==='A'?'badge-blue':'badge-amber'}">${s.grade||'—'}</span></td>
-      <td class="mono">${s.confidence || 0}%</td>
-      <td><span class="badge ${s.traded ? 'badge-green' : 'badge-muted'}">${s.traded ? 'Traded' : 'Skipped'}</span></td>
-      <td class="text-muted" style="max-width:180px" title="${s.skip_reason||''}">${s.skip_reason ? s.skip_reason.slice(0,30)+'...' : '—'}</td>
-    </tr>
-  `).join('') || '<tr><td colspan="7" class="table-empty">No signals</td></tr>';
+  await loadSignalFeed(data.signals || []);
 
   // Track record
   const track = data.ai_track || {};
@@ -3277,6 +3462,47 @@ async function loadOptimizer() {
     }
   } catch(e) {
     console.error('[Optimizer] load error:', e);
+  }
+}
+
+async function runOptimizerAnalysis(strategyId) {
+  const btn = document.getElementById('opt-run-btn');
+  const box = document.getElementById('optimizer-ai-result');
+  const body = document.getElementById('optimizer-ai-body');
+  const badge = document.getElementById('opt-ai-badge');
+  if (!box || !body) return;
+  box.style.display = 'block';
+  if (badge) { badge.className = 'badge badge-amber'; badge.textContent = 'Analyzing...'; }
+  body.innerHTML = '<div class="text-muted" style="font-size:12px">Running AI Council analysis across backtests &amp; closed trades...</div>';
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch('/api/optimizer/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(strategyId ? { strategy_id: strategyId } : {})
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    if (badge) {
+      badge.className = 'badge badge-green';
+      badge.textContent = (d.recommendation || 'DONE').toUpperCase() + (d.confidence != null ? ' · ' + d.confidence + '%' : '');
+    }
+    const views = Object.entries((d.transcript && d.transcript.round1) || {}).map(([ag, v]) =>
+      `<div style="padding:8px 10px;background:var(--surface-2);border-radius:6px;margin-top:6px">
+        <div style="font-size:11px;font-weight:600;color:var(--text-primary)">${_escHtml(ag)} (${_escHtml((v.stance || 'neutral').toUpperCase())})</div>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;line-height:1.45">${_escHtml(v.analysis || '')}</div>
+      </div>`
+    ).join('');
+    body.innerHTML = `
+      <div style="font-size:13px;line-height:1.5;color:var(--text-primary);margin-bottom:8px">${_escHtml(d.reasoning || d.summary || 'Analysis complete.')}</div>
+      ${views}
+    `;
+    await loadOptimizer();
+  } catch (e) {
+    if (badge) { badge.className = 'badge badge-red'; badge.textContent = 'Error'; }
+    body.innerHTML = `<div style="color:#f87171;font-size:12px">Optimizer error: ${_escHtml(e.message)}</div>`;
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -3962,34 +4188,100 @@ window.addEventListener('accountChanged', function(e) {
       </div>
 
       <div id="aw-mt5-fields" style="display:none;flex-direction:column;gap:12px">
-        <div>
-          <label for="aw-alias" class="crave-field-label">Account Alias</label>
-          <input id="aw-alias" type="text" placeholder="e.g. XM-Live, FTMO-01" class="crave-input">
+        <div class="crave-form-grid-2">
+          <div>
+            <label for="aw-profile" class="crave-field-label">Profile Name</label>
+            <input id="aw-profile" type="text" placeholder="e.g. xm_live, ftmo_01" class="crave-input">
+          </div>
+          <div>
+            <label for="aw-alias" class="crave-field-label">Nickname / Alias</label>
+            <input id="aw-alias" type="text" placeholder="e.g. XM Main" class="crave-input">
+          </div>
         </div>
         <div class="crave-form-grid-2">
           <div>
-            <label for="aw-mode" class="crave-field-label">Account Mode</label>
-            <select id="aw-mode" class="crave-select">
+            <label for="aw-type" class="crave-field-label">Account Type</label>
+            <select id="aw-type" class="crave-select" onchange="onAwTypeChange()">
+              <option value="demo">Demo</option>
+              <option value="real">Real / Live Broker</option>
+              <option value="prop_firm">Prop Firm Challenge</option>
+            </select>
+          </div>
+          <div>
+            <label for="aw-mode" class="crave-field-label">Trading Mode</label>
+            <select id="aw-mode" class="crave-select" onchange="onAwModeChange()">
               <option value="paper">Paper (Safe)</option>
               <option value="live">Live (Real Money)</option>
             </select>
           </div>
+        </div>
+        <div id="aw-prop-wrap" style="display:none;flex-direction:column;gap:8px">
+          <div class="crave-form-grid-2">
+            <div>
+              <label for="aw-prop-firm" class="crave-field-label">Prop Firm</label>
+              <select id="aw-prop-firm" class="crave-select" onchange="renderAwFirmRules()"></select>
+            </div>
+            <div>
+              <label for="aw-account-size" class="crave-field-label">Challenge Size ($)</label>
+              <input id="aw-account-size" type="number" min="100" step="100" placeholder="Auto from balance" class="crave-input">
+            </div>
+          </div>
+          <div id="aw-firm-rules" style="display:none;padding:10px 12px;background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.25);border-radius:var(--radius);font-size:11px;color:#fcd34d;line-height:1.45"></div>
+        </div>
+        <div class="crave-form-grid-2">
           <div>
-            <label for="aw-type" class="crave-field-label">Account Type</label>
-            <select id="aw-type" class="crave-select">
-              <option value="live">Live Account</option>
-              <option value="prop_firm">Prop Firm Challenge</option>
-              <option value="demo">Demo</option>
+            <label for="aw-login" class="crave-field-label">MT5 Login ID</label>
+            <input id="aw-login" type="text" placeholder="e.g. 12345678" class="crave-input">
+          </div>
+          <div>
+            <label for="aw-server" class="crave-field-label">MT5 Server</label>
+            <input id="aw-server" type="text" placeholder="e.g. XMGlobal-MT5 2" class="crave-input">
+          </div>
+        </div>
+        <div class="crave-form-grid-2">
+          <div>
+            <label for="aw-password" class="crave-field-label">MT5 Password</label>
+            <input id="aw-password" type="password" placeholder="Encrypted at rest" class="crave-input">
+          </div>
+          <div>
+            <label for="aw-terminal-path" class="crave-field-label">MT5 Terminal Path (Optional)</label>
+            <input id="aw-terminal-path" type="text" placeholder="Blank = shared terminal switching" class="crave-input">
+          </div>
+        </div>
+        <label id="aw-live-confirm-wrap" style="display:none;align-items:center;gap:8px;font-size:12px;color:#fca5a5;cursor:pointer">
+          <input id="aw-confirm-live" type="checkbox">
+          <span>I confirm this account may execute real-money live orders when Live mode is active.</span>
+        </label>
+      </div>
+
+      <div id="aw-other-fields" style="display:none;flex-direction:column;gap:12px">
+        <div class="crave-form-grid-2">
+          <div>
+            <label for="aw-other-profile" class="crave-field-label">Profile Name</label>
+            <input id="aw-other-profile" type="text" placeholder="e.g. binance_main" class="crave-input">
+          </div>
+          <div>
+            <label for="aw-other-mode" class="crave-field-label">Trading Mode</label>
+            <select id="aw-other-mode" class="crave-select" onchange="onAwModeChange()">
+              <option value="paper">Paper (Safe)</option>
+              <option value="live">Live (Real Money)</option>
             </select>
           </div>
         </div>
-        <div style="background:rgba(59,130,246,.08);border:1px solid rgba(59,130,246,.24);border-radius:var(--radius);padding:12px 14px;font-size:12px;color:#93c5fd">
-          <strong>MT5 Configuration:</strong> Broker credentials (login, password, server) are stored encrypted in the server <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">.env</code> file and accessed only by the local engine process. Edit <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">D:\Desktop\engine\.env</code> then restart the engine via <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">Crave Quant.bat</code>.
+        <div class="crave-form-grid-2">
+          <div>
+            <label for="aw-api-key" class="crave-field-label">API Key</label>
+            <input id="aw-api-key" type="text" placeholder="Broker API Key" class="crave-input">
+          </div>
+          <div>
+            <label for="aw-api-secret" class="crave-field-label">API Secret</label>
+            <input id="aw-api-secret" type="password" placeholder="Encrypted at rest" class="crave-input">
+          </div>
         </div>
-      </div>
-
-      <div id="aw-other-fields" style="display:none;padding:12px 14px;background:#080d16;border:1px solid rgba(255,255,255,0.08);border-radius:var(--radius);font-size:12px;color:var(--text-secondary)">
-        Configuration for this broker type is managed through the server's <code style="background:rgba(255,255,255,.08);padding:1px 4px;border-radius:3px">.env</code> file. See the project documentation for setup instructions.
+        <label id="aw-other-live-confirm-wrap" style="display:none;align-items:center;gap:8px;font-size:12px;color:#fca5a5;cursor:pointer">
+          <input id="aw-other-confirm-live" type="checkbox">
+          <span>I confirm live real-money execution on this broker account.</span>
+        </label>
       </div>
 
       <div id="aw-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
@@ -3997,7 +4289,7 @@ window.addEventListener('accountChanged', function(e) {
       <div class="crave-modal-footer">
         <button onclick="closeAccountWizard()" class="btn btn-secondary">Close</button>
         <button onclick="submitAccountWizard()" class="btn btn-primary" id="aw-submit" style="display:none">
-          <i data-lucide="save" width="14" height="14"></i> Save Account
+          <i data-lucide="check-circle" width="14" height="14"></i> Connect &amp; Verify
         </button>
       </div>
     </div>
@@ -4225,12 +4517,56 @@ async function submitStrategyCreator() {
 
 // ── Account Wizard ───────────────────────────────────────────
 let _awSelectedBroker = null;
+let _awPropFirms = [];
+
+async function _loadPropFirms() {
+  if (_awPropFirms.length) return;
+  try {
+    const r = await fetch('/api/prop_firms');
+    if (r.ok) {
+      const d = await r.json();
+      _awPropFirms = d.firms || [];
+      const sel = document.getElementById('aw-prop-firm');
+      if (sel) {
+        sel.innerHTML = _awPropFirms.map(f =>
+          `<option value="${_escHtml(f.key)}">${_escHtml(f.name)}</option>`
+        ).join('');
+      }
+    }
+  } catch (_) {}
+}
+
+function renderAwFirmRules() {
+  const key = document.getElementById('aw-prop-firm')?.value;
+  const f = _awPropFirms.find(x => x.key === key);
+  const el = document.getElementById('aw-firm-rules');
+  if (!el) return;
+  if (!f) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  el.innerHTML = `<strong>${_escHtml(f.name)} Rules:</strong> Max DD ${f.max_loss_pct}% (${_escHtml(f.drawdown_type)}) · Daily Loss ${f.daily_loss_pct}% · Target ${f.profit_target || '—'}% · Min Days ${f.min_trading_days || 0}${f.note ? '<br>' + _escHtml(f.note) : ''}`;
+}
+
+function onAwTypeChange() {
+  const t = document.getElementById('aw-type')?.value;
+  const pw = document.getElementById('aw-prop-wrap');
+  if (pw) pw.style.display = t === 'prop_firm' ? 'flex' : 'none';
+  if (t === 'prop_firm') _loadPropFirms().then(renderAwFirmRules);
+}
+
+function onAwModeChange() {
+  const m1 = document.getElementById('aw-mode')?.value === 'live';
+  const w1 = document.getElementById('aw-live-confirm-wrap');
+  if (w1) w1.style.display = m1 ? 'flex' : 'none';
+  const m2 = document.getElementById('aw-other-mode')?.value === 'live';
+  const w2 = document.getElementById('aw-other-live-confirm-wrap');
+  if (w2) w2.style.display = m2 ? 'flex' : 'none';
+}
 
 function openAccountWizard() {
   _awSelectedBroker = null;
+  _loadPropFirms();
   const ov = document.getElementById('account-wizard-overlay');
   if (ov) { ov.style.display = 'block'; lucide.createIcons(); }
-  // Reset broker selection
   document.querySelectorAll('.aw-broker-btn').forEach(b => {
     b.style.borderColor = 'var(--border-default)';
     b.style.background  = 'var(--surface-2)';
@@ -4243,6 +4579,8 @@ function openAccountWizard() {
   if (oth)  oth.style.display  = 'none';
   if (sb)   sb.style.display   = 'none';
   if (st)   st.style.display   = 'none';
+  onAwTypeChange();
+  onAwModeChange();
 }
 
 function closeAccountWizard() {
@@ -4265,7 +4603,7 @@ function selectBroker(broker) {
     if (oth)  oth.style.display  = 'none';
   } else {
     if (mt5f) mt5f.style.display = 'none';
-    if (oth)  oth.style.display  = 'block';
+    if (oth)  oth.style.display  = 'flex';
   }
   if (sb) sb.style.display = 'inline-flex';
 }
@@ -4282,17 +4620,92 @@ function _awStatus(type, msg) {
   el.textContent = msg;
 }
 
+window.addEventListener('message', function(ev) {
+  if (ev.data && ev.data.source === 'crave_zerodha_oauth') {
+    _awStatus(ev.data.ok ? 'success' : 'error', ev.data.message || (ev.data.ok ? 'Zerodha connected!' : 'Zerodha OAuth failed'));
+    if (ev.data.ok) {
+      loadAccounts();
+      setTimeout(() => closeAccountWizard(), 1500);
+    }
+  }
+});
+
 async function submitAccountWizard() {
   if (!_awSelectedBroker) { _awStatus('error', 'Please select a broker first.'); return; }
-  const alias = (document.getElementById('aw-alias')?.value || '').trim();
-  const mode  = document.getElementById('aw-mode')?.value || 'paper';
-  const type  = document.getElementById('aw-type')?.value || 'demo';
+  const btn = document.getElementById('aw-submit');
+  let payload = { broker: _awSelectedBroker };
 
   if (_awSelectedBroker === 'mt5') {
-    if (!alias) { _awStatus('error', 'Please enter an account alias.'); return; }
-    _awStatus('info', `Account alias "${alias}" noted. To complete MT5 setup: edit D:\\Desktop\\engine\\.env with your broker credentials and restart the engine via Crave Quant.bat. The engine will detect the new account on next start.`);
+    const profile = (document.getElementById('aw-profile')?.value || '').trim();
+    const alias   = (document.getElementById('aw-alias')?.value || '').trim() || profile;
+    const accType = document.getElementById('aw-type')?.value || 'demo';
+    const mode    = document.getElementById('aw-mode')?.value || 'paper';
+    const login   = (document.getElementById('aw-login')?.value || '').trim();
+    const server  = (document.getElementById('aw-server')?.value || '').trim();
+    const password = document.getElementById('aw-password')?.value || '';
+    const termPath = (document.getElementById('aw-terminal-path')?.value || '').trim();
+    if (!profile) { _awStatus('error', 'Profile Name is required (letters, numbers, _ or -).'); return; }
+    if (!login || !server || !password) { _awStatus('error', 'MT5 Login, Server, and Password are required.'); return; }
+    payload = {
+      broker: 'mt5',
+      profile,
+      nickname: alias,
+      type: accType,
+      trading_mode: mode,
+      confirm_live: mode === 'live' ? !!document.getElementById('aw-confirm-live')?.checked : false,
+      login,
+      password,
+      server,
+    };
+    if (accType === 'prop_firm') {
+      payload.prop_firm = document.getElementById('aw-prop-firm')?.value;
+      const sz = document.getElementById('aw-account-size')?.value;
+      if (sz) payload.account_size = Number(sz);
+    }
+    if (termPath) payload.mt5_terminal_path = termPath;
   } else {
-    _awStatus('info', `For ${_awSelectedBroker} setup: configure the API keys in D:\\Desktop\\engine\\.env and restart the engine. See the project documentation for broker-specific setup instructions.`);
+    const profile   = (document.getElementById('aw-other-profile')?.value || '').trim();
+    const mode      = document.getElementById('aw-other-mode')?.value || 'paper';
+    const apiKey    = (document.getElementById('aw-api-key')?.value || '').trim();
+    const apiSecret = document.getElementById('aw-api-secret')?.value || '';
+    if (!profile) { _awStatus('error', 'Profile Name is required (letters, numbers, _ or -).'); return; }
+    if (!apiKey || !apiSecret) { _awStatus('error', 'API Key and API Secret are required.'); return; }
+    payload = {
+      broker: _awSelectedBroker,
+      profile,
+      nickname: profile,
+      type: _awSelectedBroker === 'binance' ? 'binance' : 'real',
+      trading_mode: mode,
+      confirm_live: mode === 'live' ? !!document.getElementById('aw-other-confirm-live')?.checked : false,
+      api_key: apiKey,
+      api_secret: apiSecret,
+    };
+  }
+
+  _awStatus('info', 'Connecting & verifying credentials...');
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch('/api/accounts/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const d = await resp.json();
+    if (d.status === 'pending_oauth' && d.login_url) {
+      _awStatus('info', 'Opening Zerodha login popup. Complete authorization to finish...');
+      window.open(d.login_url, 'zerodha_oauth', 'width=640,height=740');
+      return;
+    }
+    if (!resp.ok || (d.status && d.status !== 'success')) {
+      throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    }
+    _awStatus('success', d.message || `Account "${payload.profile}" connected and saved.`);
+    await loadAccounts();
+    setTimeout(() => closeAccountWizard(), 1200);
+  } catch (e) {
+    _awStatus('error', 'Connection failed: ' + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 </script>

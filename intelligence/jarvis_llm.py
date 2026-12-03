@@ -120,50 +120,23 @@ class JarvisLLM:
             logger.warning(f"[Jarvis] Gemini connection failed: {e}")
 
     def is_ready(self) -> bool:
-        """Jarvis is ready if Gemini client OR Groq key is available."""
-        return self._client is not None or bool(self._groq_key)
-
+        """Jarvis is ready if any provider in the unified LLM router is configured."""
+        try:
+            from intelligence.llm_router import get_llm_router
+            return bool(get_llm_router().available_providers())
+        except Exception:
+            return self._client is not None or bool(self._groq_key)
 
     def _call_llm(self, prompt: str) -> str:
-        """
-        Unified LLM call: tries Gemini first, falls back to Groq.
-        Replaces direct self._client.models.generate_content() calls.
-        """
-        # Gemini path
-        if self._client is not None:
-            try:
-                response = self._client.models.generate_content(
-                    model=self._model, contents=prompt
-                )
-                return response.text.strip()
-            except Exception as e:
-                logger.warning(f"[Jarvis] Gemini call failed, trying Groq: {e}")
-
-        # Groq fallback
-        if self._groq_key:
-            try:
-                import requests as _req
-                groq_model = os.environ.get("GROQ_MODEL", "llama-3.1-70b-versatile")
-                resp = _req.post(
-                    "https://api.groq.com/openai/v1/chat/completions",
-                    json={
-                        "model": groq_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "max_tokens": 400,
-                    },
-                    headers={
-                        "Authorization": f"Bearer {self._groq_key}",
-                        "Content-Type": "application/json",
-                    },
-                    timeout=20,
-                )
-                if resp.status_code == 200:
-                    return resp.json()["choices"][0]["message"]["content"].strip()
-                raise RuntimeError(f"Groq HTTP {resp.status_code}: {resp.text[:120]}")
-            except Exception as e:
-                raise RuntimeError(f"[Jarvis] Groq fallback failed: {e}")
-
-        raise RuntimeError("[Jarvis] No LLM configured (set GEMINI_API_KEY or GROQ_API_KEY)")
+        """Unified LLM call routed via intelligence.llm_router (Gemini -> Groq -> OpenRouter -> OpenAI -> Ollama)."""
+        from intelligence.llm_router import get_llm_router, LLMRouterError
+        try:
+            text, _prov, _mod = get_llm_router().chat_simple(
+                prompt, max_tokens=600, temperature=0.3, timeout=25.0
+            )
+            return text
+        except LLMRouterError as exc:
+            raise RuntimeError(f"[Jarvis] {exc}") from exc
 
     # ─────────────────────────────────────────────────────────────────────────
     # SENTIMENT FILTER
@@ -568,11 +541,7 @@ Give one concrete recommendation to improve future trades.
 Be specific, professional, and data-driven. Avoid generic platitudes.
 Use the actual price levels and R-multiple in your analysis."""
 
-                response = self._client.models.generate_content(
-                    model=self._model,
-                    contents=prompt
-                )
-                analysis = response.text.strip()
+                analysis = self._call_llm(prompt)
 
                 # Build full markdown document
                 timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -722,11 +691,7 @@ Focus on: which days/sessions/grades to disable, which symbols to focus on.
 Be specific with thresholds (e.g., "Disable B-grade trades if WR < 45%").
 Max 200 words."""
 
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=prompt
-            )
-            analysis = response.text.strip()
+            analysis = self._call_llm(prompt)
 
             try:
                 from interfaces.telegram_interface import tg

@@ -112,17 +112,21 @@ def api_providers():
         from intelligence.council_v2.provider_registry import get_registry
         reg = get_registry()
         available = reg.available_providers()
+        pstatus = reg.provider_status()
         return jsonify({
             "available": available,
             "configured": {
-                "groq":        bool(os.environ.get("COUNCIL_GROQ_API_KEY", "").strip()),
-                "openrouter":  bool(os.environ.get("COUNCIL_GEMINI_API_KEY", "").strip()
-                                    and os.environ.get("COUNCIL_GEMINI_BASE_URL", "").strip()),
-                "openai":      bool(os.environ.get("COUNCIL_OPENAI_API_KEY", "").strip()),
+                "gemini":      pstatus.get("gemini", {}).get("configured", False),
+                "groq":        pstatus.get("groq", {}).get("configured", False),
+                "openrouter":  pstatus.get("openrouter", {}).get("configured", False),
+                "openai":      pstatus.get("openai", {}).get("configured", False),
+                "ollama":      pstatus.get("ollama", {}).get("configured", False),
             },
+            "status": pstatus,
             "models": {
-                "groq":        os.environ.get("COUNCIL_GROQ_MODEL", ""),
-                "openrouter":  os.environ.get("COUNCIL_GEMINI_MODEL", ""),
+                "gemini":      os.environ.get("GEMINI_MODEL", "gemini-2.5-flash"),
+                "groq":        os.environ.get("COUNCIL_GROQ_MODEL", "llama-3.3-70b-versatile"),
+                "openrouter":  os.environ.get("OPENROUTER_MODEL", os.environ.get("COUNCIL_GEMINI_MODEL", "")),
                 "openai":      os.environ.get("COUNCIL_OPENAI_MODEL", ""),
             },
             "advisory_only": os.environ.get("COUNCIL_ADVISORY_ONLY", "true").lower() == "true",
@@ -197,7 +201,7 @@ def api_debate():
 @require_local_or_secret
 def api_assess():
     """
-    Quick market assessment (no signal required).
+    Multi-agent market / strategy assessment (no signal required).
     Body: { "topic": "EURUSD", "context": {...} }
     """
     body    = request.get_json(silent=True) or {}
@@ -209,6 +213,24 @@ def api_assess():
         return jsonify(result)
     except Exception as e:
         log.error(f"[CouncilServer] Assessment failed: {e}", exc_info=True)
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/council/strategy_review", methods=["POST"])
+@require_local_or_secret
+def api_strategy_review():
+    """
+    Dedicated endpoint for automated backtest-failure reviews,
+    new-strategy reviews, and closed-trade optimization reviews.
+    """
+    body = request.get_json(silent=True) or {}
+    if not body:
+        return jsonify({"error": "Empty request body"}), 400
+    try:
+        result = get_engine().review_strategy(body)
+        return jsonify(result)
+    except Exception as e:
+        log.error(f"[CouncilServer] Strategy review failed: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
 
