@@ -88,6 +88,11 @@ WFO = dict(IS_DAYS=60, OOS_DAYS=20, MIN_WINDOWS=3, MAX_TRIALS=30, MIN_IS_TRADES=
            CLIP_IS_EXITS=_b("WFO_CLIP_IS_EXITS", False),
            PURGE_BARS=_i("WFO_PURGE_BARS", 0),
            EMBARGO_BARS=_i("WFO_EMBARGO_BARS", 0))
+HOLDOUT_ISOLATE   = _b("HOLDOUT_ISOLATE", False)    # opt-in: isolate Phases 2-4 to IS bars only + gate on final OOS
+HOLDOUT_MAX_EVALS = _i("HOLDOUT_MAX_EVALS", 1)        # single-use holdout enforcement per (lineage, holdout_hash)
+ENABLE_DSR_PBO_GATES = _b("ENABLE_DSR_PBO_GATES", False)  # always compute DSR/PBO metrics; gate when True
+DSR_MIN           = _f("DSR_MIN", 0.95)
+PBO_MAX           = _f("PBO_MAX", 0.50)
 SENS = dict(STEPS=(-2, -1, 1, 2), SPIKE_RET=0.30, PLATEAU_RET=0.50, JOINT_DRAWS=40,
             JOINT_POS_MIN=0.70, PLATEAU_FRAC_MIN=0.70, REGIME_MIN_TRADES=15,
             REGIME_BLOWUP=-0.25, REGIME_PASS_FRAC=0.50, SEED=4242)

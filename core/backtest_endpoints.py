@@ -217,6 +217,7 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 data_path=(b.get("data_path") or None),
                 contract_size=(float(b["contract_size"]) if b.get("contract_size") not in (None, "") else None),
                 d1_mode=(b.get("d1_mode") or None),
+                holdout_isolate=(bool(b["holdout_isolate"]) if "holdout_isolate" in b else S.HOLDOUT_ISOLATE),
                 mt5_trigger=mt5_trigger, mt5_ea=mt5_ea,
                 mt5_terminal=mt5_terminal, mt5_relaunch=mt5_relaunch,
             )

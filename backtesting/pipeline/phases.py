@@ -3,6 +3,8 @@ Robustness phases. Each returns {"status": PASS|FAIL|INCONCLUSIVE, "checks": [..
 A 'check' = {"name","value","op","threshold","ok","note"}.  Status rule: any failed check -> FAIL;
 too few trades -> INCONCLUSIVE (never silently PASS).
 """
+import itertools
+import math
 import numpy as np
 import pandas as pd
 from . import settings as S
@@ -322,3 +324,155 @@ def run_sensitivity_heatmap(ctx: BacktestContext, progress=lambda *a, **k: None,
         "labels1": vals1, "labels2": vals2, "grid": grid,
         "baseline": {"p1": base[sp1.name], "p2": base[sp2.name], "expectancy_r": round(e0, 4)}
     }
+
+
+# ══ Multiple-Testing Rigor: Deflated Sharpe Ratio (DSR) & CSCV PBO ════════════
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+def _norm_ppf(p: float) -> float:
+    """Acklam's rational approximation for standard normal inverse CDF (zero scipy dependency)."""
+    p = min(1.0 - 1e-12, max(1e-12, float(p)))
+    a = (-3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
+         1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00)
+    b = (-5.447609879822406e01, 1.615858368580409e02, -1.556989798598866e02,
+         6.680131188771972e01, -1.328068155288572e01)
+    c = (-7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e00,
+         -2.549732539343734e00, 4.374664141464968e00, 2.938163982698783e00)
+    d = (7.784695709041462e-03, 3.224671290700398e-01, 2.445134137142996e00, 3.754408661907416e00)
+    plow, phigh = 0.02425, 1.0 - 0.02425
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0)
+    if p > phigh:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(((((c[0]*q+c[1])*q+c[2])*q+c[3])*q+c[4])*q+c[5]) / ((((d[0]*q+d[1])*q+d[2])*q+d[3])*q+1.0)
+    q = p - 0.5; r = q * q
+    return (((((a[0]*r+a[1])*r+a[2])*r+a[3])*r+a[4])*r+a[5])*q / (((((b[0]*r+b[1])*r+b[2])*r+b[3])*r+b[4])*r+1.0)
+
+def compute_deflated_sharpe(returns, n_trials: int, var_sharpe_trials: float = None) -> dict:
+    """
+    Bailey & Lopez de Prado (2014) Deflated Sharpe Ratio (DSR).
+    Evaluates non-annualized per-trade/per-period Sharpe corrected for skewness,
+    kurtosis, sample size T, and total independent trials N (from Trial Registry).
+    """
+    x = np.asarray(returns, dtype=float)
+    x = x[np.isfinite(x)]
+    T = len(x)
+    n_eff = max(1, int(n_trials))
+    if T < 5:
+        return {"dsr": 0.0, "sr_hat": 0.0, "sr_star": 0.0, "n_trials": n_eff, "T": T, "skew": 0.0, "kurtosis": 3.0}
+    mu = float(np.mean(x))
+    sd = float(np.std(x, ddof=1))
+    if sd <= 1e-12:
+        return {"dsr": 0.0, "sr_hat": 0.0, "sr_star": 0.0, "n_trials": n_eff, "T": T, "skew": 0.0, "kurtosis": 3.0}
+    sr_hat = mu / sd
+    z = (x - mu) / float(np.std(x, ddof=0))
+    skew = float(np.mean(z ** 3))
+    kurt = float(np.mean(z ** 4))  # raw kurtosis (~3.0 for normal)
+
+    # Expected max non-annualized Sharpe across N trials under H0
+    gamma_em = 0.5772156649015329
+    if var_sharpe_trials is None or var_sharpe_trials <= 0:
+        var_sr = 1.0 / max(2.0, T - 1.0)
+    else:
+        var_sr = float(var_sharpe_trials)
+    if n_eff <= 1:
+        sr_star = 0.0
+    else:
+        z1 = _norm_ppf(1.0 - 1.0 / n_eff)
+        z2 = _norm_ppf(1.0 - 1.0 / (n_eff * math.e))
+        sr_star = math.sqrt(var_sr) * ((1.0 - gamma_em) * z1 + gamma_em * z2)
+
+    denom_sq = max(1e-8, 1.0 - skew * sr_hat + ((kurt - 1.0) / 4.0) * (sr_hat ** 2))
+    z_dsr = ((sr_hat - sr_star) * math.sqrt(max(1, T - 1))) / math.sqrt(denom_sq)
+    return {
+        "dsr": round(_norm_cdf(z_dsr), 4),
+        "z_dsr": round(z_dsr, 4),
+        "sr_hat": round(sr_hat, 4),
+        "sr_star": round(sr_star, 4),
+        "n_trials": n_eff,
+        "T": T,
+        "skew": round(skew, 3),
+        "kurtosis": round(kurt, 3),
+        "var_sr": round(var_sr, 6),
+    }
+
+def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8) -> dict:
+    """
+    Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting.
+    `trial_matrix` has shape (T_bars, K_trials) of aligned per-bar returns.
+    """
+    M = np.asarray(trial_matrix, dtype=float)
+    if M.ndim != 2 or M.shape[0] < 16 or M.shape[1] < 2:
+        return {"pbo": None, "reason": "need >= 2 trials and >= 16 aligned bars", "splits": 0, "trials": int(M.shape[1]) if M.ndim == 2 else 0}
+    T, K = M.shape
+    S_parts = min(max_partitions, max(4, (T // 4) - ((T // 4) % 2)))
+    if S_parts % 2 == 1:
+        S_parts -= 1
+    if S_parts < 4:
+        S_parts = 4
+    edges = np.linspace(0, T, S_parts + 1, dtype=int)
+    blocks = [M[edges[i]:edges[i + 1], :] for i in range(S_parts)]
+    logits = []
+    for combo in itertools.combinations(range(S_parts), S_parts // 2):
+        is_mask = set(combo)
+        is_mat = np.vstack([blocks[i] for i in range(S_parts) if i in is_mask])
+        oos_mat = np.vstack([blocks[i] for i in range(S_parts) if i not in is_mask])
+        is_sd = np.maximum(np.std(is_mat, axis=0, ddof=1), 1e-12)
+        oos_sd = np.maximum(np.std(oos_mat, axis=0, ddof=1), 1e-12)
+        sr_is = np.mean(is_mat, axis=0) / is_sd
+        sr_oos = np.mean(oos_mat, axis=0) / oos_sd
+        best_k = int(np.argmax(sr_is))
+        # Relative OOS rank strictly in (0, 1)
+        rank = float(np.sum(sr_oos <= sr_oos[best_k])) / float(K + 1)
+        rank = min(1.0 - 1e-6, max(1e-6, rank))
+        logits.append(math.log(rank / (1.0 - rank)))
+    pbo = float(np.mean([l <= 0.0 for l in logits]))
+    return {"pbo": round(pbo, 4), "splits": len(logits), "partitions": S_parts, "trials": K,
+            "median_logit": round(float(np.median(logits)), 4)}
+
+def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_trials: list = None,
+                               n_candidates: int = 12, seed: int = 909) -> dict:
+    """Compute DSR (using cumulative Trial Registry count & Sharpe variance) + CSCV PBO across parameter candidates."""
+    lineage_trials = lineage_trials or []
+    base_rets = [float(t["r"]) for t in base_trades]
+    hist_sharpes = [float(r["sharpe"]) for r in lineage_trials if r.get("sharpe") is not None]
+    total_n = max(1, len(lineage_trials), 1)
+    # Build aligned bar-return matrix across perturbed candidate trials for PBO + cross-trial DSR variance
+    internal, uni = param_space(ctx)
+    specs = internal + uni
+    base = _base(ctx, specs)
+    rng = np.random.default_rng(seed)
+    cands = [dict(base)]
+    for _ in range(max(1, n_candidates - 1)):
+        p = dict(base)
+        for sp in specs:
+            if rng.random() < 0.35:
+                p[sp.name] = sp.at(base[sp.name], int(rng.choice([-2, -1, 1, 2])))
+        cands.append(p)
+    col_returns = []
+    cand_sharpes = []
+    for tr in cands:
+        res = ctx.run(tr)
+        vec = np.zeros(ctx.n, dtype=float)
+        for t in res["trades"]:
+            xb = min(ctx.n - 1, max(0, int(t.get("xb", t["i"]))))
+            vec[xb] += float(t["r"])
+        col_returns.append(vec)
+        m = summarize(res["trades"], curve_points=2)
+        if m["trades"] >= 5:
+            cand_sharpes.append(float(np.mean([x["r"] for x in res["trades"]]) / max(1e-12, np.std([x["r"] for x in res["trades"]], ddof=1))))
+    all_sr = [s for s in hist_sharpes if np.isfinite(s)] + cand_sharpes
+    var_sr = float(np.var(cand_sharpes, ddof=1)) if len(cand_sharpes) > 1 else None
+    n_total = max(total_n, len(cands))
+    dsr = compute_deflated_sharpe(base_rets, n_trials=n_total, var_sharpe_trials=var_sr)
+    mat = np.column_stack(col_returns) if len(col_returns) >= 2 else np.zeros((ctx.n, 1))
+    pbo = compute_pbo_cscv(mat)
+    checks = []
+    if S.ENABLE_DSR_PBO_GATES:
+        checks.append(check("Deflated Sharpe Ratio (DSR)", dsr["dsr"], ">=", S.DSR_MIN))
+        if pbo.get("pbo") is not None:
+            checks.append(check("Probability of Backtest Overfitting (PBO)", pbo["pbo"], "<=", S.PBO_MAX))
+    return {"dsr": dsr, "pbo": pbo, "checks": checks,
+            "status": _status(checks) if checks else "INFO"}

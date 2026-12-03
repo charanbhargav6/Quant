@@ -122,6 +122,7 @@ def run_job(jid):
     _commission_lot  = opts.get("commission_per_lot")          # None → engine default
     _slippage_frac   = opts.get("slippage_frac")               # None → settings default
     _is_pct          = max(10, min(95, float(opts.get("is_pct", 70))))  # IS split %
+    _holdout_isolate = bool(opts.get("holdout_isolate", S.HOLDOUT_ISOLATE))
     _mt5_trigger     = bool(opts.get("mt5_trigger", False))
     _mt5_ea          = (opts.get("mt5_ea") or "").strip() or None
     _mt5_terminal    = (opts.get("mt5_terminal") or "").strip() or None
@@ -129,8 +130,9 @@ def run_job(jid):
     try:
         strat, info = resolve(job["strategy_ref"], job["symbol"])
         symbol, days = job["symbol"], int(job["days"])
-        st.snap["strategy_name"] = info["name"]; store.update_job(jid, strategy_name=info["name"], lineage_id=info.get("lineage_id", jid))
-        job["strategy_name"] = info["name"]; job["lineage_id"] = info.get("lineage_id", jid)
+        eff_lineage = job["lineage_id"] if (job.get("lineage_id") and job["lineage_id"] != job["strategy_ref"]) else info.get("lineage_id", jid)
+        st.snap["strategy_name"] = info["name"]; store.update_job(jid, strategy_name=info["name"], lineage_id=eff_lineage)
+        job["strategy_name"] = info["name"]; job["lineage_id"] = eff_lineage
 
         # Date range: explicit start/end overrides days rolling window
         from datetime import date as _date
@@ -214,10 +216,22 @@ def run_job(jid):
         # ── MT5 trigger happens AFTER Phase 1 (see below) ────────────────────────
         mt5_trigger_result = None
 
-        # ── Phase 1 · backtest ────────────────────────────────────────────
-        cancel(); st.phase_start("backtest", f"{len(bars):,} bars · real spread costs")
+        # ── Phase 1 · backtest (strict IS holdout isolation when enabled) ──
+        split_idx = max(1, int(len(bars) * _is_pct / 100))
+        _holdout_bars = bars.iloc[split_idx:].reset_index(drop=True) if (_holdout_isolate and split_idx < len(bars) - 20) else None
+        _is_ctx = ctx
+        if _holdout_bars is not None:
+            _is_bars = bars.iloc[:split_idx].reset_index(drop=True)
+            _is_ctx = BacktestContext(
+                _is_bars, symbol, strat, contract_size=ctx.contract_size,
+                deposit=_deposit, leverage=_leverage,
+                commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
+                bar_minutes=bar_minutes, d1_mode=_d1_mode,
+            )
+
+        cancel(); st.phase_start("backtest", f"{len(_is_ctx.df):,} bars · real spread costs" + (" · isolated IS" if _holdout_bars is not None else ""))
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
-        res = ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"], ctx=ctx)
+        res = _is_ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"], ctx=_is_ctx)
         _live_parity = bool(res.get("live_parity", True))
         _unsupported_live = list(res.get("unsupported_live_features", []))
         m["deposit"] = _deposit
@@ -309,26 +323,51 @@ def run_job(jid):
                 mt5_trigger_result = {"ok": False, "error": str(_ex)}
                 st.snap["mt5_trigger"] = mt5_trigger_result; st.flush(True)
 
-        # ── IS / OOS split ────────────────────────────────────────────────
+        # ── IS / OOS split & Single-Use Holdout Evaluation Audit ──────────
         is_oos = {}
+        _holdout_audit = None
         try:
-            split_idx = max(1, int(len(bars) * _is_pct / 100))
             is_bars = bars.iloc[:split_idx].reset_index(drop=True)
             oos_bars = bars.iloc[split_idx:].reset_index(drop=True)
             if len(is_bars) >= 50 and len(oos_bars) >= 20:
-                ctx_is = BacktestContext(is_bars, symbol, strat, contract_size=meta.get("contract_size"),
-                                         deposit=_deposit, leverage=_leverage,
-                                         commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
-                ctx_oos = BacktestContext(oos_bars, symbol, strat, contract_size=meta.get("contract_size"),
-                                          deposit=_deposit, leverage=_leverage,
-                                          commission_per_lot=_commission_lot, slippage_frac=_slippage_frac)
-                res_is = ctx_is.run(cancel=cancel); m_is = summarize(res_is["trades"])
-                res_oos = ctx_oos.run(cancel=cancel); m_oos = summarize(res_oos["trades"])
+                ctx_is = _is_ctx if _holdout_bars is not None else BacktestContext(
+                    is_bars, symbol, strat, contract_size=ctx.contract_size,
+                    deposit=_deposit, leverage=_leverage,
+                    commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
+                    bar_minutes=bar_minutes, d1_mode=_d1_mode,
+                )
+                ctx_oos = BacktestContext(
+                    oos_bars, symbol, strat, contract_size=ctx.contract_size,
+                    deposit=_deposit, leverage=_leverage,
+                    commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
+                    bar_minutes=bar_minutes, d1_mode=_d1_mode,
+                )
+                res_is = res if _holdout_bars is not None else ctx_is.run(cancel=cancel)
+                m_is = m if _holdout_bars is not None else summarize(res_is["trades"], ctx=ctx_is)
+                res_oos = ctx_oos.run(cancel=cancel); m_oos = summarize(res_oos["trades"], ctx=ctx_oos)
                 wfe = round(m_oos["expectancy_r"] / m_is["expectancy_r"], 3) if m_is.get("expectancy_r") else 0.0
-                is_oos = {"is_pct": _is_pct, "split_idx": split_idx,
-                          "is_metrics": {k: m_is[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct") if k in m_is},
-                          "oos_metrics": {k: m_oos[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct") if k in m_oos},
-                          "wfe": wfe}
+                _h_hash = hashlib.sha256(
+                    f"{symbol}|{bar_minutes}|{oos_bars['time'].iloc[0]}|{oos_bars['time'].iloc[-1]}|{ds.compute_dataset_hash(oos_bars)}".encode()
+                ).hexdigest()[:16]
+                _eval_idx = store.record_holdout_eval(
+                    job_id=jid, lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],
+                    code_hash=_code_hash, holdout_hash=_h_hash, symbol=symbol, timeframe=tf_label,
+                    start_ts=str(oos_bars["time"].iloc[0]), end_ts=str(oos_bars["time"].iloc[-1]),
+                    metrics={k: m_oos[k] for k in ("trades", "expectancy_r", "profit_factor", "sharpe", "return_pct") if k in m_oos},
+                )
+                _tainted = _eval_idx > S.HOLDOUT_MAX_EVALS
+                _holdout_audit = {
+                    "isolated": _holdout_bars is not None, "holdout_hash": _h_hash,
+                    "eval_index": _eval_idx, "max_evals": S.HOLDOUT_MAX_EVALS, "tainted": _tainted,
+                }
+                if _tainted:
+                    st.log(f"WARNING: holdout {_h_hash} evaluated {_eval_idx} times (max={S.HOLDOUT_MAX_EVALS}); repeated peeking invalidates holdout independence.", "warn")
+                is_oos = {
+                    "is_pct": _is_pct, "split_idx": split_idx, "holdout_audit": _holdout_audit,
+                    "is_metrics": {k: m_is[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct") if k in m_is},
+                    "oos_metrics": {k: m_oos[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct","sharpe") if k in m_oos},
+                    "wfe": wfe,
+                }
         except Exception as _ex:
             log.warning("IS/OOS split failed: %s", _ex)
             is_oos = {"error": str(_ex)}
@@ -353,7 +392,7 @@ def run_job(jid):
             st.finish("negative", "NEGATIVE", "Net of real spread the strategy does not make money. Forwarded to the AI Council.", summary)
             _negative_flow(st, job, info, strat, summary, diag, m); return
 
-        # ── Phases 2-4 ────────────────────────────────────────────────────
+        # ── Phases 2-4 (use _is_ctx so final holdout stays untouched when holdout_isolate=True) ──
         notify_progress = lambda ph: (lambda f, msg="": st.phase_progress(ph, f, msg))
         cancel(); st.phase_start("monte_carlo", "bootstrap · block bootstrap · missed fills · cost stress")
         mc = P.run_monte_carlo(res["trades"], notify_progress("monte_carlo"), cancel)
@@ -367,27 +406,45 @@ def run_job(jid):
                 is_sharpe=metrics.get("sharpe"), expectancy_r=metrics.get("expectancy_r"),
                 trades=metrics.get("trades", 0), sharpe=metrics.get("sharpe"),
             )
-        wf = P.run_wfo(ctx, notify_progress("wfo"), cancel, trial_hook=_wfo_trial_cb)
+        wf = P.run_wfo(_is_ctx, notify_progress("wfo"), cancel, trial_hook=_wfo_trial_cb)
         st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"), detail={"windows": wf.get("windows", [])})
         cancel(); st.phase_start("sensitivity", "nudging every parameter · plateau vs spike · regimes")
-        se = P.run_sensitivity(ctx, notify_progress("sensitivity"), cancel)
+        se = P.run_sensitivity(_is_ctx, notify_progress("sensitivity"), cancel)
         # ── Sensitivity Heatmap (2-D grid over top 2 params) ──────────────
         heatmap = None
         try:
-            heatmap = P.run_sensitivity_heatmap(ctx, notify_progress("sensitivity"), cancel, steps=5)
+            heatmap = P.run_sensitivity_heatmap(_is_ctx, notify_progress("sensitivity"), cancel, steps=5)
         except Exception as _hex:
             log.warning("Sensitivity heatmap failed: %s", _hex)
             heatmap = {"ok": False, "error": str(_hex)}
-        st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"], metrics=se.get("metrics", {}), reason=se.get("reason"),
-                      detail={"params": se.get("params", []), "regimes": se.get("regimes", []), "heatmap": heatmap})
+        _mt_audit = P.run_multiple_testing_audit(_is_ctx, res["trades"], lineage_trials=store.get_lineage_trials(job["lineage_id"]))
+        st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"] + _mt_audit.get("checks", []),
+                      metrics={**se.get("metrics", {}), "dsr": _mt_audit["dsr"], "pbo": _mt_audit["pbo"]},
+                      reason=se.get("reason"),
+                      detail={"params": se.get("params", []), "regimes": se.get("regimes", []), "heatmap": heatmap, "multiple_testing": _mt_audit})
         stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
+        if _mt_audit.get("status") == "FAIL":
+            stat["multiple_testing"] = "FAIL"
+        if _holdout_audit and _holdout_audit.get("isolated"):
+            om = is_oos.get("oos_metrics") or {}
+            if _holdout_audit.get("tainted"):
+                stat["holdout"] = "FAIL"
+            elif om.get("trades", 0) < S.WFO["MIN_OOS_TRADES"]:
+                stat["holdout"] = "INCONCLUSIVE"
+            elif om.get("expectancy_r", 0.0) <= 0.0 or om.get("profit_factor", 0.0) <= 1.0:
+                stat["holdout"] = "FAIL"
+            else:
+                stat["holdout"] = "PASS"
         failed = [k for k, v in stat.items() if v == "FAIL"]; inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
         if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
         elif failed: verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
         else: verdict, text = "INCONCLUSIVE", "Not enough data to judge: " + ", ".join(inc)
         summary.update(mc_p_neg=mc.get("metrics", {}).get("iid", {}).get("p_expectancy_le_0"),
                        wfe=wf.get("metrics", {}).get("wfe"), sens_spikes=se.get("metrics", {}).get("class_counts", {}).get("SPIKE"),
-                       sens_coverage=se.get("metrics", {}).get("coverage"))
+                       sens_coverage=se.get("metrics", {}).get("coverage"),
+                       dsr=(_mt_audit.get("dsr") or {}).get("dsr"),
+                       pbo=(_mt_audit.get("pbo") or {}).get("pbo"),
+                       holdout_tainted=bool(_holdout_audit and _holdout_audit.get("tainted")))
         st.finish("completed", verdict, text, summary)
         head = {"ROBUST": "✅ <b>Backtest ROBUST - all 4 phases passed</b>"}.get(verdict, "⚠️ <b>Backtest finished: " + notify.e(verdict) + "</b>")
         notify.send_telegram(notify.fmt_result(info["name"], symbol, m, head) + f"\nMC {mc['status']} · WFO {wf['status']} · Sens {se['status']}" +
