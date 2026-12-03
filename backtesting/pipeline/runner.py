@@ -10,7 +10,7 @@ State machine
                                                     -> verdict ROBUST | FAILED_<phase> | INCONCLUSIVE  [status=completed]
 Nothing here ever edits core/strategy_registry.py: promotion to live_ready stays a human decision.
 """
-import argparse, json, logging, os, sys, time, traceback
+import argparse, hashlib, inspect, json, logging, os, sys, time, traceback
 from datetime import datetime, timezone
 from pathlib import Path
 try:
@@ -28,6 +28,33 @@ from . import phases as P
 from . import mt5_downloader as dl, data_store as ds
 
 log = logging.getLogger("crave.bt.runner")
+
+def _compute_data_hash(bars) -> str:
+    """Fast deterministic digest of the exact OHLCV+spread bar table fed into the run."""
+    if bars is None or len(bars) == 0:
+        return "empty"
+    h = hashlib.sha256()
+    h.update(f"{len(bars)}:{bars['time'].iloc[0]}:{bars['time'].iloc[-1]}:".encode("utf-8"))
+    for col in ("open", "high", "low", "close", "spread"):
+        if col in bars.columns:
+            arr = np.asarray(bars[col], dtype="float64")
+            h.update(f"{col}:{np.nansum(arr):.8f}:{arr[:3].tolist()}:{arr[-3:].tolist()}|".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+def _compute_code_hash(strat) -> str:
+    try:
+        src = inspect.getsource(type(strat))
+        return hashlib.sha256(src.encode("utf-8", errors="replace")).hexdigest()[:16]
+    except Exception:
+        return hashlib.sha256(type(strat).__qualname__.encode("utf-8")).hexdigest()[:16]
+
+def _settings_snapshot() -> dict:
+    return {
+        "risk_per_trade": S.RISK_PER_TRADE, "max_open_trades": S.MAX_OPEN_TRADES,
+        "lookahead_bars": S.LOOKAHEAD_BARS, "slippage_frac": S.SLIPPAGE_SPREAD_FRAC,
+        "commission_per_lot": S.COMMISSION_PER_LOT_RT, "max_cost_r": S.MAX_COST_R,
+        "min_trades": S.MIN_TRADES, "use_mtf_gate": S.USE_MTF_GATE, "use_bias_gate": S.USE_BIAS_GATE,
+    }
 
 def _gate_backtest(m):
     from .phases import check
@@ -179,11 +206,40 @@ def run_job(jid):
         # ── Phase 1 · backtest ────────────────────────────────────────────
         cancel(); st.phase_start("backtest", f"{len(bars):,} bars · real spread costs")
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
-        res = ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"])
+        res = ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"], ctx=ctx)
         m["deposit"] = _deposit
         m["leverage"] = _leverage
         m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
         m["ending_balance_usd"] = round(_deposit + m["net_profit_usd"], 2)
+
+        # ── Provenance + persistent trades.json + cumulative trial registry ──
+        _data_hash = _compute_data_hash(bars)
+        _code_hash = _compute_code_hash(strat)
+        _settings_snap = _settings_snapshot()
+        _settings_hash = store._hash_obj(_settings_snap)
+        provenance = {
+            "job_id": jid, "strategy_ref": job["strategy_ref"], "strategy_name": info["name"],
+            "lineage_id": job["lineage_id"], "symbol": symbol, "timeframe": tf_label,
+            "bar_minutes": bar_minutes, "code_hash": _code_hash, "data_hash": _data_hash,
+            "settings_hash": _settings_hash, "settings": _settings_snap,
+            "resolved_strategy_params": dict(strat.params), "gate_policy": getattr(strat, "GATE_POLICY", "legacy"),
+            "contract_size": ctx.contract_size, "deposit": _deposit, "leverage": _leverage,
+        }
+        jdir = store.job_dir(jid)
+        (jdir / "provenance.json").write_text(json.dumps(provenance, indent=2, default=str), encoding="utf-8")
+        (jdir / "trades.json").write_text(json.dumps(res["trades"], default=str), encoding="utf-8")
+        st.snap["provenance"] = provenance
+        store.update_job(jid, provenance=provenance)
+        try:
+            store.record_trial(
+                job_id=jid, lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],
+                code_hash=_code_hash, params=dict(strat.params), symbol=symbol, timeframe=tf_label,
+                data_hash=_data_hash, window_key="full", split="full",
+                expectancy_r=m["expectancy_r"], trades=m["trades"], sharpe=m["sharpe"],
+                returns=[t["r"] for t in res["trades"]],
+            )
+        except Exception as _tex:
+            log.warning("trial_registry full record failed: %s", _tex)
         checks = _gate_backtest(m); low = m["trades"] < S.MIN_TRADES
         positive = (not low) and all(c["ok"] for c in checks)
         st.set_live(trades=m["trades"], cum_r=m["total_r"], equity=m["equity"], progress=1.0)
@@ -283,7 +339,15 @@ def run_job(jid):
         mc = P.run_monte_carlo(res["trades"], notify_progress("monte_carlo"), cancel)
         st.phase_done("monte_carlo", mc["status"].lower(), checks=mc["checks"], metrics=mc.get("metrics", {}), reason=mc.get("reason"))
         cancel(); st.phase_start("wfo", "rolling in-sample optimisation → out-of-sample test")
-        wf = P.run_wfo(ctx, notify_progress("wfo"), cancel)
+        def _wfo_trial_cb(window, split, params, metrics, trades):
+            store.record_trial(
+                job_id=jid, lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],
+                code_hash=_code_hash, params=params, symbol=symbol, timeframe=tf_label,
+                data_hash=_data_hash, window_key=f"wfo_{window}", split=split,
+                is_sharpe=metrics.get("sharpe"), expectancy_r=metrics.get("expectancy_r"),
+                trades=metrics.get("trades", 0), sharpe=metrics.get("sharpe"),
+            )
+        wf = P.run_wfo(ctx, notify_progress("wfo"), cancel, trial_hook=_wfo_trial_cb)
         st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"), detail={"windows": wf.get("windows", [])})
         cancel(); st.phase_start("sensitivity", "nudging every parameter · plateau vs spike · regimes")
         se = P.run_sensitivity(ctx, notify_progress("sensitivity"), cancel)

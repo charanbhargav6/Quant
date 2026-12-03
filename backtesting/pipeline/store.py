@@ -7,7 +7,7 @@ Persistence + live state for backtest jobs.
   State/backtests/<job>/CANCEL         flag file checked by the runner
 Only the runner process writes events/snapshot; the Flask server only reads them.
 """
-import json, os, sqlite3, threading, time, uuid
+import hashlib, json, os, sqlite3, threading, time, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from . import settings as S
@@ -24,8 +24,18 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs(
   id TEXT PRIMARY KEY, created_at TEXT, started_at TEXT, finished_at TEXT, strategy_ref TEXT, strategy_name TEXT,
   symbol TEXT, days INTEGER, status TEXT, verdict TEXT, phase_status TEXT, summary TEXT, params TEXT, error TEXT,
-  pid INTEGER, lineage_id TEXT, council_status TEXT);
+  pid INTEGER, lineage_id TEXT, council_status TEXT, provenance TEXT);
 CREATE INDEX IF NOT EXISTS ix_jobs_created ON jobs(created_at DESC);
+CREATE TABLE IF NOT EXISTS trials(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, job_id TEXT, lineage_id TEXT, strategy_ref TEXT,
+  code_hash TEXT, params_hash TEXT, symbol TEXT, timeframe TEXT, data_hash TEXT, window_key TEXT, split TEXT,
+  is_sharpe REAL, oos_sharpe REAL, expectancy_r REAL, trades INTEGER, sharpe REAL, returns_json TEXT);
+CREATE INDEX IF NOT EXISTS ix_trials_lineage ON trials(lineage_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS holdout_evals(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, job_id TEXT, lineage_id TEXT, strategy_ref TEXT,
+  code_hash TEXT, holdout_hash TEXT, symbol TEXT, timeframe TEXT, start_ts TEXT, end_ts TEXT,
+  eval_index INTEGER, metrics_json TEXT);
+CREATE INDEX IF NOT EXISTS ix_holdout_key ON holdout_evals(lineage_id, holdout_hash);
 """
 _lock = threading.Lock()
 def conn():
@@ -33,7 +43,12 @@ def conn():
     c = sqlite3.connect(str(S.DB_PATH), timeout=15, check_same_thread=False)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=15000")
-    c.executescript(_SCHEMA); return c
+    c.executescript(_SCHEMA)
+    # Migrate existing DBs smoothly if provenance column doesn't exist yet
+    cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
+    if "provenance" not in cols:
+        c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
+    return c
 
 def create_job(strategy_ref, symbol, days, params=None, name=None, lineage_id=None) -> str:
     jid = "bt_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8]
@@ -46,7 +61,7 @@ def create_job(strategy_ref, symbol, days, params=None, name=None, lineage_id=No
     job_dir(jid); return jid
 
 def update_job(jid, **cols):
-    for k in ("phase_status", "summary", "params"):
+    for k in ("phase_status", "summary", "params", "provenance"):
         if k in cols and not isinstance(cols[k], str): cols[k] = json.dumps(cols[k], default=str)
     with _lock, conn() as c:
         c.execute(f"UPDATE jobs SET {', '.join(k + '=?' for k in cols)} WHERE id=?", (*cols.values(), jid))
@@ -82,10 +97,72 @@ def lineage_count(lineage_id) -> int:
 
 def _row(r):
     d = dict(r)
-    for k in ("phase_status", "summary", "params"):
+    for k in ("phase_status", "summary", "params", "provenance"):
         try: d[k] = json.loads(d[k]) if d.get(k) else {}
         except Exception: d[k] = {}
     return d
+
+def _hash_obj(obj) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+
+def record_trial(*, job_id="", lineage_id="", strategy_ref="", code_hash="", params=None,
+                 symbol="", timeframe="15m", data_hash="", window_key="full", split="full",
+                 is_sharpe=None, oos_sharpe=None, expectancy_r=None, trades=0, sharpe=None,
+                 returns=None):
+    """Append an evaluated configuration into the cumulative trial registry for DSR/PBO."""
+    ph = _hash_obj(params or {})
+    rjson = json.dumps([round(float(x), 5) for x in returns], separators=(",", ":")) if returns is not None else None
+    with _lock, conn() as c:
+        c.execute(
+            "INSERT INTO trials(created_at,job_id,lineage_id,strategy_ref,code_hash,params_hash,"
+            "symbol,timeframe,data_hash,window_key,split,is_sharpe,oos_sharpe,expectancy_r,trades,sharpe,returns_json) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now(), str(job_id), str(lineage_id or strategy_ref), str(strategy_ref), str(code_hash), ph,
+             str(symbol), str(timeframe), str(data_hash), str(window_key), str(split),
+             None if is_sharpe is None else float(is_sharpe),
+             None if oos_sharpe is None else float(oos_sharpe),
+             None if expectancy_r is None else float(expectancy_r),
+             int(trades or 0), None if sharpe is None else float(sharpe), rjson),
+        )
+
+def get_lineage_trials(lineage_id: str, limit: int = 500) -> list[dict]:
+    with conn() as c:
+        rows = c.execute(
+            "SELECT * FROM trials WHERE lineage_id=? ORDER BY id DESC LIMIT ?",
+            (str(lineage_id), int(limit)),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+def count_trials(lineage_id: str = None) -> int:
+    with conn() as c:
+        if lineage_id:
+            return int(c.execute("SELECT COUNT(*) FROM trials WHERE lineage_id=?", (str(lineage_id),)).fetchone()[0])
+        return int(c.execute("SELECT COUNT(*) FROM trials").fetchone()[0])
+
+def count_holdout_evals(lineage_id: str, holdout_hash: str) -> int:
+    with conn() as c:
+        return int(c.execute(
+            "SELECT COUNT(*) FROM holdout_evals WHERE lineage_id=? AND holdout_hash=?",
+            (str(lineage_id), str(holdout_hash)),
+        ).fetchone()[0])
+
+def record_holdout_eval(*, job_id: str, lineage_id: str, strategy_ref: str, code_hash: str,
+                        holdout_hash: str, symbol: str, timeframe: str, start_ts: str, end_ts: str,
+                        metrics: dict) -> int:
+    """Append an evaluation of the protected final holdout slice and return 1-based peek count."""
+    with _lock, conn() as c:
+        prev = int(c.execute(
+            "SELECT COUNT(*) FROM holdout_evals WHERE lineage_id=? AND holdout_hash=?",
+            (str(lineage_id), str(holdout_hash)),
+        ).fetchone()[0])
+        eval_idx = prev + 1
+        c.execute(
+            "INSERT INTO holdout_evals(created_at,job_id,lineage_id,strategy_ref,code_hash,holdout_hash,"
+            "symbol,timeframe,start_ts,end_ts,eval_index,metrics_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now(), str(job_id), str(lineage_id), str(strategy_ref), str(code_hash), str(holdout_hash),
+             str(symbol), str(timeframe), str(start_ts), str(end_ts), eval_idx, json.dumps(metrics or {}, default=str)),
+        )
+        return eval_idx
 
 # ── live state ───────────────────────────────────────────────────────────────
 class JobState:

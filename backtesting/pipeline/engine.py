@@ -59,16 +59,24 @@ class SimConfig:
 UNIVERSAL = ("sl_mult", "min_confidence", "tp_scale")
 
 # ── exit model (same semantics as simulate_partial_booking_exit + gap fills) ──
-def simulate_exit(o, h, l, c, d, entry, r, stages, gap_fills=True):
+def simulate_exit_detail(o, h, l, c, d, entry, r, stages, gap_fills=True):
+    """Simulate 4-stage partial-booking exit with gap fills and MAE/MFE/exit-price telemetry."""
     remaining, realized, sl_r = 1.0, 0.0, -1.0
     trig = [False] * len(stages); outcome, used = "timeout", len(h)
+    mae_r, mfe_r = 0.0, 0.0
+    fill_px_weighted = 0.0
     for k in range(len(h)):
+        fav = d * ((h[k] if d > 0 else l[k]) - entry) / r
+        adv = d * ((l[k] if d > 0 else h[k]) - entry) / r
+        if fav > mfe_r: mfe_r = float(fav)
+        if adv < mae_r: mae_r = float(adv)
         stop = entry + d * sl_r * r
         stopped = (l[k] <= stop) if d > 0 else (h[k] >= stop)
         if stopped:
             gapped = (o[k] <= stop) if d > 0 else (o[k] >= stop)
             fill = o[k] if (gap_fills and gapped) else stop
             realized += remaining * (d * (fill - entry) / r)
+            fill_px_weighted += remaining * float(fill)
             remaining = 0.0; outcome = "sl" if sl_r <= -0.999 else "trailing_sl"; used = k + 1
             break
         for idx, (lv, frac, slt) in enumerate(stages):
@@ -76,12 +84,17 @@ def simulate_exit(o, h, l, c, d, entry, r, stages, gap_fills=True):
             tgt = entry + d * lv * r
             if (h[k] >= tgt) if d > 0 else (l[k] <= tgt):
                 trig[idx] = True; realized += frac * lv; remaining -= frac; sl_r = slt
+                fill_px_weighted += frac * float(tgt)
         if remaining <= 1e-9:
             outcome = "full_target"; used = k + 1
             break
     if remaining > 1e-9 and outcome == "timeout":
         realized += remaining * (d * (c[-1] - entry) / r)
-    return realized, outcome, used, sum(trig)
+        fill_px_weighted += remaining * float(c[-1])
+    return realized, outcome, used, sum(trig), fill_px_weighted, mae_r, mfe_r
+
+def simulate_exit(o, h, l, c, d, entry, r, stages, gap_fills=True):
+    return simulate_exit_detail(o, h, l, c, d, entry, r, stages, gap_fills)[:4]
 
 def regime_labels(df: pd.DataFrame, bar_minutes: int = None):
     """Causal 4-way regime: trend/range x high/low vol (scaled by bar_minutes; exact 96/1920/480 on 15m). -1 = warm-up."""
@@ -248,15 +261,26 @@ class BacktestContext:
             fr = min(e + cfg.lookahead, max_exit_bar)
             frict = (self.SP[e] * (1 + cfg.slippage_frac) + cfg.commission_px) if cfg.apply_costs else 0.0
             if frict / r > cfg.max_cost_r: skipped["cost"] += 1; continue
-            gross, outcome, used, nst = simulate_exit(self.O[e:fr], self.H[e:fr], self.L[e:fr], self.C[e:fr],
-                                                      d, entry, r, stages, cfg.gap_fills)
+            gross, outcome, used, nst, exit_px, mae_r, mfe_r = simulate_exit_detail(
+                self.O[e:fr], self.H[e:fr], self.L[e:fr], self.C[e:fr], d, entry, r, stages, cfg.gap_fills
+            )
             cost_r = cfg.cost_mult * frict / r
+            exit_bar = min(e + used - 1, self.n - 1)
             open_exits.append(e + used - 1)
             net = gross - cost_r; cum += net
-            trades.append({"i": int(j), "t": int(self.t[e]), "x": int(self.t[min(e + used - 1, self.n - 1)]),
-                           "d": d, "r": round(net, 4), "rg": round(gross, 4), "c": round(cost_r, 4),
-                           "o": outcome, "cf": float(sig.conf[j]), "g": int(sig.grade[j]),
-                           "rg_": int(self.regime[j]), "bars": int(used)})
+            sl_price = round(float(entry - d * r), 6)
+            lots = round(float((self.deposit * cfg.risk_per_trade) / (r * self.contract_size)), 4) if self.contract_size else None
+            trades.append({
+                "i": int(j), "e": int(e), "xb": int(exit_bar),
+                "t": int(self.t[e]), "x": int(self.t[exit_bar]),
+                "d": d, "r": round(net, 4), "rg": round(gross, 4), "c": round(cost_r, 4),
+                "o": outcome, "cf": float(sig.conf[j]), "g": int(sig.grade[j]),
+                "rg_": int(self.regime[j]), "bars": int(used),
+                "ep": round(float(entry), 6), "xp": round(float(exit_px), 6),
+                "sl": sl_price, "sl_dist": round(float(r), 6),
+                "mae_r": round(float(mae_r), 4), "mfe_r": round(float(mfe_r), 4),
+                "size": lots, "sym": self.symbol,
+            })
             if on_progress and (q % max(1, total // 40) == 0):
                 on_progress(q / total, len(trades), cum)
         return {"trades": trades, "skipped": skipped, "cfg": cfg}
@@ -264,12 +288,62 @@ class BacktestContext:
 # ── metrics ──────────────────────────────────────────────────────────────────
 def _iso(ns): return pd.Timestamp(int(ns), tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200):
+def _compute_mtm_stats(trades, ctx, risk: float):
+    """Bar-by-bar mark-to-market equity stats using open trades across bar closes."""
+    n_bars = ctx.n
+    if n_bars < 2 or not trades:
+        return None
+    eq_close = np.zeros(n_bars, dtype=float)
+    realized_by_bar = np.zeros(n_bars, dtype=float)
+    open_float = np.zeros(n_bars, dtype=float)
+    worst_bar_float = np.zeros(n_bars, dtype=float)
+    for t in trades:
+        eb = int(t.get("e", int(t["i"]) + 1))
+        xb = int(t.get("xb", min(n_bars - 1, eb + max(0, int(t.get("bars", 1)) - 1))))
+        xb = max(eb, min(n_bars - 1, xb))
+        realized_by_bar[xb] += float(t["r"])
+        ep = float(t.get("ep") or ctx.O[eb])
+        rd = float(t.get("sl_dist") or 0.0)
+        d = int(t["d"])
+        if rd > 0 and xb > eb:
+            # Floating unrealized R while trade is open prior to exit bar xb
+            sl = slice(eb, xb)
+            flt_c = d * (ctx.C[sl] - ep) / rd
+            open_float[sl] += flt_c
+            adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
+            worst_bar_float[sl] += d * (adv_px - ep) / rd
+    realized_cum = np.cumsum(realized_by_bar)
+    eq_close = realized_cum + open_float
+    eq_low = realized_cum + np.minimum(open_float, worst_bar_float)
+    eq_low[0] = min(0.0, eq_low[0])
+    peak = np.maximum.accumulate(np.maximum(eq_close, 0.0))
+    mtm_dd_r = float(np.max(peak - np.minimum(eq_close, eq_low)))
+    ts_days = pd.to_datetime(ctx.t, unit="ns", utc=True).normalize()
+    s_eq = pd.Series(eq_close * risk, index=ts_days).groupby(level=0).last()
+    s_ret = s_eq.diff().fillna(s_eq.iloc[0])
+    if len(s_ret) > 5:
+        s_ret = s_ret[s_ret.index.dayofweek < 5]
+    mtm_sd = float(s_ret.std(ddof=1)) if len(s_ret) > 1 else 0.0
+    mtm_sharpe = float(s_ret.mean() / mtm_sd * np.sqrt(252)) if mtm_sd > 0 else 0.0
+    down = s_ret[s_ret < 0]
+    down_dev = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 0.0
+    mtm_sortino = float(s_ret.mean() / down_dev * np.sqrt(252)) if down_dev > 0 else (99.0 if s_ret.mean() > 0 else 0.0)
+    return {
+        "mtm_max_dd_r": round(mtm_dd_r, 3),
+        "mtm_max_dd_pct": round(mtm_dd_r * risk * 100.0, 2),
+        "mtm_sharpe": round(mtm_sharpe, 2),
+        "mtm_sortino": round(mtm_sortino, 2),
+    }
+
+def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
     n = len(trades)
     if n == 0:
         return {"trades": 0, "expectancy_r": 0.0, "total_r": 0.0, "profit_factor": 0.0, "win_rate": 0.0,
                 "return_pct": 0.0, "max_dd_pct": 0.0, "max_dd_r": 0.0, "sharpe": 0.0, "t_stat": 0.0,
-                "avg_cost_r": 0.0, "expectancy_gross_r": 0.0, "equity": []}
+                "avg_cost_r": 0.0, "expectancy_gross_r": 0.0, "equity": [],
+                "cagr_pct": 0.0, "calmar": 0.0, "sortino": 0.0, "exposure_pct": 0.0,
+                "avg_bars_held": 0.0, "avg_mae_r": 0.0, "avg_mfe_r": 0.0,
+                "mtm_max_dd_r": 0.0, "mtm_max_dd_pct": 0.0, "mtm_sharpe": 0.0, "yearly_breakdown": {}}
     r = np.array([t["r"] for t in trades]); rg = np.array([t["rg"] for t in trades])
     order = np.argsort([t["x"] for t in trades], kind="stable"); ro = r[order]
     cum = np.cumsum(ro); peak = np.maximum.accumulate(np.maximum(cum, 0)); dd_r = float((peak - cum).max())
@@ -281,20 +355,80 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200):
         full = daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D", tz="UTC"), fill_value=0.0)
         full = full[full.index.dayofweek < 5] if len(full) > 5 else full
         sharpe = float(full.mean() / full.std(ddof=1) * np.sqrt(252)) if full.std(ddof=1) > 0 else 0.0
+        down = full[full < 0]
+        down_dev = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 0.0
+        sortino = float(full.mean() / down_dev * np.sqrt(252)) if down_dev > 0 else (99.0 if full.mean() > 0 else 0.0)
     else:
-        sharpe = 0.0
+        sharpe = 0.0; sortino = 0.0
     step = max(1, len(cum) // curve_points)
     curve = [[_iso(trades[order[i]]["x"]), round(float(cum[i]), 3)] for i in range(0, len(cum), step)]
     if curve[-1][1] != round(float(cum[-1]), 3): curve.append([_iso(trades[order[-1]]["x"]), round(float(cum[-1]), 3)])
     streak = cur = 0
     for v in ro:
         cur = cur + 1 if v <= 0 else 0; streak = max(streak, cur)
-    return {"trades": n, "win_rate": round(float((r > 0).mean() * 100), 2), "expectancy_r": round(float(r.mean()), 4),
-            "expectancy_gross_r": round(float(rg.mean()), 4), "avg_cost_r": round(float(np.mean([t["c"] for t in trades])), 4),
-            "total_r": round(float(r.sum()), 3), "profit_factor": round(float(gp / gl), 3) if gl > 0 else 999.0,
-            "return_pct": round(float(r.sum() * risk * 100), 2), "max_dd_r": round(dd_r, 3),
-            "max_dd_pct": round(dd_r * risk * 100, 2), "sharpe": round(sharpe, 2),
-            "t_stat": round(float(r.mean() / (sd / np.sqrt(n))), 2) if sd > 0 else 0.0,
-            "avg_win_r": round(float(r[r > 0].mean()), 3) if (r > 0).any() else 0.0,
-            "avg_loss_r": round(float(r[r <= 0].mean()), 3) if (r <= 0).any() else 0.0,
-            "longest_losing_streak": int(streak), "equity": curve}
+
+    # Extended institutional metrics: CAGR, Calmar, exposure %, MAE/MFE, yearly stats, optional MTM
+    return_pct_val = round(float(r.sum() * risk * 100), 2)
+    t_min = min(t["t"] for t in trades)
+    x_max = max(t["x"] for t in trades)
+    span_ns = (int(ctx.t[-1]) - int(ctx.t[0])) if (ctx is not None and ctx.n > 1) else max(1, x_max - t_min)
+    span_days = max(1.0, span_ns / (86_400.0 * 1e9))
+    tot_frac = float(r.sum() * risk)
+    if span_days >= 7.0:
+        if 1.0 + tot_frac > 0:
+            cagr_pct = ((1.0 + tot_frac) ** (365.25 / span_days) - 1.0) * 100.0
+        else:
+            cagr_pct = -100.0
+    else:
+        cagr_pct = 0.0
+
+    # Time-in-market via merged holding intervals
+    intervals = sorted((int(t["t"]), int(t["x"])) for t in trades)
+    active_ns = 0
+    cur_s, cur_e = intervals[0]
+    for s0, e0 in intervals[1:]:
+        if s0 <= cur_e:
+            cur_e = max(cur_e, e0)
+        else:
+            active_ns += max(0, cur_e - cur_s); cur_s, cur_e = s0, e0
+    active_ns += max(0, cur_e - cur_s)
+    exposure_pct = min(100.0, (active_ns / max(1, span_ns)) * 100.0)
+
+    # Yearly breakdown
+    yearly = {}
+    years = pd.to_datetime([t["x"] for t in trades], unit="ns", utc=True).year
+    for y in sorted(set(int(yy) for yy in years)):
+        yt = [t for t, yy in zip(trades, years) if int(yy) == y]
+        yr = np.array([t["r"] for t in yt])
+        yearly[str(y)] = {
+            "trades": len(yt),
+            "win_rate": round(float((yr > 0).mean() * 100), 2),
+            "total_r": round(float(yr.sum()), 3),
+            "return_pct": round(float(yr.sum() * risk * 100), 2),
+        }
+
+    mtm = _compute_mtm_stats(trades, ctx, risk) if ctx is not None else None
+    eff_dd_pct = (mtm["mtm_max_dd_pct"] if mtm and mtm["mtm_max_dd_pct"] > 0 else (dd_r * risk * 100))
+    calmar = (cagr_pct / eff_dd_pct) if eff_dd_pct > 0 else 0.0
+
+    out = {"trades": n, "win_rate": round(float((r > 0).mean() * 100), 2), "expectancy_r": round(float(r.mean()), 4),
+           "expectancy_gross_r": round(float(rg.mean()), 4), "avg_cost_r": round(float(np.mean([t["c"] for t in trades])), 4),
+           "total_r": round(float(r.sum()), 3), "profit_factor": round(float(gp / gl), 3) if gl > 0 else 999.0,
+           "return_pct": return_pct_val, "max_dd_r": round(dd_r, 3),
+           "max_dd_pct": round(dd_r * risk * 100, 2), "sharpe": round(sharpe, 2),
+           "t_stat": round(float(r.mean() / (sd / np.sqrt(n))), 2) if sd > 0 else 0.0,
+           "avg_win_r": round(float(r[r > 0].mean()), 3) if (r > 0).any() else 0.0,
+           "avg_loss_r": round(float(r[r <= 0].mean()), 3) if (r <= 0).any() else 0.0,
+           "longest_losing_streak": int(streak), "equity": curve,
+           "cagr_pct": round(float(cagr_pct), 2),
+           "calmar": round(float(calmar), 2),
+           "sortino": round(float(sortino), 2),
+           "exposure_pct": round(float(exposure_pct), 2),
+           "avg_bars_held": round(float(np.mean([t.get("bars", 0) for t in trades])), 2),
+           "avg_mae_r": round(float(np.mean([t.get("mae_r", 0.0) for t in trades])), 4),
+           "avg_mfe_r": round(float(np.mean([t.get("mfe_r", 0.0) for t in trades])), 4),
+           "mtm_max_dd_r": mtm["mtm_max_dd_r"] if mtm else None,
+           "mtm_max_dd_pct": mtm["mtm_max_dd_pct"] if mtm else None,
+           "mtm_sharpe": mtm["mtm_sharpe"] if mtm else None,
+           "yearly_breakdown": yearly}
+    return out

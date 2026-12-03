@@ -89,7 +89,8 @@ def _base(ctx, specs):
 
 # ══ Phase 3 · Walk-forward (true IS-optimise / OOS-test) ═════════════════════
 def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: None,
-            clip_is_exits: bool = None, purge_bars: int = None, embargo_bars: int = None):
+            clip_is_exits: bool = None, purge_bars: int = None, embargo_bars: int = None,
+            trial_hook=None):
     G = S.WFO; day = 86_400 * 10**9
     eff_clip = bool(G.get("CLIP_IS_EXITS", False) if clip_is_exits is None else clip_is_exits)
     eff_purge = int(G.get("PURGE_BARS", 0) if purge_bars is None else purge_bars)
@@ -125,6 +126,11 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
         best, best_score, best_is = None, -1e9, None
         for tr in trials:
             res = ctx.run(tr, start=a, end=is_end, exit_end=is_exit_end); m = summarize(res["trades"], curve_points=2)
+            if trial_hook:
+                try:
+                    trial_hook(window=wi + 1, split="is", params=tr, metrics=m, trades=res["trades"])
+                except Exception:
+                    pass
             score = m["expectancy_r"] * np.sqrt(min(m["trades"], 100)) if m["trades"] >= G["MIN_IS_TRADES"] else -1e9
             if score > best_score: best, best_score, best_is = tr, score, m
         if best is None: best, best_is = trials[0], summarize([])
