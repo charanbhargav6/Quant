@@ -14,6 +14,7 @@ Shipped:
   vol_breakout   parameterized twin of engines.volatility_breakout_engine (verified equal at defaults)
   hybrid / structure / orderflow   thin wrappers over strategy_adapters.* (no exposed params)
 """
+from typing import Optional
 import json
 from dataclasses import dataclass, field
 import numpy as np
@@ -40,10 +41,45 @@ class Signals:
     conf: np.ndarray
     grade: np.ndarray                # rank 3/2/1, 0 = ungraded/B
     risk_dist: np.ndarray            # price units, NaN => engine uses ATR*sl_mult
+    # Optional strategy-driven execution fields (backtest_only until live engine parity is added)
+    exit_signal: Optional[np.ndarray] = None      # +1 close longs, -1 close shorts, 2 close all at next bar open
+    tp_dist: Optional[np.ndarray] = None          # price units, finite >0 overrides partial ladder with direct TP target
+    trail_atr_mult: Optional[np.ndarray] = None   # Chandelier/ATR trailing multiple (ratcheted on completed bars)
+    max_hold_bars: Optional[np.ndarray] = None    # per-signal bar timeout override
+    eod_flatten: Optional[np.ndarray] = None      # non-zero = flatten open trade at day/session boundary
+    order_type: Optional[np.ndarray] = None       # 0=market(O[e]), 1=limit, 2=stop
+    limit_price: Optional[np.ndarray] = None      # pending trigger price when order_type in (1, 2)
+    size_mult: Optional[np.ndarray] = None        # relative risk multiplier (NaN/None => 1.0)
 
     @staticmethod
     def empty(n):
         return Signals(np.zeros(n, np.int8), np.zeros(n), np.zeros(n, np.int8), np.full(n, np.nan))
+
+OPTIONAL_SIGNAL_FIELDS = (
+    "risk_dist", "exit_signal", "tp_dist", "trail_atr_mult",
+    "max_hold_bars", "eod_flatten", "order_type", "limit_price", "size_mult",
+)
+
+def has_custom_execution_fields(sig: "Signals") -> list[str]:
+    """Return list of backtest-only advanced execution fields actively populated on Signals."""
+    used = []
+    if sig.exit_signal is not None and np.any(sig.exit_signal != 0):
+        used.append("exit_signal")
+    if sig.tp_dist is not None and np.any(np.isfinite(sig.tp_dist) & (sig.tp_dist > 0)):
+        used.append("tp_dist")
+    if sig.trail_atr_mult is not None and np.any(np.isfinite(sig.trail_atr_mult) & (sig.trail_atr_mult > 0)):
+        used.append("trail_atr_mult")
+    if sig.max_hold_bars is not None and np.any(np.isfinite(sig.max_hold_bars) & (sig.max_hold_bars > 0)):
+        used.append("max_hold_bars")
+    if sig.eod_flatten is not None and np.any(sig.eod_flatten != 0):
+        used.append("eod_flatten")
+    if sig.order_type is not None and np.any(sig.order_type != 0):
+        used.append("pending_order_type")
+    if sig.limit_price is not None and np.any(np.isfinite(sig.limit_price)):
+        used.append("limit_price")
+    if sig.size_mult is not None and np.any(np.isfinite(sig.size_mult) & (np.abs(sig.size_mult - 1.0) > 1e-6)):
+        used.append("size_mult")
+    return used
 
 class StrategyNotBacktestable(ValueError): ...
 
@@ -51,6 +87,9 @@ class Strategy:
     key = "base"; label = "base"; PARAMS: tuple = ()
     # "legacy" keeps MTF/Bias/conf/grade gates; "agnostic" disables legacy gates unless opted in
     GATE_POLICY: str = "legacy"
+    ALLOW_REVERSAL: bool = False
+    EOD_FLATTEN: bool = False
+    PENDING_TTL_BARS: int = 10
     def __init__(self, params=None, **meta):
         self.params = {p.name: p.default for p in self.PARAMS}
         self.params.update(params or {})
@@ -379,8 +418,24 @@ def list_backtestable():
     return out
 
 # ═════════════════════════════════════════════════════════════════════════════
+def _norm_val(arr, j):
+    if arr is None or j >= len(arr):
+        return None
+    v = float(arr[j])
+    return None if np.isnan(v) else round(v, 8)
+
+def _sig_tuple(sig: Signals, j: int) -> tuple:
+    base = [
+        int(sig.direction[j]),
+        round(float(sig.conf[j]), 4),
+        int(sig.grade[j]),
+    ]
+    for fn in OPTIONAL_SIGNAL_FIELDS:
+        base.append(_norm_val(getattr(sig, fn, None), j))
+    return tuple(base)
+
 def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, bar_minutes: int = None):
-    """Look-ahead guard: signal at bar j computed from df[:j+1] must equal the one computed from the full df."""
+    """Look-ahead guard: ALL signal fields (entry, exit, TP, trailing, limits, sizes) at bar j on df[:j+1] must equal full df."""
     n = len(df); rng = np.random.default_rng(seed)
     base_warm = S.scale_bars_from_15m(260, bar_minutes, min_bars=15) if bar_minutes else 260
     lo = min(base_warm, max(5, n // 3))
@@ -389,11 +444,12 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     full = strategy.generate(df); bad = []
     for j in idx:
         part = strategy.generate(df.iloc[: j + 1].reset_index(drop=True))
-        rd_f = float(full.risk_dist[j]) if len(full.risk_dist) > j else np.nan
-        rd_p = float(part.risk_dist[j]) if len(part.risk_dist) > j else np.nan
-        rd_f_cmp = None if np.isnan(rd_f) else round(rd_f, 8)
-        rd_p_cmp = None if np.isnan(rd_p) else round(rd_p, 8)
-        a = (int(full.direction[j]), round(float(full.conf[j]), 4), int(full.grade[j]), rd_f_cmp)
-        b = (int(part.direction[j]), round(float(part.conf[j]), 4), int(part.grade[j]), rd_p_cmp)
-        if a != b: bad.append({"bar": int(j), "full": a, "causal": b})
+        a = _sig_tuple(full, j)
+        b = _sig_tuple(part, j)
+        if a != b:
+            diff_fields = [
+                nm for nm, va, vb in zip(("direction", "conf", "grade") + OPTIONAL_SIGNAL_FIELDS, a, b)
+                if va != vb
+            ]
+            bad.append({"bar": int(j), "fields": diff_fields, "full": a, "causal": b})
     return {"samples": len(idx), "mismatches": len(bad), "details": bad[:5], "ok": not bad}

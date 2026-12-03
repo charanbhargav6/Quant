@@ -156,15 +156,16 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         except Exception:
             sym_keys = []
         # Also gather all instruments declared in strategy registry
-        from core.strategy_registry import STRATEGY_DEFS
+        from core.strategy_registry import list_strategies
         reg_instruments = []
-        for s in STRATEGY_DEFS:
+        for s in list_strategies():
             reg_instruments.extend(s.get("instruments") or [])
         all_symbols = sorted(set(sym_keys + reg_instruments))
         return jsonify({"strategies": strat_mod.list_backtestable(), "cache": _cache_coverage(),
                         "all_symbols": all_symbols,
                         "defaults": {"days": S.DEFAULT_DAYS, "min_days": S.MIN_DAYS, "max_days": S.MAX_DAYS, "bar_minutes": S.BAR_MINUTES,
-                                     "max_open_trades": S.MAX_OPEN_TRADES, "risk_per_trade": S.RISK_PER_TRADE, "min_trades": S.MIN_TRADES},
+                                     "max_open_trades": S.MAX_OPEN_TRADES, "risk_per_trade": S.RISK_PER_TRADE, "min_trades": S.MIN_TRADES,
+                                     "slippage_frac": S.SLIPPAGE_SPREAD_FRAC, "commission_per_lot": S.COMMISSION_PER_LOT_RT},
                         "gates": {"monte_carlo": S.MC, "wfo": S.WFO, "sensitivity": {k: v for k, v in S.SENS.items() if k != "SEED"}}})
 
     @app.route("/api/backtests", methods=["GET"])
@@ -271,11 +272,16 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         j = store.get_job(job_id)
         if not j: return jsonify({"error": "not found"}), 404
         if j.get("verdict") != "ROBUST": return jsonify({"error": "Only ROBUST backtests can suggest a symbol promotion"}), 422
+        _sum = j.get("summary") or {}
+        _prov = j.get("provenance") or {}
+        if _sum.get("backtest_only") or _prov.get("backtest_only") or (_sum.get("live_parity") is False) or (_prov.get("live_parity") is False):
+            feats = _sum.get("unsupported_live_features") or _prov.get("unsupported_live_features") or ["non-legacy execution"]
+            return jsonify({"error": f"Backtest-only strategy (live_parity=False: {', '.join(feats)}) cannot be promoted to live without live engine support."}), 422
         sym = j.get("symbol", "")
         ref = j.get("strategy_ref", "")
         if not sym or not ref: return jsonify({"error": "missing symbol or strategy_ref"}), 400
-        from core.strategy_registry import STRATEGY_DEFS
-        s = next((x for x in STRATEGY_DEFS if x["id"] == ref), None)
+        from core.strategy_registry import get_strategy
+        s = get_strategy(ref)
         if not s: return jsonify({"error": f"Strategy {ref} not found in registry"}), 404
         already = sym in (s.get("instruments") or [])
         if already: return jsonify({"ok": True, "already_present": True, "instruments": s.get("instruments")}), 200

@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 from . import settings as S
 from .gates import get_struct_dir as _get_struct_dir, in_kill_zone as _in_kill_zone
-from .strategies import Strategy, Signals
+from .strategies import Strategy, Signals, has_custom_execution_fields
 
 try:
     from config.config import PARTIAL_BOOKING, get_asset_params, get_effective_min_confidence
@@ -55,6 +55,41 @@ class SimConfig:
     gap_fills: bool = True
     allow_session_gaps: bool = S.ALLOW_SESSION_GAPS
     gate_policy: str = "legacy"
+    reverse_on_signal: bool = False
+    eod_flatten: bool = False
+    pending_ttl_bars: int = 10
+    ask_short_triggers: bool = S.ASK_SHORT_TRIGGERS
+    use_exit_spread: bool = S.USE_EXIT_SPREAD
+    use_spread_max: bool = False
+    swap_long_per_day_r: float = S.SWAP_LONG_R_DAY
+    swap_short_per_day_r: float = S.SWAP_SHORT_R_DAY
+    triple_wednesday_swap: bool = S.TRIPLE_WED_SWAP
+
+def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig) -> tuple[bool, list[str]]:
+    """
+    Determine whether this backtest run uses ONLY execution capabilities mirrored
+    in the live trading engine, or must be marked backtest_only (deployable=False).
+    """
+    reasons = has_custom_execution_fields(sig)
+    if getattr(strategy, "ALLOW_REVERSAL", False) or cfg.reverse_on_signal:
+        reasons.append("reverse_on_signal")
+    if getattr(strategy, "EOD_FLATTEN", False) or cfg.eod_flatten:
+        reasons.append("eod_flatten")
+    return (len(reasons) == 0), sorted(set(reasons))
+
+def _count_rollover_days(entry_ns: int, exit_ns: int, triple_wed: bool = True) -> float:
+    """Count UTC midnight rollover events between entry and exit (3x for Wednesday FX rollover)."""
+    if exit_ns <= entry_ns:
+        return 0.0
+    d_start = pd.Timestamp(int(entry_ns), tz="UTC").normalize()
+    d_end = pd.Timestamp(int(exit_ns), tz="UTC").normalize()
+    if d_end <= d_start:
+        return 0.0
+    days = pd.date_range(d_start, d_end - pd.Timedelta(days=1), freq="D", tz="UTC")
+    total = 0.0
+    for dt in days:
+        total += 3.0 if (triple_wed and dt.dayofweek == 2) else 1.0
+    return total
 
 UNIVERSAL = ("sl_mult", "min_confidence", "tp_scale")
 
@@ -124,6 +159,7 @@ class BacktestContext:
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
         self.SP = (d["spread"].to_numpy(float) if "spread" in d else np.zeros(self.n))
+        self.SP_MAX = (d["spread_max"].to_numpy(float) if "spread_max" in d else None)
         self.bar_ns = int(np.median(np.diff(self.t))) if self.n > 2 else int((bar_minutes or S.BAR_MINUTES) * 60 * 10**9)
         self.bar_minutes = int(bar_minutes) if bar_minutes else max(1, int(round(self.bar_ns / 60e9)))
         tr = np.maximum.reduce([self.H - self.L, np.abs(self.H - np.r_[np.nan, self.C[:-1]]),
@@ -147,6 +183,9 @@ class BacktestContext:
             commission_px=0.0,
             slippage_frac=slippage_frac if slippage_frac is not None else S.SLIPPAGE_SPREAD_FRAC,
             gate_policy=gate_policy,
+            reverse_on_signal=bool(getattr(strategy, "ALLOW_REVERSAL", False)),
+            eod_flatten=bool(getattr(strategy, "EOD_FLATTEN", False)),
+            pending_ttl_bars=int(getattr(strategy, "PENDING_TTL_BARS", 10)),
         )
         eff_comm = float(commission_per_lot if commission_per_lot is not None else S.COMMISSION_PER_LOT_RT)
         self.contract_size = float(contract_size) if (contract_size is not None and float(contract_size) > 0) else None
@@ -216,6 +255,251 @@ class BacktestContext:
     def config(self, **over) -> SimConfig:
         return replace(self.base_cfg, **{k: v for k, v in over.items() if v is not None})
 
+    def _passes_signal_gates(self, sig: Signals, cfg: SimConfig, j: int, e: int, d: int, skipped: dict) -> bool:
+        dt_ns = self.t[e] - self.t[j]
+        if dt_ns > 2 * self.bar_ns:
+            is_weekend_gap = False
+            if cfg.allow_session_gaps:
+                ts_j = pd.Timestamp(int(self.t[j]), tz="UTC")
+                ts_e = pd.Timestamp(int(self.t[e]), tz="UTC")
+                if self.bar_ns >= 86_400 * 10**9:
+                    is_weekend_gap = dt_ns <= 4 * 86_400 * 10**9
+                elif ts_j.dayofweek == 4 and ts_e.dayofweek in (6, 0) and dt_ns <= 60 * 3_600 * 10**9:
+                    is_weekend_gap = True
+            if not is_weekend_gap:
+                skipped["data_gap"] += 1
+                return False
+        T = self.t[j] + self.bar_ns
+        if cfg.enforce_kill_zones and not self.kz_ok(j): skipped["kill_zone"] += 1; return False
+        if cfg.use_mtf and not self.mtf_ok(d, T): skipped["mtf"] += 1; return False
+        if cfg.use_bias and not self.bias_ok(d, T): skipped["bias"] += 1; return False
+        if sig.conf[j] < cfg.min_confidence: skipped["confidence"] += 1; return False
+        if sig.grade[j] < cfg.min_grade_rank: skipped["grade"] += 1; return False
+        return True
+
+    def _run_general(self, sig: Signals, cfg: SimConfig, start: int, end: int, max_exit_bar: int,
+                     stages: list, skipped: dict, on_progress=None, cancel=None):
+        """
+        Event-stepped conservative bar simulator supporting:
+        - Strategy-defined exits (exit_signal), tp_dist, Chandelier/ATR trailing stops, EOD flatten, time stops
+        - Pending limit/stop entries with TTL expiry, signal reversal, pyramiding up to max_open, size_mult
+        - Asymmetric BID/ASK short triggers & exit-bar spread + rollover swap fees
+        Conservative ambiguity rule: Stop Loss is ALWAYS evaluated BEFORE Take Profit on every bar,
+        including the entry fill bar for pending limit/stop orders and EOD/timeout exit bars.
+        """
+        sp_arr = self.SP_MAX if (cfg.use_spread_max and self.SP_MAX is not None) else self.SP
+        trades, open_pos, pending = [], [], []
+        day_id = (self.t // (86_400 * 10**9)).astype(np.int64)
+        ask_exit_mode = bool(cfg.ask_short_triggers or cfg.use_exit_spread)
+
+        def _close_pos(pos, exit_bar: int, raw_exit_px: float, outcome: str, final_slice: float = None):
+            rem = pos["rem"]
+            fill_px = float(raw_exit_px)
+            add_r = rem * (pos["d"] * (fill_px - pos["entry"]) / pos["r"])
+            realized_gross = pos["realized"] + add_r
+            fill_weighted = pos["fill_w"] + rem * fill_px
+            # Compute cost in price units without double-counting Ask spread
+            eb = pos["e"]
+            if cfg.apply_costs:
+                if ask_exit_mode:
+                    # Entry spread already paid in entry Ask for longs; exit Ask paid in raw_exit_px for shorts
+                    slip_px = 0.5 * cfg.slippage_frac * (sp_arr[eb] + sp_arr[exit_bar])
+                    frict_base = slip_px + cfg.commission_px
+                    # If not ask_short_triggers, short raw_exit_px is Bid so charge exit spread explicitly
+                    if pos["d"] < 0 and not cfg.ask_short_triggers and cfg.use_exit_spread:
+                        frict_base += sp_arr[exit_bar]
+                    if pos["d"] > 0 and not cfg.use_exit_spread and cfg.ask_short_triggers:
+                        pass
+                else:
+                    frict_base = sp_arr[eb] * (1.0 + cfg.slippage_frac) + cfg.commission_px
+            else:
+                frict_base = 0.0
+            swap_days = _count_rollover_days(self.t[eb], self.t[exit_bar], cfg.triple_wednesday_swap)
+            swap_r = swap_days * (cfg.swap_long_per_day_r if pos["d"] > 0 else cfg.swap_short_per_day_r)
+            cost_r = cfg.cost_mult * (frict_base / pos["r"]) + swap_r
+            sm = pos["size_mult"]
+            net_r = (realized_gross - cost_r) * sm
+            lots = round(float((self.deposit * cfg.risk_per_trade * sm) / (pos["r"] * self.contract_size)), 4) if self.contract_size else None
+            trades.append({
+                "i": int(pos["j"]), "e": int(eb), "xb": int(exit_bar),
+                "t": int(self.t[eb]), "x": int(self.t[exit_bar]),
+                "d": int(pos["d"]), "r": round(net_r, 4), "rg": round(realized_gross * sm, 4),
+                "c": round(cost_r * sm, 4), "o": outcome,
+                "cf": float(sig.conf[pos["j"]]), "g": int(sig.grade[pos["j"]]),
+                "rg_": int(self.regime[pos["j"]]), "bars": int(exit_bar - eb + 1),
+                "ep": round(float(pos["entry"]), 6), "xp": round(float(fill_weighted), 6),
+                "sl": round(float(pos["entry"] - pos["d"] * pos["r"]), 6),
+                "sl_dist": round(float(pos["r"]), 6),
+                "mae_r": round(float(pos["mae"]), 4), "mfe_r": round(float(pos["mfe"]), 4),
+                "size": lots, "size_mult": round(float(sm), 4), "sym": self.symbol,
+            })
+
+        def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, frict0_r: float):
+            tp_d = float(sig.tp_dist[j]) if (sig.tp_dist is not None and np.isfinite(sig.tp_dist[j]) and sig.tp_dist[j] > 0) else None
+            tr_m = float(sig.trail_atr_mult[j]) if (sig.trail_atr_mult is not None and np.isfinite(sig.trail_atr_mult[j]) and sig.trail_atr_mult[j] > 0) else 0.0
+            mh = int(sig.max_hold_bars[j]) if (sig.max_hold_bars is not None and np.isfinite(sig.max_hold_bars[j]) and sig.max_hold_bars[j] > 0) else cfg.lookahead
+            eod = bool(cfg.eod_flatten or (sig.eod_flatten is not None and sig.eod_flatten[j] != 0))
+            sm = float(sig.size_mult[j]) if (sig.size_mult is not None and np.isfinite(sig.size_mult[j]) and sig.size_mult[j] > 0) else 1.0
+            return {
+                "j": j, "e": e, "d": d, "entry": float(entry_px), "r": float(r),
+                "rem": 1.0, "realized": 0.0, "fill_w": 0.0, "sl_r": -1.0,
+                "trail_px": float(entry_px - d * r) if tr_m > 0 else None,
+                "trail_mult": tr_m, "tp_px": float(entry_px + d * tp_d) if tp_d is not None else None,
+                "trig": [False] * len(stages), "max_hold": mh, "eod": eod, "size_mult": sm,
+                "mae": 0.0, "mfe": 0.0, "just_filled": False,
+            }
+
+        b0 = max(start + 1, 2)
+        total = max(1, max_exit_bar - b0)
+        for step_idx, b in enumerate(range(b0, max_exit_bar)):
+            if cancel and step_idx % 200 == 0:
+                cancel()
+            j = b - 1
+
+            # 1) Causal strategy exit_signal from completed bar j executed at bar b open
+            if sig.exit_signal is not None and sig.exit_signal[j] != 0 and open_pos:
+                es = int(sig.exit_signal[j])
+                stay = []
+                for pos in open_pos:
+                    if es == 2 or es == pos["d"]:
+                        ask_o = sp_arr[b] if (pos["d"] < 0 and cfg.ask_short_triggers) else 0.0
+                        _close_pos(pos, b, self.O[b] + ask_o, "signal_exit")
+                    else:
+                        stay.append(pos)
+                open_pos = stay
+
+            # 2) New signal generated on completed bar j (< end) -> market at O[b] or pending order
+            if j < end and sig.direction[j] != 0:
+                d_sig = int(sig.direction[j])
+                if self._passes_signal_gates(sig, cfg, j, b, d_sig, skipped):
+                    if cfg.reverse_on_signal and open_pos:
+                        stay = []
+                        for pos in open_pos:
+                            if pos["d"] == -d_sig:
+                                ask_o = sp_arr[b] if (pos["d"] < 0 and cfg.ask_short_triggers) else 0.0
+                                _close_pos(pos, b, self.O[b] + ask_o, "reversal")
+                            else:
+                                stay.append(pos)
+                        open_pos = stay
+
+                    rd = sig.risk_dist[j]
+                    r = float(rd) if np.isfinite(rd) else float(self.ATR[j] * cfg.sl_mult)
+                    if not np.isfinite(r) or r <= 0:
+                        skipped["bad_atr"] += 1
+                    else:
+                        frict_est = (sp_arr[b] * (1 + cfg.slippage_frac) + cfg.commission_px) if cfg.apply_costs else 0.0
+                        if frict_est / r > cfg.max_cost_r:
+                            skipped["cost"] += 1
+                        else:
+                            otype = int(sig.order_type[j]) if sig.order_type is not None else 0
+                            lpx = float(sig.limit_price[j]) if (sig.limit_price is not None and np.isfinite(sig.limit_price[j])) else np.nan
+                            if otype in (1, 2) and np.isfinite(lpx):
+                                pending.append({"j": j, "d": d_sig, "otype": otype, "px": lpx, "r": r, "exp": b + cfg.pending_ttl_bars - 1})
+                            else:
+                                if len(open_pos) >= cfg.max_open:
+                                    skipped["position_open"] += 1
+                                else:
+                                    ent = self.O[b] + (sp_arr[b] if (d_sig > 0 and ask_exit_mode) else 0.0)
+                                    open_pos.append(_make_pos(j, b, d_sig, ent, r, frict_est / r))
+
+            # 3) Check pending limit / stop orders on bar b
+            next_pending = []
+            for po in pending:
+                if b > po["exp"]:
+                    continue
+                pd_, ot, px = po["d"], po["otype"], po["px"]
+                filled_px = None
+                ask_b = sp_arr[b] if (pd_ > 0 and ask_exit_mode) else 0.0
+                if ot == 1:  # Limit order
+                    if pd_ > 0 and (self.L[b] + ask_b) <= px:
+                        filled_px = min(self.O[b] + ask_b, px)
+                    elif pd_ < 0 and self.H[b] >= px:
+                        filled_px = max(self.O[b], px)
+                elif ot == 2:  # Stop order
+                    if pd_ > 0 and (self.H[b] + ask_b) >= px:
+                        filled_px = max(self.O[b] + ask_b, px)
+                    elif pd_ < 0 and self.L[b] <= px:
+                        filled_px = min(self.O[b], px)
+                if filled_px is not None:
+                    if len(open_pos) >= cfg.max_open:
+                        skipped["position_open"] += 1
+                    else:
+                        pos_new = _make_pos(po["j"], b, pd_, filled_px, po["r"], 0.0)
+                        pos_new["just_filled"] = True
+                        open_pos.append(pos_new)
+                else:
+                    next_pending.append(po)
+            pending = next_pending
+
+            # 4) Manage open positions across bar b (CONSERVATIVE: STOP BEFORE TARGET)
+            still_open = []
+            is_eod_bar = (b + 1 >= max_exit_bar) or (day_id[b + 1] != day_id[b])
+            for pos in open_pos:
+                d = pos["d"]; r = pos["r"]; ent = pos["entry"]
+                ask_off = sp_arr[b] if (d < 0 and cfg.ask_short_triggers) else 0.0
+                fav_px = self.H[b] if d > 0 else (self.L[b] + ask_off)
+                adv_px = self.L[b] if d > 0 else (self.H[b] + ask_off)
+                pos["mfe"] = max(pos["mfe"], float(d * (fav_px - ent) / r))
+                pos["mae"] = min(pos["mae"], float(d * (adv_px - ent) / r))
+
+                stop_px = ent + d * pos["sl_r"] * r
+                if pos["trail_px"] is not None:
+                    stop_px = max(stop_px, pos["trail_px"]) if d > 0 else min(stop_px, pos["trail_px"])
+
+                stopped = (self.L[b] <= stop_px) if d > 0 else ((self.H[b] + ask_off) >= stop_px)
+                if stopped:
+                    if pos["just_filled"]:
+                        fill_px = stop_px  # intrabar pending fill cannot gap-open through stop before fill
+                    else:
+                        o_eff = self.O[b] + ask_off
+                        gapped = (o_eff <= stop_px) if d > 0 else (o_eff >= stop_px)
+                        fill_px = o_eff if (cfg.gap_fills and gapped) else stop_px
+                    out_lbl = "trailing_sl" if (pos["trail_px"] is not None or pos["sl_r"] > -0.999) else "sl"
+                    _close_pos(pos, b, fill_px, out_lbl)
+                    continue
+
+                if pos["tp_px"] is not None:
+                    tp_hit = (self.H[b] >= pos["tp_px"]) if d > 0 else ((self.L[b] + ask_off) <= pos["tp_px"])
+                    if tp_hit:
+                        _close_pos(pos, b, pos["tp_px"], "tp")
+                        continue
+                else:
+                    for idx_s, (lv, frac, slt) in enumerate(stages):
+                        if pos["trig"][idx_s]: continue
+                        tgt = ent + d * lv * r
+                        hit = (self.H[b] >= tgt) if d > 0 else ((self.L[b] + ask_off) <= tgt)
+                        if hit:
+                            pos["trig"][idx_s] = True
+                            pos["realized"] += frac * lv
+                            pos["rem"] -= frac
+                            pos["fill_w"] += frac * float(tgt)
+                            pos["sl_r"] = slt
+                    if pos["rem"] <= 1e-9:
+                        _close_pos(pos, b, pos["fill_w"], "full_target")
+                        continue
+
+                pos["just_filled"] = False
+                # Causal trailing ratchet at bar b close for bar b+1
+                if pos["trail_mult"] > 0:
+                    cand = (self.C[b] - pos["trail_mult"] * self.ATR[b]) if d > 0 else (self.C[b] + pos["trail_mult"] * self.ATR[b])
+                    pos["trail_px"] = max(pos["trail_px"], cand) if d > 0 else min(pos["trail_px"], cand)
+
+                held = b - pos["e"] + 1
+                if pos["eod"] and is_eod_bar:
+                    _close_pos(pos, b, self.C[b] + ask_off, "eod_flatten")
+                elif held >= pos["max_hold"] or b + 1 >= max_exit_bar:
+                    _close_pos(pos, b, self.C[b] + ask_off, "timeout")
+                else:
+                    still_open.append(pos)
+            open_pos = still_open
+
+            if on_progress and (step_idx % max(1, total // 40) == 0):
+                on_progress(step_idx / total, len(trades), sum(t["r"] for t in trades))
+
+        live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg)
+        return {"trades": trades, "skipped": skipped, "cfg": cfg,
+                "live_parity": live_parity, "unsupported_live_features": unsupported}
+
     # ── the simulation ──────────────────────────────────────────────────────
     def run(self, params=None, start=0, end=None, exit_end=None, on_progress=None, cancel=None, **over):
         params = params or {}
@@ -224,34 +508,27 @@ class BacktestContext:
         end = self.n - 6 if end is None else min(end, self.n - 6)
         max_exit_bar = self.n if exit_end is None else min(int(exit_end), self.n)
         stages = [(lv * cfg.tp_scale, fr, s * cfg.tp_scale) for lv, fr, s in self.stages] if cfg.tp_scale != 1.0 else self.stages
+        skipped = dict(kill_zone=0, mtf=0, bias=0, confidence=0, grade=0, position_open=0, cost=0, data_gap=0, bad_atr=0)
+
+        live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg)
+        need_general = (
+            (not live_parity)
+            or cfg.ask_short_triggers or cfg.use_exit_spread or cfg.use_spread_max
+            or cfg.swap_long_per_day_r != 0.0 or cfg.swap_short_per_day_r != 0.0
+        )
+        if need_general:
+            return self._run_general(sig, cfg, start, end, max_exit_bar, stages, skipped, on_progress, cancel)
+
         idxs = np.flatnonzero(sig.direction != 0); idxs = idxs[(idxs >= max(start, 1)) & (idxs < end)]
         trades, open_exits = [], []
-        skipped = dict(kill_zone=0, mtf=0, bias=0, confidence=0, grade=0, position_open=0, cost=0, data_gap=0, bad_atr=0)
         total = max(1, len(idxs)); cum = 0.0
         for q, j in enumerate(idxs):
             if cancel and q % 200 == 0: cancel()
             d = int(sig.direction[j]); e = j + 1
             if e >= max_exit_bar:
                 continue
-            T = self.t[j] + self.bar_ns
-            dt_ns = self.t[e] - self.t[j]
-            if dt_ns > 2 * self.bar_ns:
-                is_weekend_gap = False
-                if cfg.allow_session_gaps:
-                    # Expected FX/metals weekend closure (Fri -> Sun/Mon, <= 60h) or daily/weekly calendar closure
-                    ts_j = pd.Timestamp(int(self.t[j]), tz="UTC")
-                    ts_e = pd.Timestamp(int(self.t[e]), tz="UTC")
-                    if self.bar_ns >= 86_400 * 10**9:
-                        is_weekend_gap = dt_ns <= 4 * 86_400 * 10**9
-                    elif ts_j.dayofweek == 4 and ts_e.dayofweek in (6, 0) and dt_ns <= 60 * 3_600 * 10**9:
-                        is_weekend_gap = True
-                if not is_weekend_gap:
-                    skipped["data_gap"] += 1; continue
-            if cfg.enforce_kill_zones and not self.kz_ok(j): skipped["kill_zone"] += 1; continue
-            if cfg.use_mtf and not self.mtf_ok(d, T): skipped["mtf"] += 1; continue
-            if cfg.use_bias and not self.bias_ok(d, T): skipped["bias"] += 1; continue
-            if sig.conf[j] < cfg.min_confidence: skipped["confidence"] += 1; continue
-            if sig.grade[j] < cfg.min_grade_rank: skipped["grade"] += 1; continue
+            if not self._passes_signal_gates(sig, cfg, j, e, d, skipped):
+                continue
             open_exits = [x for x in open_exits if x >= e]
             if len(open_exits) >= cfg.max_open: skipped["position_open"] += 1; continue
             rd = sig.risk_dist[j]
@@ -283,7 +560,8 @@ class BacktestContext:
             })
             if on_progress and (q % max(1, total // 40) == 0):
                 on_progress(q / total, len(trades), cum)
-        return {"trades": trades, "skipped": skipped, "cfg": cfg}
+        return {"trades": trades, "skipped": skipped, "cfg": cfg,
+                "live_parity": live_parity, "unsupported_live_features": unsupported}
 
 # ── metrics ──────────────────────────────────────────────────────────────────
 def _iso(ns): return pd.Timestamp(int(ns), tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -207,8 +207,13 @@ def run_job(jid):
         cancel(); st.phase_start("backtest", f"{len(bars):,} bars · real spread costs")
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
         res = ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"], ctx=ctx)
+        _live_parity = bool(res.get("live_parity", True))
+        _unsupported_live = list(res.get("unsupported_live_features", []))
         m["deposit"] = _deposit
         m["leverage"] = _leverage
+        m["live_parity"] = _live_parity
+        m["backtest_only"] = not _live_parity
+        m["unsupported_live_features"] = _unsupported_live
         m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
         m["ending_balance_usd"] = round(_deposit + m["net_profit_usd"], 2)
 
@@ -223,6 +228,8 @@ def run_job(jid):
             "bar_minutes": bar_minutes, "code_hash": _code_hash, "data_hash": _data_hash,
             "settings_hash": _settings_hash, "settings": _settings_snap,
             "resolved_strategy_params": dict(strat.params), "gate_policy": getattr(strat, "GATE_POLICY", "legacy"),
+            "live_parity": _live_parity, "backtest_only": not _live_parity,
+            "deployable": _live_parity, "unsupported_live_features": _unsupported_live,
             "contract_size": ctx.contract_size, "deposit": _deposit, "leverage": _leverage,
         }
         jdir = store.job_dir(jid)
@@ -320,7 +327,9 @@ def run_job(jid):
                               "is_oos": is_oos, "deposit": _deposit, "leverage": _leverage,
                               "mt5_trigger": mt5_trigger_result, "replay_export": replay_export_result})
         summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r", "expectancy_gross_r",
-                                     "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r")}
+                                     "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
+                                     "live_parity", "backtest_only", "unsupported_live_features") if k in m}
+        summary["deployable"] = _live_parity
         summary.update(period_first=q["first"][:10], period_last=q["last"][:10], volume_kind=q["volume_kind"])
         diag = _diagnostics(ctx, res, m)
 

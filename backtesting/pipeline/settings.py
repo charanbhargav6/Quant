@@ -46,6 +46,11 @@ USE_MTF_GATE       = True
 USE_BIAS_GATE      = True
 ALLOW_SESSION_GAPS = _b("ALLOW_SESSION_GAPS", False)   # opt-in: treat Fri->Sun FX closures as valid entry gaps
 SCALE_WINDOWS_BY_TF = _b("SCALE_WINDOWS_BY_TF", True)
+ASK_SHORT_TRIGGERS = _b("ASK_SHORT_TRIGGERS", False)   # opt-in: shift short stop/TP triggers by spread on BID bars
+USE_EXIT_SPREAD    = _b("USE_EXIT_SPREAD", False)      # opt-in: evaluate exit spread at exit bar + asymmetric entry/exit spread
+SWAP_LONG_R_DAY    = _f("SWAP_LONG_R_DAY", 0.0)        # overnight swap cost in R per calendar day (long)
+SWAP_SHORT_R_DAY   = _f("SWAP_SHORT_R_DAY", 0.0)       # overnight swap cost in R per calendar day (short)
+TRIPLE_WED_SWAP    = _b("TRIPLE_WED_SWAP", True)       # 3x rollover swap on Wednesday night FX rollovers
 
 def scale_bars_from_15m(bars_15m: int, bar_minutes: int = None, min_bars: int = 1) -> int:
     """Scale a 15m bar window proportionally to target timeframe while keeping 15m exact."""
