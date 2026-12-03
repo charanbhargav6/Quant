@@ -100,6 +100,11 @@ class Strategy:
         return next(p for p in self.PARAMS if p.name == name)
     def generate(self, df) -> Signals:
         raise NotImplementedError
+    def generate_with_context(self, df, data_ctx: dict) -> Signals:
+        """Optional context-aware hook receiving {'htf': ..., 'aux': ...}. Defaults to generate(df)."""
+        return self.generate(df)
+    def uses_context(self) -> bool:
+        return type(self).generate_with_context is not Strategy.generate_with_context
 
 _REG = {}
 def register_strategy(cls):
@@ -434,16 +439,33 @@ def _sig_tuple(sig: Signals, j: int) -> tuple:
         base.append(_norm_val(getattr(sig, fn, None), j))
     return tuple(base)
 
-def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, bar_minutes: int = None):
-    """Look-ahead guard: ALL signal fields (entry, exit, TP, trailing, limits, sizes) at bar j on df[:j+1] must equal full df."""
+def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, bar_minutes: int = None,
+                    aux_data: dict = None):
+    """Look-ahead guard: ALL signal fields at bar j computed from df[:j+1] (and causal aux_data<=t[j]) must equal full df."""
     n = len(df); rng = np.random.default_rng(seed)
     base_warm = S.scale_bars_from_15m(260, bar_minutes, min_bars=15) if bar_minutes else 260
     lo = min(base_warm, max(5, n // 3))
     hi = max(lo + 1, n - 2)
     idx = sorted(set(rng.integers(lo, hi, n_samples).tolist()))
-    full = strategy.generate(df); bad = []
+    uses_ctx = strategy.uses_context()
+    full_ctx = {"aux": aux_data or {}, "symbol": strategy.meta.get("symbol")}
+    full = strategy.generate_with_context(df, full_ctx) if uses_ctx else strategy.generate(df)
+    bad = []
+    times = pd.to_datetime(df["time"], utc=True) if (aux_data and "time" in df.columns) else None
     for j in idx:
-        part = strategy.generate(df.iloc[: j + 1].reset_index(drop=True))
+        df_slice = df.iloc[: j + 1].reset_index(drop=True)
+        if uses_ctx:
+            if times is not None and aux_data:
+                cutoff = times.iloc[j]
+                aux_slice = {
+                    k: v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True)
+                    for k, v in aux_data.items()
+                }
+            else:
+                aux_slice = aux_data or {}
+            part = strategy.generate_with_context(df_slice, {"aux": aux_slice, "symbol": strategy.meta.get("symbol")})
+        else:
+            part = strategy.generate(df_slice)
         a = _sig_tuple(full, j)
         b = _sig_tuple(part, j)
         if a != b:

@@ -64,8 +64,12 @@ class SimConfig:
     swap_long_per_day_r: float = S.SWAP_LONG_R_DAY
     swap_short_per_day_r: float = S.SWAP_SHORT_R_DAY
     triple_wednesday_swap: bool = S.TRIPLE_WED_SWAP
+    sizing_mode: str = "additive_r"       # "additive_r" (default/legacy) or "compounding"
+    volume_min: float = 0.01
+    volume_step: float = 0.01
+    volume_max: float = 100.0
 
-def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig) -> tuple[bool, list[str]]:
+def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_data: dict = None) -> tuple[bool, list[str]]:
     """
     Determine whether this backtest run uses ONLY execution capabilities mirrored
     in the live trading engine, or must be marked backtest_only (deployable=False).
@@ -75,6 +79,10 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig) -> tupl
         reasons.append("reverse_on_signal")
     if getattr(strategy, "EOD_FLATTEN", False) or cfg.eod_flatten:
         reasons.append("eod_flatten")
+    if getattr(cfg, "sizing_mode", "additive_r") != "additive_r":
+        reasons.append(f"sizing_mode:{cfg.sizing_mode}")
+    if strategy.uses_context() or aux_data:
+        reasons.append("multi_asset_context")
     return (len(reasons) == 0), sorted(set(reasons))
 
 def _count_rollover_days(entry_ns: int, exit_ns: int, triple_wed: bool = True) -> float:
@@ -151,11 +159,12 @@ class BacktestContext:
     def __init__(self, df: pd.DataFrame, symbol: str, strategy: Strategy, contract_size=None,
                  deposit: float = None, leverage: int = None,
                  commission_per_lot: float = None, slippage_frac: float = None,
-                 bar_minutes: int = None, d1_mode: str = None):
+                 bar_minutes: int = None, d1_mode: str = None, aux_data: dict = None):
         self.df = df.reset_index(drop=True); self.symbol = symbol; self.strategy = strategy
         self.deposit = float(deposit) if deposit is not None else 10000.0
         self.leverage = int(leverage) if leverage is not None else 100
         self.d1_mode = d1_mode or S.D1_ROLLOVER_MODE
+        self.aux_data = dict(aux_data) if aux_data else None
         d = self.df; self.n = len(d)
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
@@ -258,7 +267,12 @@ class BacktestContext:
         key = tuple(sorted((k, v) for k, v in params.items() if k not in UNIVERSAL))
         if key not in self._sig_cache:
             if len(self._sig_cache) > 400: self._sig_cache.clear()
-            self._sig_cache[key] = self.strategy.with_params(**dict(key)).generate(self.df)
+            st_inst = self.strategy.with_params(**dict(key))
+            if st_inst.uses_context():
+                d_ctx = {"aux": self.aux_data or {}, "htf": self.htf, "symbol": self.symbol}
+                self._sig_cache[key] = st_inst.generate_with_context(self.df, d_ctx)
+            else:
+                self._sig_cache[key] = st_inst.generate(self.df)
         return self._sig_cache[key]
 
     def config(self, **over) -> SimConfig:
@@ -300,8 +314,37 @@ class BacktestContext:
         trades, open_pos, pending = [], [], []
         day_id = (self.t // (86_400 * 10**9)).astype(np.int64)
         ask_exit_mode = bool(cfg.ask_short_triggers or cfg.use_exit_spread)
+        is_compound = (cfg.sizing_mode == "compounding")
+        if is_compound and self.contract_size is None:
+            raise ValueError(
+                f"contract_size is required for compounding/margin sizing on {self.symbol}; refusing to guess default."
+            )
+        equity = float(self.deposit)
+
+        def _used_margin():
+            if not is_compound or not self.contract_size:
+                return 0.0
+            return sum(p["lots"] * p["entry"] * self.contract_size / max(1, self.leverage) for p in open_pos)
+
+        def _alloc_lots(entry_px: float, r: float, sm: float):
+            if not is_compound:
+                l_val = round(float((self.deposit * cfg.risk_per_trade * sm) / (r * self.contract_size)), 4) if self.contract_size else None
+                return l_val, True
+            if equity <= 0:
+                return 0.0, False
+            risk_usd = equity * cfg.risk_per_trade * sm
+            raw_lots = risk_usd / (r * self.contract_size)
+            free_m = max(0.0, equity - _used_margin())
+            max_margin_lots = (free_m * max(1, self.leverage)) / (max(1e-9, entry_px) * self.contract_size)
+            capped = min(raw_lots, max_margin_lots, cfg.volume_max)
+            step = max(1e-6, float(cfg.volume_step))
+            lots = round(int(capped / step) * step, 6)
+            if lots < cfg.volume_min:
+                return 0.0, False
+            return lots, True
 
         def _close_pos(pos, exit_bar: int, raw_exit_px: float, outcome: str, final_slice: float = None):
+            nonlocal equity
             rem = pos["rem"]
             fill_px = float(raw_exit_px)
             add_r = rem * (pos["d"] * (fill_px - pos["entry"]) / pos["r"])
@@ -317,8 +360,6 @@ class BacktestContext:
                     # If not ask_short_triggers, short raw_exit_px is Bid so charge exit spread explicitly
                     if pos["d"] < 0 and not cfg.ask_short_triggers and cfg.use_exit_spread:
                         frict_base += sp_arr[exit_bar]
-                    if pos["d"] > 0 and not cfg.use_exit_spread and cfg.ask_short_triggers:
-                        pass
                 else:
                     frict_base = sp_arr[eb] * (1.0 + cfg.slippage_frac) + cfg.commission_px
             else:
@@ -327,13 +368,24 @@ class BacktestContext:
             swap_r = swap_days * (cfg.swap_long_per_day_r if pos["d"] > 0 else cfg.swap_short_per_day_r)
             cost_r = cfg.cost_mult * (frict_base / pos["r"]) + swap_r
             sm = pos["size_mult"]
-            net_r = (realized_gross - cost_r) * sm
-            lots = round(float((self.deposit * cfg.risk_per_trade * sm) / (pos["r"] * self.contract_size)), 4) if self.contract_size else None
-            trades.append({
+            lots = pos["lots"]
+            if is_compound and self.contract_size and lots is not None:
+                pnl_usd = (realized_gross - cost_r) * pos["r"] * lots * self.contract_size
+                eq_before = max(1e-9, pos["eq_entry"])
+                net_r = pnl_usd / max(1e-9, eq_before * cfg.risk_per_trade)
+                equity = max(0.0, equity + pnl_usd)
+                rg_out = (realized_gross * pos["r"] * lots * self.contract_size) / max(1e-9, eq_before * cfg.risk_per_trade)
+                c_out = (cost_r * pos["r"] * lots * self.contract_size) / max(1e-9, eq_before * cfg.risk_per_trade)
+            else:
+                pnl_usd = None
+                net_r = (realized_gross - cost_r) * sm
+                rg_out = realized_gross * sm
+                c_out = cost_r * sm
+            tr_row = {
                 "i": int(pos["j"]), "e": int(eb), "xb": int(exit_bar),
                 "t": int(self.t[eb]), "x": int(self.t[exit_bar]),
-                "d": int(pos["d"]), "r": round(net_r, 4), "rg": round(realized_gross * sm, 4),
-                "c": round(cost_r * sm, 4), "o": outcome,
+                "d": int(pos["d"]), "r": round(net_r, 4), "rg": round(rg_out, 4),
+                "c": round(c_out, 4), "o": outcome,
                 "cf": float(sig.conf[pos["j"]]), "g": int(sig.grade[pos["j"]]),
                 "rg_": int(self.regime[pos["j"]]), "bars": int(exit_bar - eb + 1),
                 "ep": round(float(pos["entry"]), 6), "xp": round(float(fill_weighted), 6),
@@ -341,9 +393,13 @@ class BacktestContext:
                 "sl_dist": round(float(pos["r"]), 6),
                 "mae_r": round(float(pos["mae"]), 4), "mfe_r": round(float(pos["mfe"]), 4),
                 "size": lots, "size_mult": round(float(sm), 4), "sym": self.symbol,
-            })
+            }
+            if is_compound:
+                tr_row["pnl_usd"] = round(float(pnl_usd), 2)
+                tr_row["equity_after"] = round(float(equity), 2)
+            trades.append(tr_row)
 
-        def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, frict0_r: float):
+        def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, lots):
             tp_d = float(sig.tp_dist[j]) if (sig.tp_dist is not None and np.isfinite(sig.tp_dist[j]) and sig.tp_dist[j] > 0) else None
             tr_m = float(sig.trail_atr_mult[j]) if (sig.trail_atr_mult is not None and np.isfinite(sig.trail_atr_mult[j]) and sig.trail_atr_mult[j] > 0) else 0.0
             mh = int(sig.max_hold_bars[j]) if (sig.max_hold_bars is not None and np.isfinite(sig.max_hold_bars[j]) and sig.max_hold_bars[j] > 0) else cfg.lookahead
@@ -355,6 +411,7 @@ class BacktestContext:
                 "trail_px": float(entry_px - d * r) if tr_m > 0 else None,
                 "trail_mult": tr_m, "tp_px": float(entry_px + d * tp_d) if tp_d is not None else None,
                 "trig": [False] * len(stages), "max_hold": mh, "eod": eod, "size_mult": sm,
+                "lots": lots, "eq_entry": float(equity),
                 "mae": 0.0, "mfe": 0.0, "just_filled": False,
             }
 
@@ -409,7 +466,12 @@ class BacktestContext:
                                     skipped["position_open"] += 1
                                 else:
                                     ent = self.O[b] + (sp_arr[b] if (d_sig > 0 and ask_exit_mode) else 0.0)
-                                    open_pos.append(_make_pos(j, b, d_sig, ent, r, frict_est / r))
+                                    sm_v = float(sig.size_mult[j]) if (sig.size_mult is not None and np.isfinite(sig.size_mult[j]) and sig.size_mult[j] > 0) else 1.0
+                                    lots, ok_margin = _alloc_lots(ent, r, sm_v)
+                                    if not ok_margin:
+                                        skipped["margin"] = skipped.get("margin", 0) + 1
+                                    else:
+                                        open_pos.append(_make_pos(j, b, d_sig, ent, r, lots))
 
             # 3) Check pending limit / stop orders on bar b
             next_pending = []
@@ -433,9 +495,14 @@ class BacktestContext:
                     if len(open_pos) >= cfg.max_open:
                         skipped["position_open"] += 1
                     else:
-                        pos_new = _make_pos(po["j"], b, pd_, filled_px, po["r"], 0.0)
-                        pos_new["just_filled"] = True
-                        open_pos.append(pos_new)
+                        sm_v = float(sig.size_mult[po["j"]]) if (sig.size_mult is not None and np.isfinite(sig.size_mult[po["j"]]) and sig.size_mult[po["j"]] > 0) else 1.0
+                        lots, ok_margin = _alloc_lots(filled_px, po["r"], sm_v)
+                        if not ok_margin:
+                            skipped["margin"] = skipped.get("margin", 0) + 1
+                        else:
+                            pos_new = _make_pos(po["j"], b, pd_, filled_px, po["r"], lots)
+                            pos_new["just_filled"] = True
+                            open_pos.append(pos_new)
                 else:
                     next_pending.append(po)
             pending = next_pending
@@ -505,9 +572,13 @@ class BacktestContext:
             if on_progress and (step_idx % max(1, total // 40) == 0):
                 on_progress(step_idx / total, len(trades), sum(t["r"] for t in trades))
 
-        live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg)
-        return {"trades": trades, "skipped": skipped, "cfg": cfg,
-                "live_parity": live_parity, "unsupported_live_features": unsupported}
+        live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg, self.aux_data)
+        out = {"trades": trades, "skipped": skipped, "cfg": cfg,
+               "live_parity": live_parity, "unsupported_live_features": unsupported}
+        if is_compound:
+            out["ending_equity"] = round(equity, 2)
+            out["compounded_return_pct"] = round(((equity - self.deposit) / max(1e-9, self.deposit)) * 100.0, 2)
+        return out
 
     # ── the simulation ──────────────────────────────────────────────────────
     def run(self, params=None, start=0, end=None, exit_end=None, on_progress=None, cancel=None, **over):
@@ -519,7 +590,7 @@ class BacktestContext:
         stages = [(lv * cfg.tp_scale, fr, s * cfg.tp_scale) for lv, fr, s in self.stages] if cfg.tp_scale != 1.0 else self.stages
         skipped = dict(kill_zone=0, mtf=0, bias=0, confidence=0, grade=0, position_open=0, cost=0, data_gap=0, bad_atr=0)
 
-        live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg)
+        live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg, self.aux_data)
         need_general = (
             (not live_parity)
             or cfg.ask_short_triggers or cfg.use_exit_spread or cfg.use_spread_max

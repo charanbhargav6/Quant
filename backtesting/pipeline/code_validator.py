@@ -132,9 +132,9 @@ class _SafetyVisitor(ast.NodeVisitor):
         # Check if it inherits Strategy
         bases = [b.id if isinstance(b, ast.Name) else "" for b in node.bases]
         if "Strategy" in bases:
-            # Check for generate(self, df)
+            # Check for generate(self, df) or generate_with_context(self, df, ctx)
             has_generate = any(
-                isinstance(item, ast.FunctionDef) and item.name == "generate"
+                isinstance(item, ast.FunctionDef) and item.name in ("generate", "generate_with_context")
                 for item in node.body
             )
             if has_generate:
