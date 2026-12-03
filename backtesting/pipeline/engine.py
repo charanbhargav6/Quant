@@ -151,10 +151,11 @@ class BacktestContext:
     def __init__(self, df: pd.DataFrame, symbol: str, strategy: Strategy, contract_size=None,
                  deposit: float = None, leverage: int = None,
                  commission_per_lot: float = None, slippage_frac: float = None,
-                 bar_minutes: int = None):
+                 bar_minutes: int = None, d1_mode: str = None):
         self.df = df.reset_index(drop=True); self.symbol = symbol; self.strategy = strategy
         self.deposit = float(deposit) if deposit is not None else 10000.0
         self.leverage = int(leverage) if leverage is not None else 100
+        self.d1_mode = d1_mode or S.D1_ROLLOVER_MODE
         d = self.df; self.n = len(d)
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
@@ -206,12 +207,20 @@ class BacktestContext:
     # ── causal higher-timeframe frames ──────────────────────────────────────
     def _build_htf(self):
         x = self.df.set_index("time")
+        if "volume" not in x.columns:
+            x["volume"] = x["tick_count"] if "tick_count" in x.columns else 0.0
         agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
         self.htf = {}
         for name, per in (("1h", "1h"), ("4h", "4h"), ("1d", "1D")):
-            f = x.resample(per).agg(agg).dropna().reset_index()
-            f["avail_ns"] = _ns(f["time"]) + int(pd.Timedelta(per).value)       # visible only once CLOSED
-            self.htf[name] = f
+            if name == "1d" and self.d1_mode == "broker":
+                from .data_store import _resample_ohlcv
+                fb = _resample_ohlcv(self.df, 1440, d1_mode="broker")
+                fb["avail_ns"] = _ns(fb["time"]) + int(pd.Timedelta("1D").value)
+                self.htf[name] = fb
+            else:
+                f = x.resample(per).agg(agg).dropna().reset_index()
+                f["avail_ns"] = _ns(f["time"]) + int(pd.Timedelta(per).value)       # visible only once CLOSED
+                self.htf[name] = f
         d = self.htf["1d"]
         self._d_close = d["close"].to_numpy(float)
         self._d_sma = pd.Series(self._d_close).rolling(20).mean().to_numpy()

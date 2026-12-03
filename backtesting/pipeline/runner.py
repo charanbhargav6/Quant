@@ -149,18 +149,28 @@ def run_job(jid):
         bar_minutes = S.BAR_MINUTES_MAP.get(tf_label, S.BAR_MINUTES)
 
         # ── Phase 0 · data ────────────────────────────────────────────────
-        st.phase_start("data", "connecting to MT5")
+        _data_path = (opts.get("data_path") or "").strip() or None
+        _d1_mode = opts.get("d1_mode") or S.D1_ROLLOVER_MODE
+        _contract_override = opts.get("contract_size")
+        st.phase_start("data", "loading external file" if _data_path else "connecting to MT5")
         dsum = {"mt5_used": False}
-        if not opts.get("cache_only"):
-            try:
-                dsum = dl.download(symbol, days, mode=opts.get("data_mode", "ticks"), cancel=cancel,
-                                   end=_end_date,
-                                   progress=lambda **k: (st.phase_progress("data", (k.get("done", 0) / max(1, k.get("total", 1))) * 0.9,
-                                                                           k.get("message", ""), day=k.get("day"), ticks=k.get("ticks")),
-                                                         st.set_live(download_day=k.get("day"))))
-            except dl.MT5Unavailable as ex:
-                st.log(f"MT5 not available ({ex}) - using cached data if present", "warn"); dsum = {"mt5_used": False, "warning": str(ex)}
-        bars, q, meta = ds.load_bars(symbol, days, end=_end_date, start=_start_date, bar_minutes=bar_minutes)
+        if _data_path:
+            bars, q, meta = ds.load_ohlcv_file(
+                _data_path, symbol=symbol, target_minutes=bar_minutes,
+                contract_size=_contract_override, d1_mode=_d1_mode,
+            )
+            dsum["source_file"] = _data_path
+        else:
+            if not opts.get("cache_only"):
+                try:
+                    dsum = dl.download(symbol, days, mode=opts.get("data_mode", "ticks"), cancel=cancel,
+                                       end=_end_date,
+                                       progress=lambda **k: (st.phase_progress("data", (k.get("done", 0) / max(1, k.get("total", 1))) * 0.9,
+                                                                               k.get("message", ""), day=k.get("day"), ticks=k.get("ticks")),
+                                                             st.set_live(download_day=k.get("day"))))
+                except dl.MT5Unavailable as ex:
+                    st.log(f"MT5 not available ({ex}) - using cached data if present", "warn"); dsum = {"mt5_used": False, "warning": str(ex)}
+            bars, q, meta = ds.load_bars(symbol, days, end=_end_date, start=_start_date, bar_minutes=bar_minutes, d1_mode=_d1_mode)
         st.phase_progress("data", 0.93, "quality checks")
         if not q.get("ok"):
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
@@ -170,10 +180,11 @@ def run_job(jid):
             notify.send_telegram(f"❌ <b>Backtest could not run</b>\n{notify.e(info['name'])} · {notify.e(symbol)}\nData coverage {q.get('coverage')} (need ≥ {S.MIN_COVERAGE}).")
             return
         try:
-            ctx = BacktestContext(bars, symbol, strat, contract_size=meta.get("contract_size"),
+            eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
+            ctx = BacktestContext(bars, symbol, strat, contract_size=eff_csize,
                                  deposit=_deposit, leverage=_leverage,
                                  commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
-                                 bar_minutes=bar_minutes)
+                                 bar_minutes=bar_minutes, d1_mode=_d1_mode)
         except ValueError as _cex:
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
                           checks=[{"name": "contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])

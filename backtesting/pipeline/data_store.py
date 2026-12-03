@@ -4,7 +4,7 @@ On-disk MT5 history cache (one file per UTC day of M1 bars) + M15 builder + qual
 M1 columns (all UTC, BID-based like MT5 bars):
   time, open, high, low, close, tick_count, spread_mean, spread_max (PRICE units), real_volume, source
 """
-import json, os, re
+import hashlib, json, os, re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import numpy as np
@@ -80,27 +80,135 @@ def save_meta(sym: str, meta: dict, cache_dir=None):
     p = sym_dir(sym, cache_dir) / "meta.json"
     _atomic_write(p, lambda t: t.write_text(json.dumps(meta, indent=1, default=str), encoding="utf-8"))
 
-# ── M15 bars ─────────────────────────────────────────────────────────────────
-def build_bars(m1: pd.DataFrame, minutes: int = None) -> pd.DataFrame:
-    """M1 -> N-minute bars. volume = tick count (MT5 'volume' for FX/CFD is tick volume)."""
-    minutes = minutes or S.BAR_MINUTES
-    if m1.empty:
+def compute_dataset_hash(bars: pd.DataFrame) -> str:
+    """Deterministic SHA-256 version hash for an OHLCV+spread DataFrame."""
+    if bars is None or bars.empty:
+        return "empty"
+    h = hashlib.sha256()
+    h.update(f"{len(bars)}:{bars['time'].iloc[0]}:{bars['time'].iloc[-1]}:".encode("utf-8"))
+    for col in ("open", "high", "low", "close", "spread"):
+        if col in bars.columns:
+            arr = np.asarray(bars[col], dtype="float64")
+            h.update(f"{col}:{np.nansum(arr):.8f}:{arr[:3].tolist()}:{arr[-3:].tolist()}|".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+# ── generic OHLCV resampling & CSV/Parquet loader ────────────────────────────
+def _shift_to_broker_clock(ts: pd.Series) -> pd.Series:
+    from .mt5_downloader import ServerClock
+    clk = ServerClock()
+    offs = clk.offset_hours(ts)
+    return ts + pd.to_timedelta(offs, unit="h")
+
+def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> pd.DataFrame:
+    """Resample OHLCV+spread DataFrame upward cleanly to `minutes`."""
+    if bars.empty:
         return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume",
                                      "spread", "spread_max", "real_volume"])
-    x = m1.set_index("time")
-    w = x["tick_count"].astype(float)
-    g = x.resample(f"{minutes}min", closed="left", label="left")
+    x = bars.copy()
+    x["time"] = pd.to_datetime(x["time"], utc=True)
+    x = x.sort_values("time").drop_duplicates("time")
+    vol_col = "tick_count" if "tick_count" in x.columns else "volume"
+    sp_col = "spread_mean" if "spread_mean" in x.columns else ("spread" if "spread" in x.columns else None)
+    if sp_col is None:
+        x["_sp"] = 0.0; sp_col = "_sp"
+    if "spread_max" not in x.columns:
+        x["spread_max"] = x[sp_col]
+    if "real_volume" not in x.columns:
+        x["real_volume"] = 0.0
+    if vol_col not in x.columns:
+        x[vol_col] = 0.0
+
+    # Broker D1 alignment shifts UTC -> server time before calendar-day aggregation
+    if minutes == 1440 and d1_mode == "broker":
+        srv = _shift_to_broker_clock(x["time"])
+        x["_grp"] = srv.dt.floor("D")
+        g = x.groupby("_grp", sort=True)
+        out = pd.DataFrame({
+            "time": g["time"].first(),
+            "open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
+            "close": g["close"].last(), "volume": g[vol_col].sum(),
+            "spread_max": g["spread_max"].max(), "real_volume": g["real_volume"].sum(),
+        })
+        w = x[vol_col].astype(float)
+        sw = (x[sp_col].fillna(0) * w).groupby(x["_grp"]).sum()
+        ws = w.groupby(x["_grp"]).sum()
+        out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x.groupby("_grp")[sp_col].mean())
+        out = out.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+        out["spread"] = out["spread"].fillna(out["spread"].median() if out["spread"].notna().any() else 0.0)
+        return out
+
+    x = x.set_index("time")
+    w = x[vol_col].astype(float)
+    rule = "W-SUN" if minutes >= 10080 else f"{minutes}min"
+    kw = {"closed": "right", "label": "left"} if rule == "W-SUN" else {"closed": "left", "label": "left"}
+    g = x.resample(rule, **kw)
     out = pd.DataFrame({
         "open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
-        "close": g["close"].last(), "volume": g["tick_count"].sum(),
+        "close": g["close"].last(), "volume": g[vol_col].sum(),
         "spread_max": g["spread_max"].max(), "real_volume": g["real_volume"].sum(),
     })
-    sw = (x["spread_mean"].fillna(0) * w).resample(f"{minutes}min", closed="left", label="left").sum()
-    ws = w.resample(f"{minutes}min", closed="left", label="left").sum()
-    out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x["spread_mean"].resample(f"{minutes}min").mean())
+    sw = (x[sp_col].fillna(0) * w).resample(rule, **kw).sum()
+    ws = w.resample(rule, **kw).sum()
+    out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x[sp_col].resample(rule, **kw).mean())
     out = out.dropna(subset=["open", "high", "low", "close"]).reset_index()
     out["spread"] = out["spread"].fillna(out["spread"].median() if out["spread"].notna().any() else 0.0)
     return out
+
+def build_bars(m1: pd.DataFrame, minutes: int = None, d1_mode: str = "utc") -> pd.DataFrame:
+    """M1 -> N-minute bars. volume = tick count (MT5 'volume' for FX/CFD is tick volume)."""
+    minutes = int(minutes or S.BAR_MINUTES)
+    return _resample_ohlcv(m1, minutes, d1_mode=d1_mode)
+
+def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
+                    contract_size: float = None, spread_default: float = 0.0,
+                    d1_mode: str = None) -> tuple[pd.DataFrame, dict, dict]:
+    """Generic CSV / CSV.GZ / Parquet loader supporting arbitrary timeframes without M1 MT5 cache."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"OHLCV data file not found: {p}")
+    if p.suffix.lower() == ".parquet":
+        raw = pd.read_parquet(p)
+    else:
+        raw = pd.read_csv(p, compression="infer")
+    raw.columns = [str(c).strip().lower() for c in raw.columns]
+    tcol = next((c for c in ("time", "timestamp", "datetime", "date") if c in raw.columns), None)
+    if tcol is None:
+        raise ValueError("OHLCV file must contain a time/timestamp/datetime/date column")
+    raw["time"] = pd.to_datetime(raw[tcol], utc=True)
+    for req in ("open", "high", "low", "close"):
+        if req not in raw.columns:
+            raise ValueError(f"OHLCV file missing required column '{req}'")
+        raw[req] = pd.to_numeric(raw[req], errors="coerce")
+    if "volume" not in raw.columns:
+        vsrc = raw["tick_volume"] if "tick_volume" in raw.columns else (raw["tick_count"] if "tick_count" in raw.columns else pd.Series(0.0, index=raw.index))
+        raw["volume"] = pd.to_numeric(vsrc, errors="coerce").fillna(0.0)
+    if "spread" not in raw.columns:
+        ssrc = raw["spread_mean"] if "spread_mean" in raw.columns else pd.Series(float(spread_default), index=raw.index)
+        raw["spread"] = pd.to_numeric(ssrc, errors="coerce").fillna(float(spread_default))
+    if "spread_max" not in raw.columns:
+        raw["spread_max"] = raw["spread"]
+    if "real_volume" not in raw.columns:
+        raw["real_volume"] = 0.0
+    df = raw[["time", "open", "high", "low", "close", "volume", "spread", "spread_max", "real_volume"]].dropna(subset=["open", "high", "low", "close"])
+    df = df.sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    if len(df) >= 2:
+        inferred_min = max(1, int(round(df["time"].diff().dt.total_seconds().median() / 60.0)))
+    else:
+        inferred_min = int(target_minutes or S.BAR_MINUTES)
+    eff_min = int(target_minutes or inferred_min)
+    if eff_min < inferred_min:
+        raise ValueError(f"Cannot downsample {inferred_min}m file to finer {eff_min}m bars")
+    if target_minutes and eff_min > inferred_min:
+        df = _resample_ohlcv(df, eff_min, d1_mode=d1_mode or S.D1_ROLLOVER_MODE)
+    start_d, end_d = df["time"].iloc[0].date(), df["time"].iloc[-1].date()
+    q = quality_report(df, symbol, start_d, end_d, bar_minutes=eff_min)
+    dhash = compute_dataset_hash(df)
+    meta = {
+        "symbol": symbol, "source_file": str(p), "native_minutes": inferred_min,
+        "bar_minutes": eff_min, "data_hash": dhash, "contract_size": contract_size,
+        "volume_kind": "real" if df["real_volume"].sum() > 0 else "tick_count",
+    }
+    return df, q, meta
 
 def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_minutes: int = None) -> dict:
     """Honest data-quality summary. `coverage` = share of expected trading sessions with usable bars."""
@@ -163,13 +271,8 @@ def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_min
     }
 
 def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
-              start: date = None, bar_minutes: int = None):
-    """Return (bars, quality, meta) for the date window.
-
-    Accepts either `days` (rolling window ending at `end`) or an explicit
-    `start` / `end` pair.  `bar_minutes` overrides the default resampling
-    granularity (default: settings.BAR_MINUTES).
-    """
+              start: date = None, bar_minutes: int = None, d1_mode: str = None):
+    """Return (bars, quality, meta) for the date window."""
     end = end or datetime.now(timezone.utc).date()
     if start is None:
         days = int(days or S.DEFAULT_DAYS)
@@ -177,6 +280,10 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
     elif days is None:
         days = (end - start).days
     eff_min = int(bar_minutes or S.BAR_MINUTES)
+    eff_d1 = d1_mode or S.D1_ROLLOVER_MODE
     m1 = read_days(sym, start, end, cache_dir)
-    bars = build_bars(m1, minutes=eff_min)
-    return bars, quality_report(bars, sym, start, end, bar_minutes=eff_min), load_meta(sym, cache_dir)
+    bars = build_bars(m1, minutes=eff_min, d1_mode=eff_d1)
+    meta = load_meta(sym, cache_dir)
+    meta["data_hash"] = compute_dataset_hash(bars)
+    meta["d1_mode"] = eff_d1
+    return bars, quality_report(bars, sym, start, end, bar_minutes=eff_min), meta

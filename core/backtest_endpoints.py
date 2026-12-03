@@ -214,6 +214,9 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 timeframe=tf, start_date=start_date, end_date=end_date,
                 deposit=deposit, leverage=leverage, is_pct=is_pct,
                 commission_per_lot=commission_per_lot, slippage_frac=slippage_frac,
+                data_path=(b.get("data_path") or None),
+                contract_size=(float(b["contract_size"]) if b.get("contract_size") not in (None, "") else None),
+                d1_mode=(b.get("d1_mode") or None),
                 mt5_trigger=mt5_trigger, mt5_ea=mt5_ea,
                 mt5_terminal=mt5_terminal, mt5_relaunch=mt5_relaunch,
             )

@@ -23,8 +23,9 @@ CANDIDATES_FILE = ROOT / "State" / "strategy_candidates.json"
 BAR_MINUTES        = 15          # the harness/adapters are built around 15m bars
 BAR_MINUTES_MAP    = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080}
 DEFAULT_DAYS       = 180
-MIN_DAYS, MAX_DAYS = 30, 730
+MIN_DAYS, MAX_DAYS = _i("MIN_DAYS", 30), _i("MAX_DAYS", 3650)
 MIN_COVERAGE       = _f("MIN_COVERAGE", 0.90)   # share of expected trading days that must have data
+D1_ROLLOVER_MODE   = _s("D1_ROLLOVER_MODE", "utc")   # "utc" (default/legacy) or "broker" (ServerClock daily open)
 TICK_CHUNK_HOURS   = 6
 DOWNLOAD_RETRIES   = 3
 # MT5 returns timestamps in BROKER SERVER TIME (labelled as if UTC). We convert with a rule:
