@@ -67,7 +67,11 @@ def _gate_backtest(m):
 def _diagnostics(ctx, res, m):
     tr = res["trades"]; out = {}
     out["skipped_signals"] = res["skipped"]
-    out["exit_mix"] = {k: sum(1 for t in tr if t["o"] == k) for k in ("sl", "trailing_sl", "full_target", "timeout")}
+    mix = {k: 0 for k in ("sl", "trailing_sl", "full_target", "timeout")}
+    for t in tr:
+        lbl = str(t.get("o") or "unknown")
+        mix[lbl] = mix.get(lbl, 0) + 1
+    out["exit_mix"] = mix
     for name, f in (("buy", lambda t: t["d"] > 0), ("sell", lambda t: t["d"] < 0)):
         xs = [t["r"] for t in tr if f(t)]
         out[f"{name}_expectancy_r"] = round(float(np.mean(xs)), 4) if xs else None; out[f"{name}_trades"] = len(xs)
@@ -160,6 +164,8 @@ def run_job(jid):
             bars, q, meta = ds.load_ohlcv_file(
                 _data_path, symbol=symbol, target_minutes=bar_minutes,
                 contract_size=_contract_override, d1_mode=_d1_mode,
+                spread_units=str(opts.get("spread_units") or "auto"),
+                point=(float(opts["point"]) if opts.get("point") not in (None, "") else None),
             )
             dsum["source_file"] = _data_path
         else:

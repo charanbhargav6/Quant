@@ -159,10 +159,26 @@ def build_bars(m1: pd.DataFrame, minutes: int = None, d1_mode: str = "utc") -> p
     minutes = int(minutes or S.BAR_MINUTES)
     return _resample_ohlcv(m1, minutes, d1_mode=d1_mode)
 
+def _infer_point_size(df: pd.DataFrame) -> float:
+    """Infer MT5 point tick size (10^-digits) from OHLC decimal precision."""
+    max_dec = 0
+    for col in ("open", "high", "low", "close"):
+        for v in df[col].dropna().iloc[:200]:
+            s = f"{float(v):.6f}".rstrip("0").rstrip(".")
+            if "." in s:
+                max_dec = max(max_dec, len(s.split(".", 1)[1]))
+    # Most MT5 FX pairs quote 5 decimals (3 for JPY pairs, 2 for metals/indices)
+    if max_dec == 4:
+        max_dec = 5
+    elif max_dec <= 1:
+        max_dec = 2
+    return float(10.0 ** (-min(6, max_dec)))
+
 def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
                     contract_size: float = None, spread_default: float = 0.0,
-                    d1_mode: str = None) -> tuple[pd.DataFrame, dict, dict]:
-    """Generic CSV / CSV.GZ / Parquet loader supporting arbitrary timeframes without M1 MT5 cache."""
+                    d1_mode: str = None, spread_units: str = "auto",
+                    point: float = None) -> tuple[pd.DataFrame, dict, dict]:
+    """Generic CSV / CSV.GZ / Parquet / MT5-export loader supporting points vs price spreads."""
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"OHLCV data file not found: {p}")
@@ -170,25 +186,81 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
         raw = pd.read_parquet(p)
     else:
         raw = pd.read_csv(p, compression="infer")
-    raw.columns = [str(c).strip().lower() for c in raw.columns]
-    tcol = next((c for c in ("time", "timestamp", "datetime", "date") if c in raw.columns), None)
-    if tcol is None:
-        raise ValueError("OHLCV file must contain a time/timestamp/datetime/date column")
-    raw["time"] = pd.to_datetime(raw[tcol], utc=True)
+        if len(raw.columns) == 1:
+            raw = pd.read_csv(p, compression="infer", sep=None, engine="python")
+    orig_cols = [str(c).strip() for c in raw.columns]
+    had_mt5_spread = any(c.upper() == "<SPREAD>" for c in orig_cols)
+    raw.columns = [re.sub(r"[<>]", "", c).strip().lower() for c in orig_cols]
+
+    if "date" in raw.columns and "time" in raw.columns:
+        raw["time"] = pd.to_datetime(raw["date"].astype(str) + " " + raw["time"].astype(str), utc=True)
+    else:
+        tcol = next((c for c in ("time", "timestamp", "datetime", "date") if c in raw.columns), None)
+        if tcol is None:
+            raise ValueError("OHLCV file must contain a time/timestamp/datetime/date column")
+        raw["time"] = pd.to_datetime(raw[tcol], utc=True)
     for req in ("open", "high", "low", "close"):
         if req not in raw.columns:
             raise ValueError(f"OHLCV file missing required column '{req}'")
         raw[req] = pd.to_numeric(raw[req], errors="coerce")
     if "volume" not in raw.columns:
-        vsrc = raw["tick_volume"] if "tick_volume" in raw.columns else (raw["tick_count"] if "tick_count" in raw.columns else pd.Series(0.0, index=raw.index))
+        vsrc = (
+            raw["tick_volume"] if "tick_volume" in raw.columns else
+            raw["tickvol"] if "tickvol" in raw.columns else
+            raw["tick_count"] if "tick_count" in raw.columns else
+            raw["vol"] if "vol" in raw.columns else
+            pd.Series(0.0, index=raw.index)
+        )
         raw["volume"] = pd.to_numeric(vsrc, errors="coerce").fillna(0.0)
     if "spread" not in raw.columns:
         ssrc = raw["spread_mean"] if "spread_mean" in raw.columns else pd.Series(float(spread_default), index=raw.index)
         raw["spread"] = pd.to_numeric(ssrc, errors="coerce").fillna(float(spread_default))
+    else:
+        raw["spread"] = pd.to_numeric(raw["spread"], errors="coerce").fillna(float(spread_default))
     if "spread_max" not in raw.columns:
         raw["spread_max"] = raw["spread"]
+    else:
+        raw["spread_max"] = pd.to_numeric(raw["spread_max"], errors="coerce").fillna(raw["spread"])
     if "real_volume" not in raw.columns:
-        raw["real_volume"] = 0.0
+        raw["real_volume"] = pd.to_numeric(raw["vol"], errors="coerce").fillna(0.0) if "vol" in raw.columns else 0.0
+
+    # Check cached broker metadata for real point & contract_size before decimal inference
+    cached_meta = load_meta(symbol) if symbol and symbol != "CUSTOM" else {}
+    if point is None and cached_meta.get("point"):
+        point = cached_meta["point"]
+    if contract_size is None and cached_meta.get("contract_size"):
+        contract_size = cached_meta["contract_size"]
+
+    # Handle MT5 points-based spread vs price-unit spread safely
+    spread_note = None
+    nz = raw["spread"][raw["spread"] > 0]
+    med_close = float(raw["close"].dropna().median()) if raw["close"].notna().any() else 0.0
+    if not nz.empty and med_close > 0:
+        med_sp = float(nz.median())
+        if spread_units == "points":
+            eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw)
+            raw["spread"] = raw["spread"] * eff_pt
+            raw["spread_max"] = raw["spread_max"] * eff_pt
+            spread_note = f"converted from points using point={eff_pt}"
+        elif spread_units == "auto":
+            looks_int = bool(np.allclose(nz.iloc[:200], np.round(nz.iloc[:200]), atol=1e-9))
+            if had_mt5_spread or (looks_int and med_sp > 0.01 * med_close):
+                eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw)
+                conv_med = med_sp * eff_pt
+                if conv_med >= 0.02 * med_close:
+                    raise ValueError(
+                        f"Spread values (median={med_sp}) remain unrealistic even after point={eff_pt} conversion "
+                        f"vs price={med_close}; supply explicit `point` or `spread_units='price'`."
+                    )
+                raw["spread"] = raw["spread"] * eff_pt
+                raw["spread_max"] = raw["spread_max"] * eff_pt
+                spread_note = f"auto-converted MT5 points (point={eff_pt}, median {med_sp:g} pts -> {conv_med:.6f})"
+            elif med_sp > 0.02 * med_close:
+                raise ValueError(
+                    f"Spread column median={med_sp} exceeds 2% of price={med_close}; "
+                    "pass `spread_units='points'` (with `point=...`) if spread is in MT5 points."
+                )
+
     df = raw[["time", "open", "high", "low", "close", "volume", "spread", "spread_max", "real_volume"]].dropna(subset=["open", "high", "low", "close"])
     df = df.sort_values("time").drop_duplicates("time").reset_index(drop=True)
     if len(df) >= 2:
@@ -206,6 +278,7 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
     meta = {
         "symbol": symbol, "source_file": str(p), "native_minutes": inferred_min,
         "bar_minutes": eff_min, "data_hash": dhash, "contract_size": contract_size,
+        "spread_conversion": spread_note,
         "volume_kind": "real" if df["real_volume"].sum() > 0 else "tick_count",
     }
     return df, q, meta

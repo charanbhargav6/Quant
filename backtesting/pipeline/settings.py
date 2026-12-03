@@ -45,10 +45,10 @@ MAX_COST_R         = _f("MAX_COST_R", 0.35)      # skip trades whose friction ex
 ENFORCE_KILL_ZONES = False
 USE_MTF_GATE       = True
 USE_BIAS_GATE      = True
-ALLOW_SESSION_GAPS = _b("ALLOW_SESSION_GAPS", False)   # opt-in: treat Fri->Sun FX closures as valid entry gaps
+ALLOW_SESSION_GAPS = _b("ALLOW_SESSION_GAPS", True)    # allow normal FX/metals weekend closures
 SCALE_WINDOWS_BY_TF = _b("SCALE_WINDOWS_BY_TF", True)
-ASK_SHORT_TRIGGERS = _b("ASK_SHORT_TRIGGERS", False)   # opt-in: shift short stop/TP triggers by spread on BID bars
-USE_EXIT_SPREAD    = _b("USE_EXIT_SPREAD", False)      # opt-in: evaluate exit spread at exit bar + asymmetric entry/exit spread
+ASK_SHORT_TRIGGERS = _b("ASK_SHORT_TRIGGERS", True)    # shift short stop/TP triggers by spread on BID bars
+USE_EXIT_SPREAD    = _b("USE_EXIT_SPREAD", True)       # evaluate spread at exit bar + asymmetric entry/exit spread
 SWAP_LONG_R_DAY    = _f("SWAP_LONG_R_DAY", 0.0)        # overnight swap cost in R per calendar day (long)
 SWAP_SHORT_R_DAY   = _f("SWAP_SHORT_R_DAY", 0.0)       # overnight swap cost in R per calendar day (short)
 TRIPLE_WED_SWAP    = _b("TRIPLE_WED_SWAP", True)       # 3x rollover swap on Wednesday night FX rollovers
@@ -85,12 +85,12 @@ MC = dict(N=5000, P_NEG_MAX=0.10, DD95_MAX_PCT=25.0, RUIN_DD_PCT=30.0, P_RUIN_MA
           COST_MULT=2.0, DROP_FRAC=0.15, SEED=12345)
 WFO = dict(IS_DAYS=60, OOS_DAYS=20, MIN_WINDOWS=3, MAX_TRIALS=30, MIN_IS_TRADES=20,
            MIN_OOS_TRADES=20, WFE_MIN=0.5, POS_WINDOWS_MIN=0.6, SEED=777,
-           CLIP_IS_EXITS=_b("WFO_CLIP_IS_EXITS", False),
-           PURGE_BARS=_i("WFO_PURGE_BARS", 0),
-           EMBARGO_BARS=_i("WFO_EMBARGO_BARS", 0))
-HOLDOUT_ISOLATE   = _b("HOLDOUT_ISOLATE", False)    # opt-in: isolate Phases 2-4 to IS bars only + gate on final OOS
+           CLIP_IS_EXITS=_b("WFO_CLIP_IS_EXITS", True),
+           PURGE_BARS=_i("WFO_PURGE_BARS", 5),
+           EMBARGO_BARS=_i("WFO_EMBARGO_BARS", 5))
+HOLDOUT_ISOLATE   = _b("HOLDOUT_ISOLATE", True)     # isolate Phases 2-4 to IS bars + gate verdict on holdout
 HOLDOUT_MAX_EVALS = _i("HOLDOUT_MAX_EVALS", 1)        # single-use holdout enforcement per (lineage, holdout_hash)
-ENABLE_DSR_PBO_GATES = _b("ENABLE_DSR_PBO_GATES", False)  # always compute DSR/PBO metrics; gate when True
+ENABLE_DSR_PBO_GATES = _b("ENABLE_DSR_PBO_GATES", True)   # compute and gate verdict on DSR + PBO
 DSR_MIN           = _f("DSR_MIN", 0.95)
 PBO_MAX           = _f("PBO_MAX", 0.50)
 SENS = dict(STEPS=(-2, -1, 1, 2), SPIKE_RET=0.30, PLATEAU_RET=0.50, JOINT_DRAWS=40,
@@ -100,7 +100,7 @@ SENS = dict(STEPS=(-2, -1, 1, 2), SPIKE_RET=0.30, PLATEAU_RET=0.50, JOINT_DRAWS=
 # ── notifications / council ──────────────────────────────────────────────────
 COUNCIL_URL       = os.environ.get("COUNCIL_URL", f"http://127.0.0.1:{os.environ.get('COUNCIL_PORT', '8766')}")
 COUNCIL_SECRET    = os.environ.get("COUNCIL_API_SECRET", "")
-COUNCIL_ON_PHASE_FAILURE = _s("COUNCIL_ON_PHASE_FAILURE", "true").lower() == "true"
+COUNCIL_ON_PHASE_FAILURE = _s("COUNCIL_ON_PHASE_FAILURE", "false").lower() == "true"
 COUNCIL_MAX_LINEAGE_ITER = _i("COUNCIL_MAX_LINEAGE_ITER", 3)
 COUNCIL_CREATE_CHILD     = _s("COUNCIL_CREATE_CHILD", "true").lower() == "true"
 HISTORY_LIMIT = 15

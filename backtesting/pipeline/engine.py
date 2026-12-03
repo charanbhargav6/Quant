@@ -68,6 +68,7 @@ class SimConfig:
     volume_min: float = 0.01
     volume_step: float = 0.01
     volume_max: float = 100.0
+    enforce_lookahead_with_strategy_exit: bool = False
 
 def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_data: dict = None) -> tuple[bool, list[str]]:
     """
@@ -170,6 +171,14 @@ class BacktestContext:
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
         self.SP = (d["spread"].to_numpy(float) if "spread" in d else np.zeros(self.n))
         self.SP_MAX = (d["spread_max"].to_numpy(float) if "spread_max" in d else None)
+        self.BAR_SLIPPAGE = (d["slippage"].to_numpy(float) if "slippage" in d else None)
+        nz_sp = self.SP[self.SP > 0]
+        med_c = float(np.nanmedian(self.C)) if self.n else 0.0
+        if len(nz_sp) and med_c > 0 and float(np.median(nz_sp)) > 0.02 * med_c:
+            raise ValueError(
+                f"Spread values (median={float(np.median(nz_sp)):.4g}) exceed 2% of price ({med_c:.4g}); "
+                "convert MT5 points to price units before backtesting."
+            )
         self.bar_ns = int(np.median(np.diff(self.t))) if self.n > 2 else int((bar_minutes or S.BAR_MINUTES) * 60 * 10**9)
         self.bar_minutes = int(bar_minutes) if bar_minutes else max(1, int(round(self.bar_ns / 60e9)))
         tr = np.maximum.reduce([self.H - self.L, np.abs(self.H - np.r_[np.nan, self.C[:-1]]),
@@ -207,8 +216,16 @@ class BacktestContext:
             )
         if self.contract_size is not None and eff_comm > 0.0:
             self.base_cfg = replace(self.base_cfg, commission_px=eff_comm / self.contract_size)
-        self.stages = [(float(s["r_level"]), s["close_pct"] / 100.0, _parse_sl(s["sl_move_to"]))
-                       for s in sorted(PARTIAL_BOOKING, key=lambda s: s["r_level"])]
+        self.stages = (
+            [(float(s[0]), float(s[1]), float(s[2])) for s in strategy.PARTIAL_STAGES]
+            if getattr(strategy, "PARTIAL_STAGES", None) is not None
+            else [(float(s["r_level"]), s["close_pct"] / 100.0, _parse_sl(s["sl_move_to"]))
+                  for s in sorted(PARTIAL_BOOKING, key=lambda s: s["r_level"])]
+        )
+        rules = dict(getattr(strategy, "EXECUTION_RULES", {}) or {})
+        if rules:
+            valid_fields = {f for f in self.base_cfg.__dataclass_fields__}
+            self.base_cfg = replace(self.base_cfg, **{k: v for k, v in rules.items() if k in valid_fields and v is not None})
         self._sig_cache = {}
         self._build_htf(); self._kz = None
         self.regime, self.regime_names = regime_labels(self.df, bar_minutes=self.bar_minutes)
@@ -313,7 +330,8 @@ class BacktestContext:
         sp_arr = self.SP_MAX if (cfg.use_spread_max and self.SP_MAX is not None) else self.SP
         trades, open_pos, pending = [], [], []
         day_id = (self.t // (86_400 * 10**9)).astype(np.int64)
-        ask_exit_mode = bool(cfg.ask_short_triggers or cfg.use_exit_spread)
+        ask_exit_mode = bool(cfg.apply_costs and (cfg.ask_short_triggers or cfg.use_exit_spread))
+        use_ask_short = bool(cfg.apply_costs and cfg.ask_short_triggers)
         is_compound = (cfg.sizing_mode == "compounding")
         if is_compound and self.contract_size is None:
             raise ValueError(
@@ -353,15 +371,20 @@ class BacktestContext:
             # Compute cost in price units without double-counting Ask spread
             eb = pos["e"]
             if cfg.apply_costs:
+                if sig.slippage_px is not None and np.isfinite(sig.slippage_px[pos["j"]]):
+                    slip_px = float(sig.slippage_px[pos["j"]])
+                elif self.BAR_SLIPPAGE is not None:
+                    slip_px = 0.5 * (float(self.BAR_SLIPPAGE[eb]) + float(self.BAR_SLIPPAGE[exit_bar]))
+                else:
+                    slip_px = 0.5 * cfg.slippage_frac * (sp_arr[eb] + sp_arr[exit_bar])
                 if ask_exit_mode:
                     # Entry spread already paid in entry Ask for longs; exit Ask paid in raw_exit_px for shorts
-                    slip_px = 0.5 * cfg.slippage_frac * (sp_arr[eb] + sp_arr[exit_bar])
                     frict_base = slip_px + cfg.commission_px
                     # If not ask_short_triggers, short raw_exit_px is Bid so charge exit spread explicitly
                     if pos["d"] < 0 and not cfg.ask_short_triggers and cfg.use_exit_spread:
                         frict_base += sp_arr[exit_bar]
                 else:
-                    frict_base = sp_arr[eb] * (1.0 + cfg.slippage_frac) + cfg.commission_px
+                    frict_base = sp_arr[eb] + slip_px + cfg.commission_px
             else:
                 frict_base = 0.0
             swap_days = _count_rollover_days(self.t[eb], self.t[exit_bar], cfg.triple_wednesday_swap)
@@ -402,7 +425,18 @@ class BacktestContext:
         def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, lots):
             tp_d = float(sig.tp_dist[j]) if (sig.tp_dist is not None and np.isfinite(sig.tp_dist[j]) and sig.tp_dist[j] > 0) else None
             tr_m = float(sig.trail_atr_mult[j]) if (sig.trail_atr_mult is not None and np.isfinite(sig.trail_atr_mult[j]) and sig.trail_atr_mult[j] > 0) else 0.0
-            mh = int(sig.max_hold_bars[j]) if (sig.max_hold_bars is not None and np.isfinite(sig.max_hold_bars[j]) and sig.max_hold_bars[j] > 0) else cfg.lookahead
+            explicit_mh = (sig.max_hold_bars is not None and np.isfinite(sig.max_hold_bars[j]) and sig.max_hold_bars[j] > 0)
+            has_strat_exit = (
+                (tp_d is not None) or (tr_m > 0)
+                or (sig.exit_signal is not None) or (sig.exit_stop_px is not None)
+                or cfg.reverse_on_signal
+            )
+            if explicit_mh:
+                mh = int(sig.max_hold_bars[j])
+            elif has_strat_exit and not cfg.enforce_lookahead_with_strategy_exit:
+                mh = None  # let strategy exit / channel stop manage exit without arbitrary bar cutoff
+            else:
+                mh = cfg.lookahead
             eod = bool(cfg.eod_flatten or (sig.eod_flatten is not None and sig.eod_flatten[j] != 0))
             sm = float(sig.size_mult[j]) if (sig.size_mult is not None and np.isfinite(sig.size_mult[j]) and sig.size_mult[j] > 0) else 1.0
             return {
@@ -428,7 +462,7 @@ class BacktestContext:
                 stay = []
                 for pos in open_pos:
                     if es == 2 or es == pos["d"]:
-                        ask_o = sp_arr[b] if (pos["d"] < 0 and cfg.ask_short_triggers) else 0.0
+                        ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
                         _close_pos(pos, b, self.O[b] + ask_o, "signal_exit")
                     else:
                         stay.append(pos)
@@ -442,7 +476,7 @@ class BacktestContext:
                         stay = []
                         for pos in open_pos:
                             if pos["d"] == -d_sig:
-                                ask_o = sp_arr[b] if (pos["d"] < 0 and cfg.ask_short_triggers) else 0.0
+                                ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
                                 _close_pos(pos, b, self.O[b] + ask_o, "reversal")
                             else:
                                 stay.append(pos)
@@ -512,7 +546,7 @@ class BacktestContext:
             is_eod_bar = (b + 1 >= max_exit_bar) or (day_id[b + 1] != day_id[b])
             for pos in open_pos:
                 d = pos["d"]; r = pos["r"]; ent = pos["entry"]
-                ask_off = sp_arr[b] if (d < 0 and cfg.ask_short_triggers) else 0.0
+                ask_off = sp_arr[b] if (use_ask_short and d < 0) else 0.0
                 fav_px = self.H[b] if d > 0 else (self.L[b] + ask_off)
                 adv_px = self.L[b] if d > 0 else (self.H[b] + ask_off)
                 pos["mfe"] = max(pos["mfe"], float(d * (fav_px - ent) / r))
@@ -522,6 +556,15 @@ class BacktestContext:
                 if pos["trail_px"] is not None:
                     stop_px = max(stop_px, pos["trail_px"]) if d > 0 else min(stop_px, pos["trail_px"])
 
+                # Optional causal exit/channel stop level known at bar j = b - 1
+                used_exit_stop = False
+                if sig.exit_stop_px is not None and np.isfinite(sig.exit_stop_px[j]):
+                    c_stop = float(sig.exit_stop_px[j])
+                    if d > 0 and c_stop > stop_px:
+                        stop_px = c_stop; used_exit_stop = True
+                    elif d < 0 and c_stop < stop_px:
+                        stop_px = c_stop; used_exit_stop = True
+
                 stopped = (self.L[b] <= stop_px) if d > 0 else ((self.H[b] + ask_off) >= stop_px)
                 if stopped:
                     if pos["just_filled"]:
@@ -530,16 +573,25 @@ class BacktestContext:
                         o_eff = self.O[b] + ask_off
                         gapped = (o_eff <= stop_px) if d > 0 else (o_eff >= stop_px)
                         fill_px = o_eff if (cfg.gap_fills and gapped) else stop_px
-                    out_lbl = "trailing_sl" if (pos["trail_px"] is not None or pos["sl_r"] > -0.999) else "sl"
+                    if used_exit_stop:
+                        out_lbl = str(getattr(self.strategy, "EXIT_STOP_LABEL", "channel_exit"))
+                    else:
+                        out_lbl = "trailing_sl" if (pos["trail_px"] is not None or pos["sl_r"] > -0.999) else "sl"
                     _close_pos(pos, b, fill_px, out_lbl)
                     continue
 
+                # Skip legacy partial ladder if strategy relies solely on exit_signal / channel exit / trailing
+                use_legacy_stages = (
+                    (sig.exit_signal is None or not np.any(sig.exit_signal != 0))
+                    and (sig.exit_stop_px is None or not np.any(np.isfinite(sig.exit_stop_px)))
+                    and (pos["trail_mult"] <= 0)
+                )
                 if pos["tp_px"] is not None:
                     tp_hit = (self.H[b] >= pos["tp_px"]) if d > 0 else ((self.L[b] + ask_off) <= pos["tp_px"])
                     if tp_hit:
                         _close_pos(pos, b, pos["tp_px"], "tp")
                         continue
-                else:
+                elif use_legacy_stages:
                     for idx_s, (lv, frac, slt) in enumerate(stages):
                         if pos["trig"][idx_s]: continue
                         tgt = ent + d * lv * r
@@ -563,8 +615,10 @@ class BacktestContext:
                 held = b - pos["e"] + 1
                 if pos["eod"] and is_eod_bar:
                     _close_pos(pos, b, self.C[b] + ask_off, "eod_flatten")
-                elif held >= pos["max_hold"] or b + 1 >= max_exit_bar:
+                elif pos["max_hold"] is not None and held >= pos["max_hold"]:
                     _close_pos(pos, b, self.C[b] + ask_off, "timeout")
+                elif b + 1 >= max_exit_bar:
+                    _close_pos(pos, b, self.C[b] + ask_off, "end_of_data")
                 else:
                     still_open.append(pos)
             open_pos = still_open

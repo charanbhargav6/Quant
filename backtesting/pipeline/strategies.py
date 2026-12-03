@@ -43,6 +43,7 @@ class Signals:
     risk_dist: np.ndarray            # price units, NaN => engine uses ATR*sl_mult
     # Optional strategy-driven execution fields (backtest_only until live engine parity is added)
     exit_signal: Optional[np.ndarray] = None      # +1 close longs, -1 close shorts, 2 close all at next bar open
+    exit_stop_px: Optional[np.ndarray] = None     # causal resting exit/channel stop level computed at bar j, active on bar j+1
     tp_dist: Optional[np.ndarray] = None          # price units, finite >0 overrides partial ladder with direct TP target
     trail_atr_mult: Optional[np.ndarray] = None   # Chandelier/ATR trailing multiple (ratcheted on completed bars)
     max_hold_bars: Optional[np.ndarray] = None    # per-signal bar timeout override
@@ -50,14 +51,15 @@ class Signals:
     order_type: Optional[np.ndarray] = None       # 0=market(O[e]), 1=limit, 2=stop
     limit_price: Optional[np.ndarray] = None      # pending trigger price when order_type in (1, 2)
     size_mult: Optional[np.ndarray] = None        # relative risk multiplier (NaN/None => 1.0)
+    slippage_px: Optional[np.ndarray] = None      # dynamic per-bar slippage in price units (optional override)
 
     @staticmethod
     def empty(n):
         return Signals(np.zeros(n, np.int8), np.zeros(n), np.zeros(n, np.int8), np.full(n, np.nan))
 
 OPTIONAL_SIGNAL_FIELDS = (
-    "risk_dist", "exit_signal", "tp_dist", "trail_atr_mult",
-    "max_hold_bars", "eod_flatten", "order_type", "limit_price", "size_mult",
+    "risk_dist", "exit_signal", "exit_stop_px", "tp_dist", "trail_atr_mult",
+    "max_hold_bars", "eod_flatten", "order_type", "limit_price", "size_mult", "slippage_px",
 )
 
 def has_custom_execution_fields(sig: "Signals") -> list[str]:
@@ -65,6 +67,8 @@ def has_custom_execution_fields(sig: "Signals") -> list[str]:
     used = []
     if sig.exit_signal is not None and np.any(sig.exit_signal != 0):
         used.append("exit_signal")
+    if sig.exit_stop_px is not None and np.any(np.isfinite(sig.exit_stop_px)):
+        used.append("exit_stop_px")
     if sig.tp_dist is not None and np.any(np.isfinite(sig.tp_dist) & (sig.tp_dist > 0)):
         used.append("tp_dist")
     if sig.trail_atr_mult is not None and np.any(np.isfinite(sig.trail_atr_mult) & (sig.trail_atr_mult > 0)):
@@ -90,6 +94,10 @@ class Strategy:
     ALLOW_REVERSAL: bool = False
     EOD_FLATTEN: bool = False
     PENDING_TTL_BARS: int = 10
+    EXIT_STOP_LABEL: str = "channel_exit"
+    # Optional strategy-specific execution/risk rules overriding global defaults (e.g. max_open, sl_mult, risk_per_trade)
+    EXECUTION_RULES: dict = {}
+    PARTIAL_STAGES: Optional[list] = None
     def __init__(self, params=None, **meta):
         self.params = {p.name: p.default for p in self.PARAMS}
         self.params.update(params or {})

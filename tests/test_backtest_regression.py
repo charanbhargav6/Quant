@@ -82,6 +82,7 @@ def compute_snapshot() -> dict:
     out = {}
     for name, strat, sym, run_phases in cases:
         ctx = BacktestContext(df, sym, strat, contract_size=100_000.0, deposit=10_000.0, leverage=100)
+        ctx.base_cfg = ctx.config(allow_session_gaps=False, ask_short_triggers=False, use_exit_spread=False)
         res = ctx.run()
         m = summarize(res["trades"])
         cz = causality_check(strat, df.iloc[-3000:].reset_index(drop=True), n_samples=6)
@@ -93,7 +94,7 @@ def compute_snapshot() -> dict:
         }
         if run_phases and len(res["trades"]) >= 30:
             mc = run_monte_carlo(res["trades"])
-            wf = run_wfo(ctx)
+            wf = run_wfo(ctx, clip_is_exits=False, purge_bars=0, embargo_bars=0)
             se = run_sensitivity(ctx)
             entry["phases"] = {
                 "mc": {"status": mc["status"], "checks": mc["checks"]},
