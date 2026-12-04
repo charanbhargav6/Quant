@@ -78,3 +78,57 @@ def test_broker_d1_rollover_differs_from_utc_d1():
 
     ctx_brk = BacktestContext(df_1h, "EURUSD=X", _NoopStrat(), contract_size=100_000.0, bar_minutes=60, d1_mode="broker")
     assert len(ctx_brk.htf["1d"]) >= 5
+
+
+def test_zero_spread_causal_fill_across_timeframes_and_resampling(tmp_path):
+    # 1) MT5 D1 export with leading zeros + mid-series zeros + late wider spread (must NOT leak backward!)
+    n = 80
+    days = pd.date_range("2024-01-02", periods=n, freq="B", tz="UTC")
+    sp_pts = np.full(n, 10, dtype=int)
+    sp_pts[:15] = 0          # leading zero-spread history
+    sp_pts[30:40] = 0        # mid-series zeros
+    sp_pts[60:] = 90         # late high-spread regime (must NOT leak back into bar 35!)
+    tsv = tmp_path / "EURUSD_D1_ZERO.csv"
+    pd.DataFrame({
+        "<DATE>": days.strftime("%Y.%m.%d"),
+        "<OPEN>": np.full(n, 1.10000), "<HIGH>": np.full(n, 1.10200),
+        "<LOW>": np.full(n, 1.09800), "<CLOSE>": np.full(n, 1.10100),
+        "<TICKVOL>": np.full(n, 5000), "<VOL>": np.zeros(n, dtype=int),
+        "<SPREAD>": sp_pts,
+    }).to_csv(tsv, sep="\t", index=False)
+
+    bars_d1, q_d1, meta_d1 = load_ohlcv_file(tsv, symbol="EURUSD=X", contract_size=100_000.0)
+    assert q_d1["zero_spread_pct"] == 0.0
+    assert meta_d1["zero_spread_filled"]["count"] == 25
+    assert meta_d1["zero_spread_filled"]["method"] == "causal_expanding_positive_median"
+    assert (bars_d1["spread"] > 0).all()
+    # Mid-series zero at index 35 uses causal prior median (0.00010), NOT contaminated by future 90-pt spreads!
+    assert np.isclose(bars_d1["spread"].iloc[35], 0.00010, atol=1e-7)
+    assert np.isclose(bars_d1["spread"].iloc[0], 0.00010, atol=1e-7)
+
+    # 2) Intraday 15m -> 1h resampling: zero sub-bars must NOT dilute valid sub-bar quotes, and all-zero hours fill cleanly
+    t15 = pd.date_range("2025-02-03T00:00:00Z", periods=32, freq="15min", tz="UTC")
+    sp15 = np.full(32, 0.00020)
+    sp15[0] = 0.0; sp15[1] = 0.0   # half of hour 0 is zero -> hour 0 should still average 0.00020, NOT 0.00010!
+    sp15[8:12] = 0.0               # entire hour 2 is zero -> must get filled causally to 0.00020
+    df15 = pd.DataFrame({
+        "time": t15, "open": np.full(32, 1.10), "high": np.full(32, 1.101),
+        "low": np.full(32, 1.099), "close": np.full(32, 1.1005),
+        "volume": np.full(32, 100.0), "spread": sp15,
+    })
+    p15 = tmp_path / "eurusd_15m.csv"
+    df15.to_csv(p15, index=False)
+    h1_bars, q_h1, _ = load_ohlcv_file(p15, symbol="EURUSD=X", target_minutes=60, contract_size=100_000.0)
+    assert q_h1["zero_spread_pct"] == 0.0
+    assert np.isclose(h1_bars["spread"].iloc[0], 0.00020, atol=1e-7)
+    assert np.isclose(h1_bars["spread"].iloc[2], 0.00020, atol=1e-7)
+
+    # 3) All-zero spread file must refuse to invent a guessed spread
+    df_all0 = df15.copy()
+    df_all0["spread"] = 0.0
+    p0 = tmp_path / "all_zero.csv"
+    df_all0.to_csv(p0, index=False)
+    b0, q0, m0 = load_ohlcv_file(p0, symbol="EURUSD=X", contract_size=100_000.0)
+    assert m0["zero_spread_filled"]["all_zero"] is True
+    assert q0["zero_spread_pct"] == 100.0
+    assert (b0["spread"] == 0.0).all()

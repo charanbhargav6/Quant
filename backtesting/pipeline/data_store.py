@@ -99,6 +99,50 @@ def _shift_to_broker_clock(ts: pd.Series) -> pd.Series:
     offs = clk.offset_hours(ts)
     return ts + pd.to_timedelta(offs, unit="h")
 
+def _fill_zero_spreads(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """
+    Replace missing/zero spreads using a causal data-derived positive estimate.
+    - All positive -> no-op.
+    - All <= 0 -> leave as 0.0 (never guess a fixed spread) and flag all_zero=True.
+    - Mixed -> causal expanding median of prior positive spreads (leading zeros before the
+      first positive bar use the earliest observed positive window median).
+    """
+    if df is None or df.empty or "spread" not in df.columns:
+        return df, {"count": 0, "all_zero": False, "method": "none"}
+    out = df.copy()
+    sp = pd.to_numeric(out["spread"], errors="coerce")
+    pos = sp.where(sp > 0, np.nan)
+    n_pos = int(pos.notna().sum())
+    if n_pos == 0:
+        out["spread"] = sp.fillna(0.0).clip(lower=0.0)
+        if "spread_max" in out.columns:
+            out["spread_max"] = pd.to_numeric(out["spread_max"], errors="coerce").fillna(out["spread"]).clip(lower=0.0)
+        return out, {"count": 0, "all_zero": True, "method": "none"}
+    bad = (~sp.notna()) | (sp <= 0)
+    n_bad = int(bad.sum())
+    if n_bad == 0:
+        if "spread_max" in out.columns:
+            sm = pd.to_numeric(out["spread_max"], errors="coerce")
+            out["spread_max"] = np.maximum(sm.fillna(sp), sp)
+        return out, {"count": 0, "all_zero": False, "method": "none"}
+    exp_med = pos.expanding(min_periods=1).median().ffill()
+    early_med = float(pos.dropna().iloc[:min(20, n_pos)].median())
+    fill_series = exp_med.fillna(early_med)
+    sp_clean = sp.where(~bad, fill_series)
+    out["spread"] = sp_clean
+    if "spread_max" in out.columns:
+        sm = pd.to_numeric(out["spread_max"], errors="coerce")
+        sm_pos = sm.where(sm > 0, np.nan)
+        sm_clean = sm_pos.where(sm_pos.notna(), sp_clean)
+        out["spread_max"] = np.maximum(sm_clean, sp_clean)
+    return out, {
+        "count": n_bad,
+        "all_zero": False,
+        "method": "causal_expanding_positive_median",
+        "median_fill_px": round(float(sp_clean[bad].median()), 8),
+    }
+
+
 def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> pd.DataFrame:
     """Resample OHLCV+spread DataFrame upward cleanly to `minutes`."""
     if bars.empty:
@@ -118,6 +162,13 @@ def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> p
     if vol_col not in x.columns:
         x[vol_col] = 0.0
 
+    sp_raw = pd.to_numeric(x[sp_col], errors="coerce")
+    has_pos_sp = bool((sp_raw > 0).any())
+    # Exclude zero/missing sub-bar spreads from volume-weighted bar averages when real quotes exist
+    x["_sp_v"] = sp_raw.where(sp_raw > 0, np.nan) if has_pos_sp else sp_raw.fillna(0.0)
+    sm_raw = pd.to_numeric(x["spread_max"], errors="coerce")
+    x["_sm_v"] = sm_raw.where(sm_raw > 0, np.nan) if (sm_raw > 0).any() else x["_sp_v"]
+
     # Broker D1 alignment shifts UTC -> server time before calendar-day aggregation
     if minutes == 1440 and d1_mode == "broker":
         srv = _shift_to_broker_clock(x["time"])
@@ -127,31 +178,31 @@ def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> p
             "time": g["time"].first(),
             "open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
             "close": g["close"].last(), "volume": g[vol_col].sum(),
-            "spread_max": g["spread_max"].max(), "real_volume": g["real_volume"].sum(),
+            "spread_max": g["_sm_v"].max(), "real_volume": g["real_volume"].sum(),
         })
-        w = x[vol_col].astype(float)
-        sw = (x[sp_col].fillna(0) * w).groupby(x["_grp"]).sum()
+        w = x[vol_col].astype(float).where(x["_sp_v"].notna(), 0.0)
+        sw = (x["_sp_v"].fillna(0.0) * w).groupby(x["_grp"]).sum()
         ws = w.groupby(x["_grp"]).sum()
-        out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x.groupby("_grp")[sp_col].mean())
+        out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x.groupby("_grp")["_sp_v"].mean())
         out = out.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
-        out["spread"] = out["spread"].fillna(out["spread"].median() if out["spread"].notna().any() else 0.0)
+        out, _ = _fill_zero_spreads(out)
         return out
 
     x = x.set_index("time")
-    w = x[vol_col].astype(float)
+    w = x[vol_col].astype(float).where(x["_sp_v"].notna(), 0.0)
     rule = "W-SUN" if minutes >= 10080 else f"{minutes}min"
     kw = {"closed": "right", "label": "left"} if rule == "W-SUN" else {"closed": "left", "label": "left"}
     g = x.resample(rule, **kw)
     out = pd.DataFrame({
         "open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
         "close": g["close"].last(), "volume": g[vol_col].sum(),
-        "spread_max": g["spread_max"].max(), "real_volume": g["real_volume"].sum(),
+        "spread_max": g["_sm_v"].max(), "real_volume": g["real_volume"].sum(),
     })
-    sw = (x[sp_col].fillna(0) * w).resample(rule, **kw).sum()
+    sw = (x["_sp_v"].fillna(0.0) * w).resample(rule, **kw).sum()
     ws = w.resample(rule, **kw).sum()
-    out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x[sp_col].resample(rule, **kw).mean())
+    out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x["_sp_v"].resample(rule, **kw).mean())
     out = out.dropna(subset=["open", "high", "low", "close"]).reset_index()
-    out["spread"] = out["spread"].fillna(out["spread"].median() if out["spread"].notna().any() else 0.0)
+    out, _ = _fill_zero_spreads(out)
     return out
 
 def build_bars(m1: pd.DataFrame, minutes: int = None, d1_mode: str = "utc") -> pd.DataFrame:
@@ -263,6 +314,7 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
 
     df = raw[["time", "open", "high", "low", "close", "volume", "spread", "spread_max", "real_volume"]].dropna(subset=["open", "high", "low", "close"])
     df = df.sort_values("time").drop_duplicates("time").reset_index(drop=True)
+    df, zero_fill_info = _fill_zero_spreads(df)
     if len(df) >= 2:
         inferred_min = max(1, int(round(df["time"].diff().dt.total_seconds().median() / 60.0)))
     else:
@@ -279,6 +331,7 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
         "symbol": symbol, "source_file": str(p), "native_minutes": inferred_min,
         "bar_minutes": eff_min, "data_hash": dhash, "contract_size": contract_size,
         "spread_conversion": spread_note,
+        "zero_spread_filled": zero_fill_info,
         "volume_kind": "real" if df["real_volume"].sum() > 0 else "tick_count",
     }
     return df, q, meta
