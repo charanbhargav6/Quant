@@ -189,3 +189,47 @@ def test_bt_promote_symbol_blocks_backtest_only_runs(tmp_path, monkeypatch):
     resp = app.test_client().post(f"/api/backtests/{jid}/promote_symbol")
     assert resp.status_code == 422
     assert "Backtest-only" in resp.get_json()["error"]
+
+
+def test_pyramiding_max_open_independent_units_and_mtm():
+    from backtesting.pipeline.engine import summarize
+    # 40 hourly bars: uptrend across bars 4..18, dip at bar 12, then channel stop exit at bar 18
+    n = 40
+    times = pd.date_range("2025-06-02T00:00:00Z", periods=n, freq="1h", tz="UTC")
+    c = np.full(n, 100.0)
+    c[4:18] = np.linspace(100.5, 114.5, 14)
+    c[12] = 104.0  # temporary dip while 3 units are already open (MTM check)
+    c[18:] = 106.0
+    o = np.r_[100.0, c[:-1]]
+    h = np.maximum(o, c) + 0.3
+    l = np.minimum(o, c) - 0.3
+    df = pd.DataFrame({"time": times, "open": o, "high": h, "low": l, "close": c,
+                       "volume": np.full(n, 200.0), "spread": np.full(n, 0.1)})
+
+    class _PyramidStrat(Strategy):
+        key = "pyr_test"
+        GATE_POLICY = "agnostic"
+        EXECUTION_RULES = {"max_open": 3}
+        def generate(self, d):
+            out = Signals.empty(len(d))
+            out.exit_stop_px = np.full(len(d), np.nan)
+            # 4 consecutive buy signals at bars 4, 6, 8, 10 -> 4th must hit max_open=3!
+            for j in (4, 6, 8, 10):
+                out.direction[j] = 1
+                out.risk_dist[j] = 8.0
+            out.exit_stop_px[17] = 107.0  # triggers channel_exit on bar 18 for all 3 open units
+            return out
+
+    ctx = BacktestContext(df, "EURUSD=X", _PyramidStrat(), contract_size=100.0, bar_minutes=60)
+    res = ctx.run(apply_costs=False)
+    assert res["skipped"]["position_open"] == 1
+    assert len(res["trades"]) == 3
+    # Entries at bar 5, 7, 9 all exited at bar 18 via channel_exit
+    assert [t["e"] for t in res["trades"]] == [5, 7, 9]
+    assert all(t["xb"] == 18 and t["o"] == "channel_exit" for t in res["trades"])
+    assert res["trades"][0]["ep"] < res["trades"][1]["ep"] < res["trades"][2]["ep"]
+
+    # Overlapping 3-unit dip at bar 12 produces larger MTM drawdown than any single unit
+    m = summarize(res["trades"], ctx=ctx)
+    assert m["mtm_max_dd_r"] > 0.5
+    assert m["exposure_pct"] > 0.0

@@ -54,6 +54,10 @@ def _settings_snapshot() -> dict:
         "lookahead_bars": S.LOOKAHEAD_BARS, "slippage_frac": S.SLIPPAGE_SPREAD_FRAC,
         "commission_per_lot": S.COMMISSION_PER_LOT_RT, "max_cost_r": S.MAX_COST_R,
         "min_trades": S.MIN_TRADES, "use_mtf_gate": S.USE_MTF_GATE, "use_bias_gate": S.USE_BIAS_GATE,
+        "HOLDOUT_ISOLATE": S.HOLDOUT_ISOLATE, "ENABLE_DSR_PBO_GATES": S.ENABLE_DSR_PBO_GATES,
+        "ALLOW_SESSION_GAPS": S.ALLOW_SESSION_GAPS, "ASK_SHORT_TRIGGERS": S.ASK_SHORT_TRIGGERS,
+        "USE_EXIT_SPREAD": S.USE_EXIT_SPREAD, "SCALE_WINDOWS_BY_TF": S.SCALE_WINDOWS_BY_TF,
+        "D1_ROLLOVER_MODE": S.D1_ROLLOVER_MODE, "WFO": dict(S.WFO),
     }
 
 def _gate_backtest(m):

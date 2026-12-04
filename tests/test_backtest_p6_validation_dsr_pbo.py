@@ -80,3 +80,59 @@ def test_single_use_holdout_audit_and_taint_detection(tmp_path, monkeypatch):
     assert j2["summary"]["holdout_tainted"] is True
     assert snap2["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["eval_index"] == 2
     assert "HOLDOUT" in (j2["verdict"] or "") or snap2["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["tainted"]
+
+
+def test_full_runner_pipeline_under_new_strict_defaults_and_low_freq_inconclusive(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_defaults.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(S, "COUNCIL_ON_PHASE_FAILURE", False)
+    monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
+
+    # 1) Minimal default opts (no manual toggles!) activates all strict safety & realism defaults
+    n = 18000
+    rng = np.random.default_rng(31415)
+    times = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
+    rets = 0.00022 * np.sin(np.linspace(0, 14 * np.pi, n)) + rng.normal(0.0, 0.0008, n)
+    c = 1.10 * np.exp(np.cumsum(rets))
+    o = np.r_[1.10, c[:-1]]
+    h = np.maximum(o, c) + np.abs(rng.normal(0, 0.0004, n))
+    l = np.minimum(o, c) - np.abs(rng.normal(0, 0.0004, n))
+    csv_15m = tmp_path / "default_15m.csv"
+    pd.DataFrame({"time": times, "open": o, "high": h, "low": l, "close": c,
+                  "volume": np.full(n, 200.0), "spread": np.full(n, 0.0001)}).to_csv(csv_15m, index=False)
+
+    opts_default = {"data_path": str(csv_15m), "timeframe": "15m", "contract_size": 100_000.0, "cache_only": True}
+    jid = store.create_job("custom:ema_cross_smoke", "EURUSD=X", 150, opts_default, name="StrictDefaults", lineage_id="lin_def")
+    runner.run_job(jid)
+    job = store.get_job(jid)
+    snap = store.read_snapshot(jid)
+    assert job["status"] == "completed"
+    st_snap = job["provenance"]["settings"]
+    assert st_snap["HOLDOUT_ISOLATE"] is True
+    assert st_snap["ENABLE_DSR_PBO_GATES"] is True
+    assert st_snap["ALLOW_SESSION_GAPS"] is True
+    assert st_snap["ASK_SHORT_TRIGGERS"] is True
+    assert st_snap["USE_EXIT_SPREAD"] is True
+    assert st_snap["WFO"]["CLIP_IS_EXITS"] is True
+    assert st_snap["WFO"]["PURGE_BARS"] >= 5
+    assert st_snap["WFO"]["EMBARGO_BARS"] >= 5
+    assert snap["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["isolated"] is True
+    assert snap["phases"]["sensitivity"]["detail"]["multiple_testing"]["dsr"] is not None
+    assert job["summary"]["dsr"] is not None
+
+    # 2) Low-frequency D1 data (< MIN_TRADES) under default opts cleanly yields INCONCLUSIVE (never crash or fake PASS)
+    n_d1 = 300
+    d1_times = pd.date_range("2024-01-01", periods=n_d1, freq="B", tz="UTC")
+    dc = 1.10 + np.linspace(0.0, 0.05, n_d1)
+    do = np.r_[1.10, dc[:-1]]
+    csv_d1 = tmp_path / "low_freq_d1.csv"
+    pd.DataFrame({"time": d1_times, "open": do, "high": np.maximum(do, dc) + 0.002,
+                  "low": np.minimum(do, dc) - 0.002, "close": dc,
+                  "volume": np.full(n_d1, 1000.0), "spread": np.full(n_d1, 0.0001)}).to_csv(csv_d1, index=False)
+    jid_low = store.create_job("custom:ema_cross_smoke", "EURUSD=X", 300,
+                               {"data_path": str(csv_d1), "timeframe": "1d", "contract_size": 100_000.0, "cache_only": True},
+                               name="LowFreqD1", lineage_id="lin_d1")
+    runner.run_job(jid_low)
+    job_low = store.get_job(jid_low)
+    assert job_low["status"] in ("inconclusive", "completed")
+    assert "INCONCLUSIVE" in (job_low["verdict"] or "")
