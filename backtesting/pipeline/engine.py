@@ -303,8 +303,10 @@ class BacktestContext:
                 ts_j = pd.Timestamp(int(self.t[j]), tz="UTC")
                 ts_e = pd.Timestamp(int(self.t[e]), tz="UTC")
                 if self.bar_ns >= 86_400 * 10**9:
-                    is_weekend_gap = dt_ns <= 4 * 86_400 * 10**9
-                elif ts_j.dayofweek == 4 and ts_e.dayofweek in (6, 0) and dt_ns <= 60 * 3_600 * 10**9:
+                    is_weekend_gap = dt_ns <= max(4 * 86_400 * 10**9, 2 * self.bar_ns)
+                elif ts_j.dayofweek == 4 and ts_e.dayofweek in (6, 0, 1) and dt_ns <= 84 * 3_600 * 10**9:
+                    is_weekend_gap = True
+                elif ts_j.date() != ts_e.date() and dt_ns <= 20 * 3_600 * 10**9:
                     is_weekend_gap = True
             if not is_weekend_gap:
                 skipped["data_gap"] += 1
@@ -718,12 +720,17 @@ def _compute_mtm_stats(trades, ctx, risk: float):
         rd = float(t.get("sl_dist") or 0.0)
         d = int(t["d"])
         if rd > 0 and xb > eb:
+            if t.get("pnl_usd") is not None and getattr(ctx, "contract_size", None) and t.get("size"):
+                eq_before = max(1e-9, float(t.get("equity_after", 0.0)) - float(t["pnl_usd"]))
+                eff_mult = (float(t["size"]) * rd * float(ctx.contract_size)) / max(1e-9, eq_before * risk)
+            else:
+                eff_mult = float(t.get("size_mult", 1.0))
             # Floating unrealized R while trade is open prior to exit bar xb
             sl = slice(eb, xb)
-            flt_c = d * (ctx.C[sl] - ep) / rd
+            flt_c = (d * (ctx.C[sl] - ep) / rd) * eff_mult
             open_float[sl] += flt_c
             adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
-            worst_bar_float[sl] += d * (adv_px - ep) / rd
+            worst_bar_float[sl] += (d * (adv_px - ep) / rd) * eff_mult
     realized_cum = np.cumsum(realized_by_bar)
     eq_close = realized_cum + open_float
     eq_low = realized_cum + np.minimum(open_float, worst_bar_float)
@@ -733,13 +740,21 @@ def _compute_mtm_stats(trades, ctx, risk: float):
     ts_days = pd.to_datetime(ctx.t, unit="ns", utc=True).normalize()
     s_eq = pd.Series(eq_close * risk, index=ts_days).groupby(level=0).last()
     s_ret = s_eq.diff().fillna(s_eq.iloc[0])
-    if len(s_ret) > 5:
-        s_ret = s_ret[s_ret.index.dayofweek < 5]
+    bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES)
+    has_weekends = bool(len(s_ret) > 5 and (s_ret.index.dayofweek >= 5).mean() > 0.15)
+    if bm >= 10080:
+        ann_periods = 52.0
+    elif has_weekends:
+        ann_periods = 365.0
+    else:
+        if len(s_ret) > 5:
+            s_ret = s_ret[s_ret.index.dayofweek < 5]
+        ann_periods = 252.0
     mtm_sd = float(s_ret.std(ddof=1)) if len(s_ret) > 1 else 0.0
-    mtm_sharpe = float(s_ret.mean() / mtm_sd * np.sqrt(252)) if mtm_sd > 0 else 0.0
+    mtm_sharpe = float(s_ret.mean() / mtm_sd * np.sqrt(ann_periods)) if mtm_sd > 0 else 0.0
     down = s_ret[s_ret < 0]
     down_dev = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 0.0
-    mtm_sortino = float(s_ret.mean() / down_dev * np.sqrt(252)) if down_dev > 0 else (99.0 if s_ret.mean() > 0 else 0.0)
+    mtm_sortino = float(s_ret.mean() / down_dev * np.sqrt(ann_periods)) if down_dev > 0 else (99.0 if s_ret.mean() > 0 else 0.0)
     return {
         "mtm_max_dd_r": round(mtm_dd_r, 3),
         "mtm_max_dd_pct": round(mtm_dd_r * risk * 100.0, 2),
@@ -755,7 +770,8 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
                 "avg_cost_r": 0.0, "expectancy_gross_r": 0.0, "equity": [],
                 "cagr_pct": 0.0, "calmar": 0.0, "sortino": 0.0, "exposure_pct": 0.0,
                 "avg_bars_held": 0.0, "avg_mae_r": 0.0, "avg_mfe_r": 0.0,
-                "mtm_max_dd_r": 0.0, "mtm_max_dd_pct": 0.0, "mtm_sharpe": 0.0, "yearly_breakdown": {}}
+                "mtm_max_dd_r": 0.0, "mtm_max_dd_pct": 0.0, "mtm_sharpe": 0.0, "mtm_sortino": 0.0,
+                "yearly_breakdown": {}}
     r = np.array([t["r"] for t in trades]); rg = np.array([t["rg"] for t in trades])
     order = np.argsort([t["x"] for t in trades], kind="stable"); ro = r[order]
     cum = np.cumsum(ro); peak = np.maximum.accumulate(np.maximum(cum, 0)); dd_r = float((peak - cum).max())
@@ -763,13 +779,27 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
     sd = r.std(ddof=1) if n > 1 else 0.0
     xs = pd.to_datetime([trades[i]["x"] for i in order], unit="ns", utc=True).normalize()
     daily = pd.Series(ro * risk, index=xs).groupby(level=0).sum()
-    if len(daily) > 1:
+    bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES) if ctx is not None else 0
+    ctx_weekends = bool(ctx is not None and ctx.n > 5 and (pd.to_datetime(ctx.t, unit="ns", utc=True).dayofweek >= 5).mean() > 0.15)
+    if bm >= 10080 and len(daily) > 1:
+        w_s = daily.resample("W-SUN").sum()
+        full = w_s.reindex(pd.date_range(w_s.index.min(), w_s.index.max(), freq="W-SUN", tz="UTC"), fill_value=0.0)
+        ann_closed = 52.0
+    elif len(daily) > 1:
         full = daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D", tz="UTC"), fill_value=0.0)
-        full = full[full.index.dayofweek < 5] if len(full) > 5 else full
-        sharpe = float(full.mean() / full.std(ddof=1) * np.sqrt(252)) if full.std(ddof=1) > 0 else 0.0
+        if ctx is not None and ctx_weekends:
+            ann_closed = 365.0
+        else:
+            full = full[full.index.dayofweek < 5] if len(full) > 5 else full
+            ann_closed = 252.0
+    else:
+        full = daily
+        ann_closed = 252.0
+    if len(full) > 1:
+        sharpe = float(full.mean() / full.std(ddof=1) * np.sqrt(ann_closed)) if full.std(ddof=1) > 0 else 0.0
         down = full[full < 0]
         down_dev = float(np.sqrt(np.mean(down ** 2))) if len(down) > 0 else 0.0
-        sortino = float(full.mean() / down_dev * np.sqrt(252)) if down_dev > 0 else (99.0 if full.mean() > 0 else 0.0)
+        sortino = float(full.mean() / down_dev * np.sqrt(ann_closed)) if down_dev > 0 else (99.0 if full.mean() > 0 else 0.0)
     else:
         sharpe = 0.0; sortino = 0.0
     step = max(1, len(cum) // curve_points)
@@ -842,5 +872,6 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
            "mtm_max_dd_r": mtm["mtm_max_dd_r"] if mtm else None,
            "mtm_max_dd_pct": mtm["mtm_max_dd_pct"] if mtm else None,
            "mtm_sharpe": mtm["mtm_sharpe"] if mtm else None,
+           "mtm_sortino": mtm["mtm_sortino"] if mtm else None,
            "yearly_breakdown": yearly}
     return out
