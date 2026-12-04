@@ -141,3 +141,58 @@ def test_portfolio_backtest_heat_and_correlation_limits():
     syms = {t["sym"] for t in out["trades"]}
     assert "EURUSD=X" in syms and "XAUUSD=X" in syms
     assert out["skipped_portfolio"]["correlation"] >= 1
+
+
+def test_portfolio_compounding_heat_max_open_and_margin_caps():
+    # Orthogonal assets with deterministic +2R sequential & simultaneous trades
+    df_a = _trend_bars(80, step=0.25, seed=10)
+    df_b = _trend_bars(80, step=0.25, seed=11)
+
+    class _SeqWins(Strategy):
+        key = "seq_wins"
+        GATE_POLICY = "agnostic"
+        def generate(self, d):
+            out = Signals.empty(len(d))
+            out.tp_dist = np.full(len(d), np.nan)
+            out.size_mult = np.ones(len(d))
+            for j in (5, 35):
+                out.direction[j] = 1
+                out.risk_dist[j] = 0.5
+                out.tp_dist[j] = 1.0  # +2R
+                out.size_mult[j] = 1.5
+            return out
+
+    ctxs = {
+        "SYM_A": BacktestContext(df_a, "SYM_A", _SeqWins(), contract_size=100.0, bar_minutes=60),
+        "SYM_B": BacktestContext(df_b, "SYM_B", _SeqWins(), contract_size=100.0, bar_minutes=60),
+    }
+
+    # 1) Compounding: shared equity grows cleanly across sequential trades (respecting heat limit=2.0 -> 1.5 blocks 2nd!)
+    pf_cmp = PortfolioBacktest(
+        ctxs, deposit=10_000.0, leverage=20, max_total_open=4,
+        max_portfolio_heat_r=2.0, max_corr=0.99, sizing_mode="compounding",
+    )
+    out_cmp = pf_cmp.run(apply_costs=False, risk_per_trade=0.05)
+    assert out_cmp["skipped_portfolio"]["portfolio_heat"] >= 1
+    assert len(out_cmp["trades"]) == 2
+    assert out_cmp["metrics"]["ending_equity"] > 13_000.0
+    assert out_cmp["metrics"]["compounded_return_pct"] > 30.0
+    # Second trade sizes larger lots on compounded equity than first trade
+    assert out_cmp["trades"][1]["size"] > out_cmp["trades"][0]["size"]
+
+    # 2) max_total_open=1 rejects concurrent symbol even when heat allows it
+    pf_open1 = PortfolioBacktest(
+        ctxs, deposit=10_000.0, leverage=20, max_total_open=1,
+        max_portfolio_heat_r=5.0, max_corr=0.99, sizing_mode="compounding",
+    )
+    out_open1 = pf_open1.run(apply_costs=False, risk_per_trade=0.05)
+    assert out_open1["skipped_portfolio"]["max_total_open"] >= 1
+
+    # 3) Tiny deposit + leverage=1 + volume_min=1.0 triggers portfolio margin skip cleanly
+    pf_margin = PortfolioBacktest(
+        ctxs, deposit=50.0, leverage=1, max_total_open=5,
+        max_portfolio_heat_r=5.0, max_corr=0.99, sizing_mode="compounding",
+    )
+    out_margin = pf_margin.run(apply_costs=False, risk_per_trade=0.5, volume_min=1.0, volume_step=0.5)
+    assert out_margin["skipped_portfolio"]["margin"] >= 1
+    assert len(out_margin["trades"]) == 0

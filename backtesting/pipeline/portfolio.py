@@ -49,8 +49,8 @@ class PortfolioBacktest:
         close_series = {}
         for sym, ctx in self.contexts.items():
             run_kw = dict(over)
-            if self.sizing_mode == "compounding":
-                run_kw["sizing_mode"] = "compounding"
+            # Extract pure unit-R trades; PortfolioBacktest handles shared equity, margin & lot rounding
+            run_kw["sizing_mode"] = "additive_r"
             res = ctx.run(params=params_by_symbol.get(sym), **run_kw)
             per_sym_raw[sym] = res
             s = pd.Series(ctx.C, index=pd.to_datetime(ctx.t, unit="ns", utc=True)).pct_change()
@@ -60,9 +60,13 @@ class PortfolioBacktest:
         cand = []
         for sym, res in per_sym_raw.items():
             c_sz = self.contexts[sym].contract_size
-            risk_f = res["cfg"].risk_per_trade
+            cfg = res["cfg"]
             for t in res["trades"]:
-                cand.append({**t, "sym": sym, "_csize": c_sz, "_risk_f": risk_f})
+                cand.append({
+                    **t, "sym": sym, "_csize": c_sz, "_risk_f": float(cfg.risk_per_trade),
+                    "_vol_step": float(cfg.volume_step), "_vol_min": float(cfg.volume_min),
+                    "_vol_max": float(cfg.volume_max),
+                })
         cand.sort(key=lambda t: (t["t"], t["sym"]))
 
         active = []
@@ -113,16 +117,25 @@ class PortfolioBacktest:
                 free_m = max(0.0, equity - used_m)
                 raw_lots = (equity * t["_risk_f"] * cand_heat) / (max(1e-9, t["sl_dist"]) * c_sz)
                 max_lots = (free_m * max(1, self.leverage)) / (max(1e-9, t["ep"]) * c_sz)
-                lots = round(int(min(raw_lots, max_lots, 100.0) / 0.01) * 0.01, 4)
-                if lots < 0.01:
+                capped = min(raw_lots, max_lots, t["_vol_max"])
+                step = max(1e-6, t["_vol_step"])
+                lots = round(int(capped / step) * step, 6)
+                if lots < t["_vol_min"]:
                     skipped_portfolio["margin"] += 1
                     continue
-                pnl_usd = float(t["r"]) / max(1e-9, cand_heat) * (lots * t["sl_dist"] * c_sz)
+                unit_r = float(t["r"]) / max(1e-9, cand_heat)
+                unit_rg = float(t["rg"]) / max(1e-9, cand_heat)
+                unit_c = float(t["c"]) / max(1e-9, cand_heat)
+                risk_denom = max(1e-9, equity * t["_risk_f"])
+                pos_risk_usd = lots * t["sl_dist"] * c_sz
+                pnl_usd = unit_r * pos_risk_usd
                 rec["_lots"] = lots
                 rec["size"] = lots
                 rec["_pnl_usd"] = round(pnl_usd, 2)
                 rec["pnl_usd"] = round(pnl_usd, 2)
-                rec["r"] = round(pnl_usd / max(1e-9, equity * t["_risk_f"]), 4)
+                rec["r"] = round(pnl_usd / risk_denom, 4)
+                rec["rg"] = round((unit_rg * pos_risk_usd) / risk_denom, 4)
+                rec["c"] = round((unit_c * pos_risk_usd) / risk_denom, 4)
             active.append(rec)
             accepted.append({k: v for k, v in rec.items() if not k.startswith("_")})
 
@@ -130,7 +143,8 @@ class PortfolioBacktest:
             if self.sizing_mode == "compounding":
                 equity = max(0.0, equity + act["_pnl_usd"])
 
-        metrics = summarize(accepted, risk=S.RISK_PER_TRADE)
+        eff_risk = float(over.get("risk_per_trade", S.RISK_PER_TRADE))
+        metrics = summarize(accepted, risk=eff_risk)
         metrics["live_parity"] = False
         metrics["backtest_only"] = True
         metrics["unsupported_live_features"] = ["portfolio_simulation"]
@@ -138,7 +152,7 @@ class PortfolioBacktest:
             metrics["ending_equity"] = round(equity, 2)
             metrics["compounded_return_pct"] = round(((equity - self.deposit) / max(1e-9, self.deposit)) * 100.0, 2)
         by_symbol = {
-            sym: summarize([t for t in accepted if t["sym"] == sym])
+            sym: summarize([t for t in accepted if t["sym"] == sym], risk=eff_risk)
             for sym in self.contexts
         }
         return {
