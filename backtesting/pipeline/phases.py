@@ -126,8 +126,14 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
         oos_start = min(c - 1, b + max(0, eff_embargo)) if eff_embargo > 0 else b
         oos_exit_end = c if eff_clip else None
         best, best_score, best_is = None, -1e9, None
+        win_cache = {}
         for tr in trials:
-            res = ctx.run(tr, start=a, end=is_end, exit_end=is_exit_end); m = summarize(res["trades"], curve_points=2)
+            tk = tuple(sorted(tr.items()))
+            if tk not in win_cache:
+                res = ctx.run(tr, start=a, end=is_end, exit_end=is_exit_end); m = summarize(res["trades"], curve_points=2)
+                win_cache[tk] = (res, m)
+            else:
+                res, m = win_cache[tk]
             if trial_hook:
                 try:
                     trial_hook(window=wi + 1, split="is", params=tr, metrics=m, trades=res["trades"])
@@ -398,10 +404,11 @@ def compute_deflated_sharpe(returns, n_trials: int, var_sharpe_trials: float = N
         "var_sr": round(var_sr, 6),
     }
 
-def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8) -> dict:
+def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8, purge_bars: int = 0) -> dict:
     """
     Combinatorially Symmetric Cross-Validation (CSCV) Probability of Backtest Overfitting.
     `trial_matrix` has shape (T_bars, K_trials) of aligned per-bar returns.
+    `purge_bars` trims boundary bars from OOS blocks adjacent to IS blocks to avoid serial leakage.
     """
     M = np.asarray(trial_matrix, dtype=float)
     if M.ndim != 2 or M.shape[0] < 16 or M.shape[1] < 2:
@@ -414,11 +421,22 @@ def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8) -> dict:
         S_parts = 4
     edges = np.linspace(0, T, S_parts + 1, dtype=int)
     blocks = [M[edges[i]:edges[i + 1], :] for i in range(S_parts)]
+    pb = max(0, int(purge_bars))
     logits = []
     for combo in itertools.combinations(range(S_parts), S_parts // 2):
         is_mask = set(combo)
         is_mat = np.vstack([blocks[i] for i in range(S_parts) if i in is_mask])
-        oos_mat = np.vstack([blocks[i] for i in range(S_parts) if i not in is_mask])
+        oos_parts = []
+        for i in range(S_parts):
+            if i in is_mask:
+                continue
+            blk = blocks[i]
+            if pb > 0 and len(blk) > 2 * pb + 2:
+                left_trim = pb if (i - 1) in is_mask else 0
+                right_trim = pb if (i + 1) in is_mask else 0
+                blk = blk[left_trim : len(blk) - right_trim]
+            oos_parts.append(blk)
+        oos_mat = np.vstack(oos_parts)
         is_sd = np.maximum(np.std(is_mat, axis=0, ddof=1), 1e-12)
         oos_sd = np.maximum(np.std(oos_mat, axis=0, ddof=1), 1e-12)
         sr_is = np.mean(is_mat, axis=0) / is_sd
@@ -437,8 +455,14 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
     """Compute DSR (using cumulative Trial Registry count & Sharpe variance) + CSCV PBO across parameter candidates."""
     lineage_trials = lineage_trials or []
     base_rets = [float(t["r"]) for t in base_trades]
-    hist_sharpes = [float(r["sharpe"]) for r in lineage_trials if r.get("sharpe") is not None]
-    total_n = max(1, len(lineage_trials), 1)
+    # Deduplicate historical trials by (code_hash, params_hash, window_key, split) for independent trial count
+    dedup_trials = {}
+    for r in lineage_trials:
+        tk = (r.get("code_hash"), r.get("params_hash"), r.get("window_key"), r.get("split"))
+        if tk not in dedup_trials:
+            dedup_trials[tk] = r
+    hist_sharpes = [float(r["sharpe"]) for r in dedup_trials.values() if r.get("sharpe") is not None]
+    total_n = max(1, len(dedup_trials))
     # Build aligned bar-return matrix across perturbed candidate trials for PBO + cross-trial DSR variance
     internal, uni = param_space(ctx)
     specs = internal + uni
@@ -455,20 +479,32 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
     cand_sharpes = []
     for tr in cands:
         res = ctx.run(tr)
-        vec = np.zeros(ctx.n, dtype=float)
+        # Distribute MTM bar returns across holding period so PBO isn't distorted by single-bar exit spikes
+        realized = np.zeros(ctx.n, dtype=float)
+        flt = np.zeros(ctx.n, dtype=float)
         for t in res["trades"]:
-            xb = min(ctx.n - 1, max(0, int(t.get("xb", t["i"]))))
-            vec[xb] += float(t["r"])
+            eb = min(ctx.n - 1, max(0, int(t.get("e", int(t["i"]) + 1))))
+            xb = min(ctx.n - 1, max(eb, int(t.get("xb", t["i"]))))
+            realized[xb] += float(t["r"])
+            rd = float(t.get("sl_dist") or 0.0)
+            ep = float(t.get("ep") or ctx.O[eb])
+            if rd > 0 and xb > eb:
+                sm = float(t.get("size_mult", 1.0))
+                flt[eb:xb] += (int(t["d"]) * (ctx.C[eb:xb] - ep) / rd) * sm
+        eq_vec = np.cumsum(realized) + flt
+        vec = np.empty(ctx.n, dtype=float)
+        vec[0] = eq_vec[0]
+        vec[1:] = np.diff(eq_vec)
         col_returns.append(vec)
         m = summarize(res["trades"], curve_points=2)
         if m["trades"] >= 5:
             cand_sharpes.append(float(np.mean([x["r"] for x in res["trades"]]) / max(1e-12, np.std([x["r"] for x in res["trades"]], ddof=1))))
     all_sr = [s for s in hist_sharpes if np.isfinite(s)] + cand_sharpes
-    var_sr = float(np.var(cand_sharpes, ddof=1)) if len(cand_sharpes) > 1 else None
+    var_sr = float(np.var(all_sr, ddof=1)) if len(all_sr) > 1 else None
     n_total = max(total_n, len(cands))
     dsr = compute_deflated_sharpe(base_rets, n_trials=n_total, var_sharpe_trials=var_sr)
     mat = np.column_stack(col_returns) if len(col_returns) >= 2 else np.zeros((ctx.n, 1))
-    pbo = compute_pbo_cscv(mat)
+    pbo = compute_pbo_cscv(mat, purge_bars=int(S.WFO.get("PURGE_BARS", 5)))
     checks = []
     if S.ENABLE_DSR_PBO_GATES:
         checks.append(check("Deflated Sharpe Ratio (DSR)", dsr["dsr"], ">=", S.DSR_MIN))

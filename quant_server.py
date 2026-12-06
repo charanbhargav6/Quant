@@ -1076,7 +1076,7 @@ def api_strategies_upload_code():
     # ── Auto-submit backtest (opt-in) ─────────────────────────────────────────
     job_ids = []
     if data.get("run_backtest"):
-        days = max(30, min(365, int(data.get("days") or 60)))
+        days = max(30, min(365, int(data.get("days") or 180)))
         mt5_trig = bool(data.get("mt5_trigger", False))
         try:
             from core.backtest_endpoints import submit_backtest

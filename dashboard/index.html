@@ -4417,7 +4417,7 @@ async function submitStrategyCreator() {
           code, market,
           instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
           run_backtest: autoBacktest,
-          days: 60,
+          days: 180,
         })
       });
       const data = await resp.json();

@@ -759,69 +759,28 @@ class TradingLoop:
             logger.info(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' disabled or not live-ready — skipping")
             return None
 
-        adapter_name = str(active_strat.get("adapter") or "").strip()
-
-        if adapter_name == "orderflow" or strategy_id_for_signal == "orderflow_btc":
-            from core.position_tracker import positions
-            MAX_CONCURRENT_ORDERFLOW_BTC = int(os.environ.get("MAX_CONCURRENT_ORDERFLOW_BTC", "8"))
-            open_count = positions.count_by_strategy(strategy_id_for_signal)
-            if open_count >= MAX_CONCURRENT_ORDERFLOW_BTC:
-                logger.info(
-                    f"[TradingLoop] {symbol}: {strategy_id_for_signal} concurrency limit "
-                    f"reached ({open_count}/{MAX_CONCURRENT_ORDERFLOW_BTC}) — skipping"
-                )
+        # Unified dynamic execution for all live-ready Strategy subclasses (uploaded or registered)
+        try:
+            from backtesting.pipeline.strategies import resolve as _resolve_strat
+            strat_obj, _ = _resolve_strat(strategy_id_for_signal, symbol)
+            sigs = strat_obj.generate(df_15m)
+            last_dir = int(sigs.direction[-1]) if len(sigs.direction) else 0
+            if last_dir == 0:
                 return None
-
-            from strategy_adapters import OrderFlowAdapter
-            adapter = OrderFlowAdapter()
-            i = len(df_15m) - 1
-            of_result = adapter.analyze({"df": df_15m, "ticker": symbol}, i)
-
-            if of_result.get("direction") is None:
-                logger.debug(f"[TradingLoop] {symbol}: OrderFlow no A+/A grade signal")
-                return None
-
+            g_rank = int(sigs.grade[-1]) if len(sigs.grade) else 1
+            g_label = {3: "A+", 2: "A", 1: "B+"}.get(g_rank, "B")
             context = {
-                "Confidence_Pct":  of_result["confidence"],
-                "Structure_Score": f"Grade {of_result['grade']}",
-                "Macro_Trend":     "Bullish" if of_result["direction"] == "buy" else "Bearish",
-                "Current_Price":   df_15m["close"].iloc[-1],
+                "Confidence_Pct":  float(sigs.conf[-1]) if len(sigs.conf) else 60.0,
+                "Structure_Score": f"Grade {g_label}",
+                "Macro_Trend":     "Bullish" if last_dir > 0 else "Bearish",
+                "Current_Price":   float(df_15m["close"].iloc[-1]),
                 "Is_Swing_Trade":  False,
                 "Liquidity_Sweep": False,
                 "Order_Blocks":    [],
             }
-
-        elif adapter_name == "trend_pa" or strategy_id_for_signal == "trend_pa_forex":
-            from engines.gold_strategy import (
-                attach_gold_indicators, analyze_gold_context
-            )
-            df_15m = attach_gold_indicators(df_15m)
-            context = analyze_gold_context(symbol, df_15m, len(df_15m) - 1)
-            logger.info(f"[TradingLoop] {symbol}: TrendPriceAction strategy — tagged {strategy_id_for_signal}")
-
-        else:
-            # Unified dynamic execution for any custom/uploaded/parameterized Strategy
-            try:
-                from backtesting.pipeline.strategies import resolve as _resolve_strat
-                strat_obj, _ = _resolve_strat(strategy_id_for_signal, symbol)
-                sigs = strat_obj.generate(df_15m)
-                last_dir = int(sigs.direction[-1]) if len(sigs.direction) else 0
-                if last_dir == 0:
-                    return None
-                g_rank = int(sigs.grade[-1]) if len(sigs.grade) else 1
-                g_label = {3: "A+", 2: "A", 1: "B+"}.get(g_rank, "B")
-                context = {
-                    "Confidence_Pct":  float(sigs.conf[-1]) if len(sigs.conf) else 60.0,
-                    "Structure_Score": f"Grade {g_label}",
-                    "Macro_Trend":     "Bullish" if last_dir > 0 else "Bearish",
-                    "Current_Price":   float(df_15m["close"].iloc[-1]),
-                    "Is_Swing_Trade":  False,
-                    "Liquidity_Sweep": False,
-                    "Order_Blocks":    [],
-                }
-            except Exception as _se:
-                logger.warning(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' dispatch failed: {_se}")
-                return None
+        except Exception as _se:
+            logger.warning(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' dispatch failed: {_se}")
+            return None
 
         if "error" in context:
             return None

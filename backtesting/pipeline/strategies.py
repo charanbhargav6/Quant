@@ -122,7 +122,7 @@ def register_strategy(cls):
 def _arr(s): return np.asarray(s, dtype="float64")
 
 # ═════════════════════════════════════════════════════════════════════════════
-@register_strategy
+# Kept for internal unit/regression tests; not registered as an active strategy.
 class TrendPAParam(Strategy):
     key = "trend_pa"; label = "Trend / Price-Action (parameterized)"
     PARAMS = (
@@ -283,11 +283,8 @@ except Exception:
     pass   # not critical if import fails
 
 # ═════════════════════════════════════════════════════════════════════════════
-REGISTRY_MAP = {                       # fallback adapter map for legacy IDs
-    "orderflow_btc":  ("legacy", "orderflow"),
-    "trend_pa_forex": ("native", "trend_pa"),
-}
-CANDIDATE_ADAPTERS = {"trend_pa", "vol_breakout", "hybrid", "structure", "orderflow", "ema_cross_smoke"}
+REGISTRY_MAP = {}
+CANDIDATE_ADAPTERS = {"vol_breakout", "hybrid", "structure", "ema_cross_smoke"}
 
 def _registry_def(sid):
     try:

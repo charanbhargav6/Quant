@@ -50,7 +50,7 @@ logging.basicConfig(
 log = logging.getLogger("crave.ml.backtest_runner")
 
 DB_PATH     = CRAVE_ROOT / "data" / "trades.db"
-MODELS_DIR  = CRAVE_ROOT / "Sub_Projects" / "Trading" / "ml" / "models"
+MODELS_DIR  = CRAVE_ROOT / "ml" / "models"
 CACHE_DIR   = CRAVE_ROOT / "data" / "dataset_cache"
 RESULTS_KEY = "ml_backtest_results"
 

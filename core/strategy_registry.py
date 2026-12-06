@@ -30,66 +30,9 @@ ENFORCE_LIVE_READY_GATE = os.environ.get("ENFORCE_LIVE_READY_GATE", "true").lowe
 _LOCK = threading.RLock()
 
 # Initial seed used ONLY when State/strategies.json does not exist yet.
-# Once created, State/strategies.json is the sole source of truth so any
-# strategy can be edited, disabled, or deleted without touching Python code.
-_INITIAL_SEED: List[dict] = [
-    {
-        "id": "orderflow_btc",
-        "name": "OrderFlow — Crypto (BTC/ETH/SOL)",
-        "description": (
-            "Pure Order Flow footprint proxy. Trades volume-profile POC/VAH/VAL levels with delta confirmation. "
-            "A+/A-grade signals only. PASSED 3-fold walk-forward on BTC-USD: 100% folds profitable, "
-            "mean +0.417R ± 0.215 (Fold1 +0.635R, Fold2 +0.492R, Fold3 +0.125R). "
-            "Concurrency limiter enforced (max 8 concurrent positions)."
-        ),
-        "adapter": "orderflow",
-        "market": "crypto",
-        "instruments": ["BTC-USD", "ETH-USD", "SOL-USD"],
-        "timeframe": "M15",
-        "style": "Intraday",
-        "backtest_period": "Jul–Aug 2026 (45 days, 3-fold WFO, verified)",
-        "static_backtest": {
-            "win_rate": 49.9,
-            "profit_factor": None,
-            "expectancy_r": 0.417,
-            "expectancy_std": 0.215,
-            "max_concurrent": 23,
-            "trades_per_fold": "59–90",
-            "rr": 2.0,
-        },
-        "enabled": True,
-        "live_ready": True,
-        "status": "live_ready",
-        "source": "seed",
-    },
-    {
-        "id": "trend_pa_forex",
-        "name": "Trend/Price-Action — Forex (EURUSD)",
-        "description": (
-            "EMA50/200 trend filter + ADX strength gate + EMA21 pullback entries confirmed by Keltner, RSI, Stochastic. "
-            "Phase 4 WFO result: STABLE — 100% of folds profitable. "
-            "Mean edge +0.191R ± 0.095. Approved for live trading."
-        ),
-        "adapter": "trend_pa",
-        "market": "forex",
-        "instruments": ["EURUSD=X"],
-        "timeframe": "M15",
-        "style": "Intraday",
-        "backtest_period": "Jul–Aug 2026 (45 days, 3-fold WFO, STABLE verdict)",
-        "static_backtest": {
-            "win_rate": 36.1,
-            "profit_factor": None,
-            "expectancy_r": 0.191,
-            "expectancy_std": 0.095,
-            "trades_per_fold": "88–106",
-            "rr": 2.0,
-        },
-        "enabled": True,
-        "live_ready": True,
-        "status": "live_ready",
-        "source": "seed",
-    },
-]
+# Intentionally empty so no negative-edge legacy strategies are auto-seeded;
+# strategies are added explicitly via the Dashboard or StrategyRegistry API.
+_INITIAL_SEED: List[dict] = []
 
 _CRYPTO_ALIASES = {
     "BTCUSDT": "BTC-USD", "BTCUSD": "BTC-USD", "BTC-USD": "BTCUSDT",
@@ -117,12 +60,6 @@ def _normalize_entry(raw: dict) -> dict:
     item.setdefault("timeframe", "M15")
     item.setdefault("style", "Intraday")
     item.setdefault("static_backtest", {})
-    if not item.get("adapter"):
-        sid = str(item.get("id", ""))
-        if sid == "orderflow_btc":
-            item["adapter"] = "orderflow"
-        elif sid == "trend_pa_forex":
-            item["adapter"] = "trend_pa"
     return item
 
 

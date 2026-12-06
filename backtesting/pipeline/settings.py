@@ -52,6 +52,43 @@ USE_EXIT_SPREAD    = _b("USE_EXIT_SPREAD", True)       # evaluate spread at exit
 SWAP_LONG_R_DAY    = _f("SWAP_LONG_R_DAY", 0.0)        # overnight swap cost in R per calendar day (long)
 SWAP_SHORT_R_DAY   = _f("SWAP_SHORT_R_DAY", 0.0)       # overnight swap cost in R per calendar day (short)
 TRIPLE_WED_SWAP    = _b("TRIPLE_WED_SWAP", True)       # 3x rollover swap on Wednesday night FX rollovers
+DEFAULT_FRICTION_PROFILE = _s("FRICTION_PROFILE", "zero")  # "zero" | "ecn" | "conservative"
+
+FRICTION_PROFILES = {
+    "zero": {
+        "forex":   {"commission_per_lot": 0.0, "slippage_frac": 0.25, "swap_long_r_day": 0.0,    "swap_short_r_day": 0.0},
+        "metals":  {"commission_per_lot": 0.0, "slippage_frac": 0.25, "swap_long_r_day": 0.0,    "swap_short_r_day": 0.0},
+        "crypto":  {"commission_per_lot": 0.0, "slippage_frac": 0.25, "swap_long_r_day": 0.0,    "swap_short_r_day": 0.0},
+        "default": {"commission_per_lot": 0.0, "slippage_frac": 0.25, "swap_long_r_day": 0.0,    "swap_short_r_day": 0.0},
+    },
+    "ecn": {
+        "forex":   {"commission_per_lot": 7.0, "slippage_frac": 0.25, "swap_long_r_day": -0.008, "swap_short_r_day": -0.004},
+        "metals":  {"commission_per_lot": 7.0, "slippage_frac": 0.30, "swap_long_r_day": -0.015, "swap_short_r_day": 0.002},
+        "crypto":  {"commission_per_lot": 0.0, "slippage_frac": 0.40, "swap_long_r_day": -0.030, "swap_short_r_day": -0.030},
+        "default": {"commission_per_lot": 4.0, "slippage_frac": 0.25, "swap_long_r_day": -0.010, "swap_short_r_day": -0.010},
+    },
+    "conservative": {
+        "forex":   {"commission_per_lot": 10.0, "slippage_frac": 0.50, "swap_long_r_day": -0.012, "swap_short_r_day": -0.008},
+        "metals":  {"commission_per_lot": 10.0, "slippage_frac": 0.50, "swap_long_r_day": -0.020, "swap_short_r_day": -0.005},
+        "crypto":  {"commission_per_lot": 0.0,  "slippage_frac": 0.60, "swap_long_r_day": -0.045, "swap_short_r_day": -0.045},
+        "default": {"commission_per_lot": 6.0,  "slippage_frac": 0.50, "swap_long_r_day": -0.015, "swap_short_r_day": -0.015},
+    },
+}
+
+def get_friction_profile(symbol: str, profile: str = None) -> dict:
+    """Return asset-class-aware commission/slippage/swap defaults for a named friction profile."""
+    prof_name = (profile or DEFAULT_FRICTION_PROFILE or "zero").strip().lower()
+    prof = FRICTION_PROFILES.get(prof_name, FRICTION_PROFILES["zero"])
+    s = str(symbol or "").upper()
+    if any(k in s for k in ("BTC", "ETH", "SOL", "XRP", "DOGE", "USDT", "-USD")):
+        cls = "crypto"
+    elif any(k in s for k in ("XAU", "XAG", "GOLD", "SILVER", "GC=F", "SI=F")):
+        cls = "metals"
+    elif "=X" in s or (len(s.replace("/", "")) == 6 and any(c in s for c in ("EUR", "GBP", "JPY", "AUD", "CHF", "CAD", "NZD"))):
+        cls = "forex"
+    else:
+        cls = "default"
+    return {"profile": prof_name, "asset_class": cls, **prof[cls]}
 
 def scale_bars_from_15m(bars_15m: int, bar_minutes: int = None, min_bars: int = 1) -> int:
     """Scale a 15m bar window proportionally to target timeframe while keeping 15m exact."""

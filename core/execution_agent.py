@@ -209,8 +209,8 @@ class ExecutionAgent:
                 if not mt5.initialize():
                     return {"status": "failed", "reason": "MT5 not running"}
 
-                _sid = validated.get("strategy_id") or validated.get("reason") or "Crave AI"
-                _grd = validated.get("grade", "")
+                _sid = validated_signal.get("strategy_id") or validated_signal.get("reason") or "Crave AI"
+                _grd = validated_signal.get("grade", "")
                 _cmt = (f"{_sid}|{_grd}" if _grd and _sid != "Crave AI" else _sid)[:31]
                 action  = mt5.ORDER_TYPE_BUY if direction in ('buy', 'long') else mt5.ORDER_TYPE_SELL
                 request = {

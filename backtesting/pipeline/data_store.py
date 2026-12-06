@@ -37,12 +37,22 @@ def _atomic_write(path: Path, writer):
     writer(tmp)
     os.replace(tmp, path)
 
+def _invalidate_tf_cache(sym: str, cache_dir=None):
+    tf_dir = sym_dir(sym, cache_dir) / "TF"
+    if tf_dir.exists():
+        for f in tf_dir.iterdir():
+            try:
+                f.unlink()
+            except Exception:
+                pass
+
 def write_day(sym: str, day: date, df: pd.DataFrame, cache_dir=None):
     d = sym_dir(sym, cache_dir) / "M1"
     if _PARQUET:
         _atomic_write(d / f"{day.isoformat()}.parquet", lambda p: df.to_parquet(p, index=False))
     else:
         _atomic_write(d / f"{day.isoformat()}.csv.gz", lambda p: df.to_csv(p, index=False, compression="gzip"))
+    _invalidate_tf_cache(sym, cache_dir)
 
 def _read_file(p: Path) -> pd.DataFrame:
     if p.suffix == ".parquet":
@@ -81,15 +91,14 @@ def save_meta(sym: str, meta: dict, cache_dir=None):
     _atomic_write(p, lambda t: t.write_text(json.dumps(meta, indent=1, default=str), encoding="utf-8"))
 
 def compute_dataset_hash(bars: pd.DataFrame) -> str:
-    """Deterministic SHA-256 version hash for an OHLCV+spread DataFrame."""
+    """Deterministic full-content SHA-256 version hash for an OHLCV+spread DataFrame."""
     if bars is None or bars.empty:
         return "empty"
     h = hashlib.sha256()
     h.update(f"{len(bars)}:{bars['time'].iloc[0]}:{bars['time'].iloc[-1]}:".encode("utf-8"))
-    for col in ("open", "high", "low", "close", "spread"):
-        if col in bars.columns:
-            arr = np.asarray(bars[col], dtype="float64")
-            h.update(f"{col}:{np.nansum(arr):.8f}:{arr[:3].tolist()}:{arr[-3:].tolist()}|".encode("utf-8"))
+    cols = [c for c in ("time", "open", "high", "low", "close", "spread", "volume") if c in bars.columns]
+    if cols:
+        h.update(pd.util.hash_pandas_object(bars[cols], index=False).to_numpy(dtype="uint64").tobytes())
     return h.hexdigest()[:16]
 
 # ── generic OHLCV resampling & CSV/Parquet loader ────────────────────────────
@@ -396,9 +405,23 @@ def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_min
                                 (bars["low"] > bars[["open", "close"]].min(axis=1) + 1e-12)).sum()),
     }
 
+def _m1_window_sig(sym: str, start: date, end: date, cache_dir=None) -> str:
+    d = sym_dir(sym, cache_dir) / "M1"
+    h = hashlib.sha256()
+    cur = start
+    while cur <= end:
+        for ext in ("parquet", "csv.gz"):
+            p = d / f"{cur.isoformat()}.{ext}"
+            if p.exists():
+                st = p.stat()
+                h.update(f"{p.name}:{st.st_mtime_ns}:{st.st_size}|".encode("utf-8"))
+                break
+        cur += timedelta(days=1)
+    return h.hexdigest()[:16]
+
 def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
               start: date = None, bar_minutes: int = None, d1_mode: str = None):
-    """Return (bars, quality, meta) for the date window."""
+    """Return (bars, quality, meta) for the date window (using pre-cached resampled TF bars when M1 is unchanged)."""
     end = end or datetime.now(timezone.utc).date()
     if start is None:
         days = int(days or S.DEFAULT_DAYS)
@@ -407,8 +430,35 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
         days = (end - start).days
     eff_min = int(bar_minutes or S.BAR_MINUTES)
     eff_d1 = d1_mode or S.D1_ROLLOVER_MODE
-    m1 = read_days(sym, start, end, cache_dir)
-    bars = build_bars(m1, minutes=eff_min, d1_mode=eff_d1)
+
+    bars = None
+    tf_dir = sym_dir(sym, cache_dir) / "TF"
+    ext = "parquet" if _PARQUET else "csv.gz"
+    stem = f"{eff_min}m_{eff_d1}_{start.isoformat()}_{end.isoformat()}"
+    tf_path = tf_dir / f"{stem}.{ext}"
+    sig_path = tf_dir / f"{stem}.sig"
+    m1_sig = _m1_window_sig(sym, start, end, cache_dir) if eff_min > 1 else None
+    if m1_sig and tf_path.exists() and sig_path.exists():
+        try:
+            if sig_path.read_text(encoding="utf-8").strip() == m1_sig:
+                bars = _read_file(tf_path)
+        except Exception:
+            bars = None
+
+    if bars is None:
+        m1 = read_days(sym, start, end, cache_dir)
+        bars = build_bars(m1, minutes=eff_min, d1_mode=eff_d1)
+        if m1_sig and not bars.empty:
+            try:
+                tf_dir.mkdir(parents=True, exist_ok=True)
+                if _PARQUET:
+                    _atomic_write(tf_path, lambda p: bars.to_parquet(p, index=False))
+                else:
+                    _atomic_write(tf_path, lambda p: bars.to_csv(p, index=False, compression="gzip"))
+                _atomic_write(sig_path, lambda p: p.write_text(m1_sig, encoding="utf-8"))
+            except Exception:
+                pass
+
     meta = load_meta(sym, cache_dir)
     meta["data_hash"] = compute_dataset_hash(bars)
     meta["d1_mode"] = eff_d1

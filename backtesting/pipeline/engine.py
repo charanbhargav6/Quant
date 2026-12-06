@@ -65,6 +65,8 @@ class SimConfig:
     swap_short_per_day_r: float = S.SWAP_SHORT_R_DAY
     triple_wednesday_swap: bool = S.TRIPLE_WED_SWAP
     sizing_mode: str = "additive_r"       # "additive_r" (default/legacy) or "compounding"
+    quote_ccy_rate: float = None        # quote->account FX rate (None => auto: 1/px for USD-base FX, else 1.0)
+    max_vol_participation: float = 0.0  # >0 caps lot size as fraction of bar volume
     volume_min: float = 0.01
     volume_step: float = 0.01
     volume_max: float = 100.0
@@ -169,6 +171,7 @@ class BacktestContext:
         d = self.df; self.n = len(d)
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
+        self.VOL = (d["volume"].to_numpy(float) if "volume" in d else np.zeros(self.n))
         self.SP = (d["spread"].to_numpy(float) if "spread" in d else np.zeros(self.n))
         self.SP_MAX = (d["spread_max"].to_numpy(float) if "spread_max" in d else None)
         self.BAR_SLIPPAGE = (d["slippage"].to_numpy(float) if "slippage" in d else None)
@@ -341,22 +344,38 @@ class BacktestContext:
             )
         equity = float(self.deposit)
 
+        def _quote_to_acct(entry_px: float) -> float:
+            if cfg.quote_ccy_rate is not None and float(cfg.quote_ccy_rate) > 0:
+                return float(cfg.quote_ccy_rate)
+            sym_u = str(self.symbol or "").upper().replace("/", "")
+            # For USD-base FX pairs (e.g. USDJPY, USDCAD, USDCHF), quote currency is JPY/CAD/CHF -> 1/price USD
+            if len(sym_u) >= 6 and sym_u.startswith("USD") and not sym_u.startswith("USDT") and entry_px > 0:
+                return 1.0 / float(entry_px)
+            return 1.0
+
         def _used_margin():
             if not is_compound or not self.contract_size:
                 return 0.0
-            return sum(p["lots"] * p["entry"] * self.contract_size / max(1, self.leverage) for p in open_pos)
+            return sum(
+                p["lots"] * p["entry"] * self.contract_size * _quote_to_acct(p["entry"]) / max(1, self.leverage)
+                for p in open_pos
+            )
 
-        def _alloc_lots(entry_px: float, r: float, sm: float):
+        def _alloc_lots(entry_px: float, r: float, sm: float, bar_vol: float = 0.0):
+            q_rate = _quote_to_acct(entry_px)
             if not is_compound:
-                l_val = round(float((self.deposit * cfg.risk_per_trade * sm) / (r * self.contract_size)), 4) if self.contract_size else None
+                l_val = round(float((self.deposit * cfg.risk_per_trade * sm) / (r * self.contract_size * q_rate)), 4) if self.contract_size else None
                 return l_val, True
             if equity <= 0:
                 return 0.0, False
             risk_usd = equity * cfg.risk_per_trade * sm
-            raw_lots = risk_usd / (r * self.contract_size)
+            raw_lots = risk_usd / (r * self.contract_size * q_rate)
             free_m = max(0.0, equity - _used_margin())
-            max_margin_lots = (free_m * max(1, self.leverage)) / (max(1e-9, entry_px) * self.contract_size)
-            capped = min(raw_lots, max_margin_lots, cfg.volume_max)
+            max_margin_lots = (free_m * max(1, self.leverage)) / (max(1e-9, entry_px) * self.contract_size * q_rate)
+            caps = [raw_lots, max_margin_lots, cfg.volume_max]
+            if cfg.max_vol_participation > 0 and bar_vol > 0 and self.contract_size > 0:
+                caps.append((bar_vol * cfg.max_vol_participation) / self.contract_size)
+            capped = min(caps)
             step = max(1e-6, float(cfg.volume_step))
             lots = round(int(capped / step) * step, 6)
             if lots < cfg.volume_min:
@@ -395,12 +414,13 @@ class BacktestContext:
             sm = pos["size_mult"]
             lots = pos["lots"]
             if is_compound and self.contract_size and lots is not None:
-                pnl_usd = (realized_gross - cost_r) * pos["r"] * lots * self.contract_size
+                q_rate = _quote_to_acct(pos["entry"])
+                pnl_usd = (realized_gross - cost_r) * pos["r"] * lots * self.contract_size * q_rate
                 eq_before = max(1e-9, pos["eq_entry"])
                 net_r = pnl_usd / max(1e-9, eq_before * cfg.risk_per_trade)
                 equity = max(0.0, equity + pnl_usd)
-                rg_out = (realized_gross * pos["r"] * lots * self.contract_size) / max(1e-9, eq_before * cfg.risk_per_trade)
-                c_out = (cost_r * pos["r"] * lots * self.contract_size) / max(1e-9, eq_before * cfg.risk_per_trade)
+                rg_out = (realized_gross * pos["r"] * lots * self.contract_size * q_rate) / max(1e-9, eq_before * cfg.risk_per_trade)
+                c_out = (cost_r * pos["r"] * lots * self.contract_size * q_rate) / max(1e-9, eq_before * cfg.risk_per_trade)
             else:
                 pnl_usd = None
                 net_r = (realized_gross - cost_r) * sm
@@ -503,7 +523,7 @@ class BacktestContext:
                                 else:
                                     ent = self.O[b] + (sp_arr[b] if (d_sig > 0 and ask_exit_mode) else 0.0)
                                     sm_v = float(sig.size_mult[j]) if (sig.size_mult is not None and np.isfinite(sig.size_mult[j]) and sig.size_mult[j] > 0) else 1.0
-                                    lots, ok_margin = _alloc_lots(ent, r, sm_v)
+                                    lots, ok_margin = _alloc_lots(ent, r, sm_v, float(self.VOL[b]))
                                     if not ok_margin:
                                         skipped["margin"] = skipped.get("margin", 0) + 1
                                     else:
@@ -532,7 +552,7 @@ class BacktestContext:
                         skipped["position_open"] += 1
                     else:
                         sm_v = float(sig.size_mult[po["j"]]) if (sig.size_mult is not None and np.isfinite(sig.size_mult[po["j"]]) and sig.size_mult[po["j"]] > 0) else 1.0
-                        lots, ok_margin = _alloc_lots(filled_px, po["r"], sm_v)
+                        lots, ok_margin = _alloc_lots(filled_px, po["r"], sm_v, float(self.VOL[b]))
                         if not ok_margin:
                             skipped["margin"] = skipped.get("margin", 0) + 1
                         else:

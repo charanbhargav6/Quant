@@ -196,3 +196,153 @@ def test_portfolio_compounding_heat_max_open_and_margin_caps():
     out_margin = pf_margin.run(apply_costs=False, risk_per_trade=0.5, volume_min=1.0, volume_step=0.5)
     assert out_margin["skipped_portfolio"]["margin"] >= 1
     assert len(out_margin["trades"]) == 0
+
+
+def test_runner_portfolio_basket_and_friction_profiles(tmp_path, monkeypatch):
+    from backtesting.pipeline import runner, settings as S, store
+
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_pf.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(S, "MIN_TRADES", 5)
+    monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
+
+    # 1) Asset-class friction profiles
+    fx_ecn = S.get_friction_profile("EURUSD=X", "ecn")
+    cr_ecn = S.get_friction_profile("BTC-USD", "ecn")
+    assert fx_ecn["commission_per_lot"] == 7.0 and fx_ecn["swap_long_r_day"] < 0
+    assert cr_ecn["commission_per_lot"] == 0.0 and cr_ecn["slippage_frac"] > fx_ecn["slippage_frac"]
+
+    # 2) Portfolio basket job via runner.run_job
+    n = 4500
+    rng = np.random.default_rng(123)
+    times = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
+    p1 = tmp_path / "eur.csv"; p2 = tmp_path / "xau.csv"
+    for path, px0 in ((p1, 1.10), (p2, 2500.0)):
+        c = px0 * np.exp(np.cumsum(0.0002 * np.sin(np.linspace(0, 8 * np.pi, n)) + rng.normal(0.0, 0.0007, n)))
+        o = np.r_[px0, c[:-1]]
+        pd.DataFrame({
+            "time": times, "open": o,
+            "high": np.maximum(o, c) + px0 * 0.0004,
+            "low": np.minimum(o, c) - px0 * 0.0004,
+            "close": c, "volume": np.full(n, 200.0), "spread": np.full(n, px0 * 0.0001),
+        }).to_csv(path, index=False)
+
+    opts = {
+        "symbols": ["EURUSD=X", "XAUUSD=X"],
+        "data_paths": {"EURUSD=X": str(p1), "XAUUSD=X": str(p2)},
+        "timeframe": "15m",
+        "contract_size": 1000.0,
+        "friction_profile": "ecn",
+        "max_total_open": 3,
+        "max_portfolio_heat_r": 3.0,
+        "max_corr": 0.9,
+        "cache_only": True,
+    }
+    jid = store.create_job("custom:ema_cross_smoke", "EURUSD=X,XAUUSD=X", 45, opts, name="PortfolioSmoke", lineage_id="pf_smoke")
+    runner.run_job(jid)
+    job = store.get_job(jid)
+    assert job["status"] in ("completed", "negative", "inconclusive")
+    assert job["summary"]["backtest_only"] is True
+    assert job["summary"]["live_parity"] is False
+    assert job["summary"]["deployable"] is False
+    assert set(job["summary"]["symbols"]) == {"EURUSD=X", "XAUUSD=X"}
+    assert (tmp_path / "runs" / jid / "trades.json").exists()
+    assert (tmp_path / "runs" / jid / "provenance.json").exists()
+
+
+def test_tf_precache_firm_report_export_and_legacy_strategies_removed(tmp_path, monkeypatch):
+    import json
+    from datetime import date, timedelta
+    from flask import Flask
+    from backtesting.pipeline import data_store as ds, runner, settings as S, store, strategies as strat_mod
+    from core import backtest_endpoints as be, strategy_registry as sr
+
+    # 1) Legacy trend_pa and orderflow strategies removed from active registry & backtestable list
+    active_ids = {s.get("id") for s in sr.list_strategies()}
+    assert "trend_pa_forex" not in active_ids
+    assert "orderflow_btc" not in active_ids
+    bt_refs = {s.get("ref") for s in strat_mod.list_backtestable()}
+    assert "trend_pa_forex" not in bt_refs
+    assert "orderflow_btc" not in bt_refs
+
+    # 2) TF pre-cache writes once and invalidates on new M1 write
+    cdir = tmp_path / "cache"
+    d0 = date(2025, 1, 2)
+    for k in range(3):
+        day = d0 + timedelta(days=k)
+        times = pd.date_range(f"{day.isoformat()}T00:00:00Z", periods=120, freq="1min", tz="UTC")
+        m1 = pd.DataFrame({
+            "time": times, "open": 1.1, "high": 1.101, "low": 1.099, "close": 1.1005,
+            "tick_count": 50.0, "spread_mean": 0.0001, "spread_max": 0.0002,
+            "real_volume": 0.0, "source": "test",
+        })
+        ds.write_day("EURUSD=X", day, m1, cache_dir=cdir)
+
+    b1, _, _ = ds.load_bars("EURUSD=X", start=d0, end=d0 + timedelta(days=2), cache_dir=cdir, bar_minutes=15)
+    tf_files = list((ds.sym_dir("EURUSD=X", cdir) / "TF").glob("15m_*"))
+    assert len(tf_files) >= 2  # data file + .sig
+    b2, _, _ = ds.load_bars("EURUSD=X", start=d0, end=d0 + timedelta(days=2), cache_dir=cdir, bar_minutes=15)
+    assert len(b1) == len(b2) and len(b1) > 0
+    # Writing new M1 day invalidates TF cache
+    ds.write_day("EURUSD=X", d0, m1, cache_dir=cdir)
+    assert list((ds.sym_dir("EURUSD=X", cdir) / "TF").glob("15m_*")) == []
+
+    # 3) Firm-level backtest report export (JSON, HTML, CSV) via Flask endpoint
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_rep.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(S, "MIN_TRADES", 5)
+    monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
+    monkeypatch.setattr(be, "get_manager", lambda *a, **k: None)
+
+    n = 4500
+    rng = np.random.default_rng(77)
+    times = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
+    c = 1.10 * np.exp(np.cumsum(0.00022 * np.sin(np.linspace(0, 8 * np.pi, n)) + rng.normal(0.0, 0.0007, n)))
+    o = np.r_[1.10, c[:-1]]
+    csv_p = tmp_path / "rep.csv"
+    pd.DataFrame({
+        "time": times, "open": o, "high": np.maximum(o, c) + 0.0004,
+        "low": np.minimum(o, c) - 0.0004, "close": c,
+        "volume": np.full(n, 200.0), "spread": np.full(n, 0.0001),
+    }).to_csv(csv_p, index=False)
+
+    jid = store.create_job("custom:ema_cross_smoke", "EURUSD=X", 45, {
+        "data_path": str(csv_p), "timeframe": "15m", "contract_size": 100_000.0, "cache_only": True,
+    }, name="FirmReportTest", lineage_id="lin_rep")
+    runner.run_job(jid)
+
+    app = Flask(__name__)
+    be.register_backtest_routes(app)
+    client = app.test_client()
+
+    r_json = client.get(f"/api/backtests/{jid}/export?format=json")
+    assert r_json.status_code == 200
+    rep = json.loads(r_json.data)
+    assert rep["metadata"]["job_id"] == jid
+    assert len(rep["equity_curve"]) == rep["trade_breakdown"]["overall"]["trades"]
+    assert "longs" in rep["trade_breakdown"] and "shorts" in rep["trade_breakdown"]
+    assert "wins" in rep["trade_breakdown"]["longs"] and "losses" in rep["trade_breakdown"]["shorts"]
+    assert rep["capital_and_leverage_suitability"]["recommended_capital_usd"] > 0
+    assert rep["capital_and_leverage_suitability"]["recommended_leverage"] >= 10
+    assert "is_oos" in rep and "monte_carlo" in rep and "wfo" in rep
+
+    r_html = client.get(f"/api/backtests/{jid}/export?format=html")
+    assert r_html.status_code == 200
+    assert "attachment" in (r_html.headers.get("Content-Disposition") or "")
+    assert b"CRAVE Quantitative Strategy Tear Sheet" in r_html.data
+    assert b"Capital &amp; Leverage Suitability" in r_html.data
+
+    r_inline = client.get(f"/api/backtests/{jid}/export?format=html&inline=1")
+    assert r_inline.status_code == 200
+    assert "attachment" not in (r_inline.headers.get("Content-Disposition") or "")
+
+    r_csv = client.get(f"/api/backtests/{jid}/export?format=csv")
+    assert r_csv.status_code == 200
+    assert b"trade_no,symbol,direction" in r_csv.data
+
+    # 4) Delete specific backtest job via DELETE /api/backtests/<job_id>
+    r_del = client.delete(f"/api/backtests/{jid}")
+    assert r_del.status_code == 200
+    assert store.get_job(jid) is None
+    assert not (tmp_path / "runs" / jid).exists()
+    assert client.delete(f"/api/backtests/{jid}").status_code == 404

@@ -93,10 +93,19 @@ def get_manager(log=None):
 
 def submit_backtest(strategy_ref, symbol=None, days=None, **opts):
     """Programmatic entry for the strategy creator / Telegram: returns job_id. Raises StrategyNotBacktestable."""
-    strat, info = strat_mod.resolve(strategy_ref, symbol)
+    symbols = opts.get("symbols") or []
+    if isinstance(symbols, str):
+        symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    primary_sym = symbol or (symbols[0] if symbols else None)
+    strat, info = strat_mod.resolve(strategy_ref, primary_sym)
     days = int(days or S.DEFAULT_DAYS)
     if not (S.MIN_DAYS <= days <= S.MAX_DAYS): raise ValueError(f"days must be {S.MIN_DAYS}-{S.MAX_DAYS}")
-    jid = store.create_job(strategy_ref, symbol or info["symbol"], days, opts, info["name"], info.get("lineage_id"))
+    if len(symbols) >= 2:
+        opts["symbols"] = symbols
+        display_sym = ",".join(symbols)
+    else:
+        display_sym = primary_sym or info["symbol"]
+    jid = store.create_job(strategy_ref, display_sym, days, opts, info["name"], info.get("lineage_id"))
     get_manager()
     return jid
 
@@ -165,12 +174,14 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                         "all_symbols": all_symbols,
                         "defaults": {"days": S.DEFAULT_DAYS, "min_days": S.MIN_DAYS, "max_days": S.MAX_DAYS, "bar_minutes": S.BAR_MINUTES,
                                      "max_open_trades": S.MAX_OPEN_TRADES, "risk_per_trade": S.RISK_PER_TRADE, "min_trades": S.MIN_TRADES,
-                                     "slippage_frac": S.SLIPPAGE_SPREAD_FRAC, "commission_per_lot": S.COMMISSION_PER_LOT_RT},
+                                     "slippage_frac": S.SLIPPAGE_SPREAD_FRAC, "commission_per_lot": S.COMMISSION_PER_LOT_RT,
+                                     "friction_profile": S.DEFAULT_FRICTION_PROFILE},
+                        "friction_profiles": list(S.FRICTION_PROFILES.keys()),
                         "gates": {"monte_carlo": S.MC, "wfo": S.WFO, "sensitivity": {k: v for k, v in S.SENS.items() if k != "SEED"}}})
 
     @app.route("/api/backtests", methods=["GET"])
     def bt_list():
-        limit = max(1, min(100, int(request.args.get("limit", S.HISTORY_LIMIT))))
+        limit = max(1, min(100, int(request.args.get("limit", 50))))
         return jsonify({"jobs": [_public(j) for j in store.list_jobs(limit)]})
 
     @app.route("/api/backtests/run", methods=["POST"])
@@ -208,13 +219,30 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             mt5_terminal = (b.get("mt5_terminal") or "").strip() or None
             mt5_relaunch = bool(b.get("mt5_relaunch", True))
 
+            symbols_raw = b.get("symbols") or []
+            if isinstance(symbols_raw, str):
+                symbols_raw = [s.strip() for s in symbols_raw.split(",") if s.strip()]
+            friction_profile = (b.get("friction_profile") or "").strip().lower() or None
+            if friction_profile and friction_profile not in S.FRICTION_PROFILES:
+                return jsonify({"error": f"friction_profile must be one of {list(S.FRICTION_PROFILES)}"}), 400
+            sizing_mode = (b.get("sizing_mode") or "additive_r").strip()
+            if sizing_mode not in ("additive_r", "compounding"):
+                return jsonify({"error": "sizing_mode must be additive_r or compounding"}), 400
+
             jid = submit_backtest(
                 ref, (b.get("symbol") or None), days,
+                symbols=symbols_raw or None,
                 data_mode=mode, cache_only=bool(b.get("cache_only")),
                 timeframe=tf, start_date=start_date, end_date=end_date,
                 deposit=deposit, leverage=leverage, is_pct=is_pct,
                 commission_per_lot=commission_per_lot, slippage_frac=slippage_frac,
+                friction_profile=friction_profile,
+                sizing_mode=sizing_mode,
+                max_total_open=int(b.get("max_total_open") or 5),
+                max_portfolio_heat_r=float(b.get("max_portfolio_heat_r") or 4.0),
+                max_corr=float(b.get("max_corr") or 0.85),
                 data_path=(b.get("data_path") or None),
+                data_paths=(b.get("data_paths") or None),
                 contract_size=(float(b["contract_size"]) if b.get("contract_size") not in (None, "") else None),
                 d1_mode=(b.get("d1_mode") or None),
                 spread_units=(b.get("spread_units") or "auto"),
@@ -239,6 +267,43 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 snap.update(status=j["status"], verdict=j["verdict"], error=j["error"])
             return jsonify(snap)
         return jsonify(_pending_snapshot(j))
+
+    @app.route("/api/backtests/<job_id>", methods=["DELETE"])
+    @app.route("/api/backtests/<job_id>/delete", methods=["POST"])
+    def bt_delete(job_id):
+        _guard()
+        _validate_job_id(job_id)
+        res = store.delete_job(job_id)
+        if not res.get("ok"):
+            return jsonify({"error": res.get("error", "delete failed")}), int(res.get("code", 400))
+        return jsonify(res), 200
+
+    @app.route("/api/backtests/<job_id>/export", methods=["GET"])
+    def bt_export(job_id):
+        """Download or view firm-level backtest Tear Sheet (format=json|html|csv; inline=1 opens in browser)."""
+        _validate_job_id(job_id)
+        fmt = (request.args.get("format") or "json").strip().lower()
+        inline = str(request.args.get("inline") or "").lower() in ("1", "true", "yes")
+        if fmt not in ("json", "html", "csv"):
+            return jsonify({"error": "format must be json, html, or csv"}), 400
+        from backtesting.pipeline.report import build_firm_report, render_firm_html, render_trades_csv
+        rep = build_firm_report(job_id)
+        if not rep:
+            return jsonify({"error": "not found"}), 404
+        if fmt == "html":
+            hdrs = {} if inline else {"Content-Disposition": f'attachment; filename="CRAVE_TearSheet_{job_id}.html"'}
+            return Response(render_firm_html(rep), mimetype="text/html", headers=hdrs)
+        if fmt == "csv":
+            return Response(
+                render_trades_csv(rep),
+                mimetype="text/csv",
+                headers={"Content-Disposition": f'attachment; filename="CRAVE_Trades_{job_id}.csv"'},
+            )
+        return Response(
+            json.dumps(rep, indent=2, default=str),
+            mimetype="application/json",
+            headers={"Content-Disposition": f'attachment; filename="CRAVE_TearSheet_{job_id}.json"'},
+        )
 
     @app.route("/api/backtests/<job_id>/stream")
     def bt_stream(job_id):

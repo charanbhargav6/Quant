@@ -57,6 +57,8 @@ class PortfolioBacktest:
             close_series[sym] = s
 
         ret_df = pd.DataFrame(close_series).sort_index().fillna(0.0)
+        ret_ns = ret_df.index.asi8
+        ret_cols = {col: ret_df[col].to_numpy(dtype=float) for col in ret_df.columns}
         cand = []
         for sym, res in per_sym_raw.items():
             c_sz = self.contexts[sym].contract_size
@@ -65,7 +67,7 @@ class PortfolioBacktest:
                 cand.append({
                     **t, "sym": sym, "_csize": c_sz, "_risk_f": float(cfg.risk_per_trade),
                     "_vol_step": float(cfg.volume_step), "_vol_min": float(cfg.volume_min),
-                    "_vol_max": float(cfg.volume_max),
+                    "_vol_max": float(cfg.volume_max), "_q_rate": cfg.quote_ccy_rate,
                 })
         cand.sort(key=lambda t: (t["t"], t["sym"]))
 
@@ -74,16 +76,29 @@ class PortfolioBacktest:
         skipped_portfolio = {"max_total_open": 0, "portfolio_heat": 0, "correlation": 0, "margin": 0}
         equity = float(self.deposit)
 
+        def _quote_rate(sym: str, px: float, explicit_rate) -> float:
+            if explicit_rate is not None and float(explicit_rate) > 0:
+                return float(explicit_rate)
+            su = str(sym or "").upper().replace("/", "")
+            if len(su) >= 6 and su.startswith("USD") and not su.startswith("USDT") and px > 0:
+                return 1.0 / float(px)
+            return 1.0
+
         def _corr(sym_a: str, sym_b: str, ts_ns: int) -> float:
             if sym_a == sym_b:
                 return 1.0
-            if sym_a not in ret_df.columns or sym_b not in ret_df.columns:
+            a_arr = ret_cols.get(sym_a); b_arr = ret_cols.get(sym_b)
+            if a_arr is None or b_arr is None:
                 return 0.0
-            ts = pd.Timestamp(int(ts_ns), tz="UTC")
-            sub = ret_df.loc[:ts, [sym_a, sym_b]].tail(self.corr_window_bars)
-            if len(sub) < 10 or sub[sym_a].std() <= 1e-12 or sub[sym_b].std() <= 1e-12:
+            end_i = int(np.searchsorted(ret_ns, int(ts_ns), side="right"))
+            start_i = max(0, end_i - self.corr_window_bars)
+            if end_i - start_i < 10:
                 return 0.0
-            v = float(sub[sym_a].corr(sub[sym_b]))
+            xa = a_arr[start_i:end_i]; xb = b_arr[start_i:end_i]
+            sa = float(np.std(xa, ddof=1)); sb = float(np.std(xb, ddof=1))
+            if sa <= 1e-12 or sb <= 1e-12:
+                return 0.0
+            v = float(np.corrcoef(xa, xb)[0, 1])
             return 0.0 if np.isnan(v) else abs(v)
 
         for t in cand:
@@ -113,10 +128,14 @@ class PortfolioBacktest:
             rec = dict(t)
             if self.sizing_mode == "compounding":
                 c_sz = float(t["_csize"])
-                used_m = sum(a["_lots"] * a["ep"] * a["_csize"] / max(1, self.leverage) for a in active)
+                q_rate = _quote_rate(t["sym"], t["ep"], t.get("_q_rate"))
+                used_m = sum(
+                    a["_lots"] * a["ep"] * a["_csize"] * _quote_rate(a["sym"], a["ep"], a.get("_q_rate")) / max(1, self.leverage)
+                    for a in active
+                )
                 free_m = max(0.0, equity - used_m)
-                raw_lots = (equity * t["_risk_f"] * cand_heat) / (max(1e-9, t["sl_dist"]) * c_sz)
-                max_lots = (free_m * max(1, self.leverage)) / (max(1e-9, t["ep"]) * c_sz)
+                raw_lots = (equity * t["_risk_f"] * cand_heat) / (max(1e-9, t["sl_dist"]) * c_sz * q_rate)
+                max_lots = (free_m * max(1, self.leverage)) / (max(1e-9, t["ep"]) * c_sz * q_rate)
                 capped = min(raw_lots, max_lots, t["_vol_max"])
                 step = max(1e-6, t["_vol_step"])
                 lots = round(int(capped / step) * step, 6)
@@ -127,7 +146,7 @@ class PortfolioBacktest:
                 unit_rg = float(t["rg"]) / max(1e-9, cand_heat)
                 unit_c = float(t["c"]) / max(1e-9, cand_heat)
                 risk_denom = max(1e-9, equity * t["_risk_f"])
-                pos_risk_usd = lots * t["sl_dist"] * c_sz
+                pos_risk_usd = lots * t["sl_dist"] * c_sz * q_rate
                 pnl_usd = unit_r * pos_risk_usd
                 rec["_lots"] = lots
                 rec["size"] = lots

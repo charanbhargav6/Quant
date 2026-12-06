@@ -164,6 +164,23 @@ def record_holdout_eval(*, job_id: str, lineage_id: str, strategy_ref: str, code
         )
         return eval_idx
 
+def delete_job(jid: str) -> dict:
+    """Delete a non-running backtest job from SQLite (jobs/trials/holdout_evals) and State/backtests/<jid>."""
+    import shutil
+    j = get_job(jid)
+    if not j:
+        return {"ok": False, "code": 404, "error": "not found"}
+    if j.get("status") in ("running", "queued"):
+        return {"ok": False, "code": 409, "error": "Cannot delete an active or queued backtest; cancel it first."}
+    with _lock, conn() as c:
+        c.execute("DELETE FROM trials WHERE job_id=?", (jid,))
+        c.execute("DELETE FROM holdout_evals WHERE job_id=?", (jid,))
+        c.execute("DELETE FROM jobs WHERE id=?", (jid,))
+    jdir = S.RUNS_DIR / jid
+    if jdir.exists():
+        shutil.rmtree(jdir, ignore_errors=True)
+    return {"ok": True, "deleted_id": jid}
+
 # ── live state ───────────────────────────────────────────────────────────────
 class JobState:
     def __init__(self, jid, meta):

@@ -30,16 +30,8 @@ from . import mt5_downloader as dl, data_store as ds
 log = logging.getLogger("crave.bt.runner")
 
 def _compute_data_hash(bars) -> str:
-    """Fast deterministic digest of the exact OHLCV+spread bar table fed into the run."""
-    if bars is None or len(bars) == 0:
-        return "empty"
-    h = hashlib.sha256()
-    h.update(f"{len(bars)}:{bars['time'].iloc[0]}:{bars['time'].iloc[-1]}:".encode("utf-8"))
-    for col in ("open", "high", "low", "close", "spread"):
-        if col in bars.columns:
-            arr = np.asarray(bars[col], dtype="float64")
-            h.update(f"{col}:{np.nansum(arr):.8f}:{arr[:3].tolist()}:{arr[-3:].tolist()}|".encode("utf-8"))
-    return h.hexdigest()[:16]
+    """Deterministic full-content digest of the exact OHLCV+spread bar table fed into the run."""
+    return ds.compute_dataset_hash(bars)
 
 def _compute_code_hash(strat) -> str:
     try:
@@ -116,6 +108,198 @@ def _child_candidate(job, strat, info, suggestions, council_resp):
         tmp = path.with_suffix(".tmp"); tmp.write_text(json.dumps(cands, indent=2), encoding="utf-8"); os.replace(tmp, path)
     return cid
 
+def _resolve_friction(symbol: str, opts: dict, has_contract_size: bool) -> dict:
+    """Resolve effective commission, slippage, and swap from explicit opts or named friction profile."""
+    prof_name = opts.get("friction_profile")
+    prof = S.get_friction_profile(symbol, prof_name) if (prof_name or S.DEFAULT_FRICTION_PROFILE != "zero") else None
+    comm = opts.get("commission_per_lot")
+    if comm is None and prof is not None:
+        comm = prof["commission_per_lot"] if has_contract_size else 0.0
+    slip = opts.get("slippage_frac")
+    if slip is None and prof is not None:
+        slip = prof["slippage_frac"]
+    sw_l = opts.get("swap_long_r_day")
+    if sw_l is None and prof is not None:
+        sw_l = prof["swap_long_r_day"]
+    sw_s = opts.get("swap_short_r_day")
+    if sw_s is None and prof is not None:
+        sw_s = prof["swap_short_r_day"]
+    return {
+        "profile": (prof["profile"] if prof else "zero"),
+        "commission_per_lot": comm,
+        "slippage_frac": slip,
+        "swap_long_r_day": sw_l,
+        "swap_short_r_day": sw_s,
+    }
+
+
+def _load_symbol_data(symbol: str, days: int, opts: dict, data_path: str, bar_minutes: int, d1_mode: str,
+                      contract_override, start_date, end_date, cancel, progress_cb=None):
+    """Load bars + quality + meta for one symbol from explicit file or MT5/cache."""
+    dsum = {"mt5_used": False}
+    if data_path:
+        bars, q, meta = ds.load_ohlcv_file(
+            data_path, symbol=symbol, target_minutes=bar_minutes,
+            contract_size=contract_override, d1_mode=d1_mode,
+            spread_units=str(opts.get("spread_units") or "auto"),
+            point=(float(opts["point"]) if opts.get("point") not in (None, "") else None),
+        )
+        dsum["source_file"] = data_path
+    else:
+        if not opts.get("cache_only"):
+            try:
+                dsum = dl.download(
+                    symbol, days, mode=opts.get("data_mode", "ticks"), cancel=cancel,
+                    end=end_date, progress=progress_cb or (lambda **k: None),
+                )
+            except dl.MT5Unavailable as ex:
+                dsum = {"mt5_used": False, "warning": str(ex)}
+        bars, q, meta = ds.load_bars(symbol, days, end=end_date, start=start_date, bar_minutes=bar_minutes, d1_mode=d1_mode)
+    return bars, q, meta, dsum
+
+
+def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, symbols: list[str], cancel):
+    """Execute multi-asset PortfolioBacktest across `symbols` through the 5-phase job lifecycle."""
+    from datetime import date as _date
+    from .portfolio import PortfolioBacktest
+
+    jid = job["id"]
+    _deposit = float(opts.get("deposit", 10000))
+    _leverage = int(opts.get("leverage", 100))
+    _sizing_mode = str(opts.get("sizing_mode") or "additive_r")
+    _max_open = int(opts.get("max_total_open") or 5)
+    _max_heat = float(opts.get("max_portfolio_heat_r") or 4.0)
+    _max_corr = float(opts.get("max_corr") or 0.85)
+    _d1_mode = opts.get("d1_mode") or S.D1_ROLLOVER_MODE
+    _contract_override = opts.get("contract_size")
+    tf_label = opts.get("timeframe", "15m")
+    bar_minutes = S.BAR_MINUTES_MAP.get(tf_label, S.BAR_MINUTES)
+    days = int(job["days"])
+    _start_date = _date.fromisoformat(str(opts["start_date"])) if opts.get("start_date") else None
+    _end_date = _date.fromisoformat(str(opts["end_date"])) if opts.get("end_date") else None
+    if _start_date and _end_date:
+        days = (_end_date - _start_date).days
+    data_paths = opts.get("data_paths") or {}
+
+    st.phase_start("data", f"loading {len(symbols)} symbols for portfolio backtest")
+    contexts, qual_map, bars_map = {}, {}, {}
+    for idx, sym in enumerate(symbols):
+        cancel()
+        st.phase_progress("data", idx / max(1, len(symbols)) * 0.85, f"loading {sym}")
+        dp = data_paths.get(sym) if isinstance(data_paths, dict) else None
+        bars, q, meta, dsum = _load_symbol_data(
+            sym, days, opts, dp, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel
+        )
+        qual_map[sym] = q
+        if not q.get("ok"):
+            st.phase_done("data", "fail", metrics={"quality": qual_map},
+                          checks=[{"name": f"{sym} coverage", "value": q.get("coverage"), "op": ">=", "threshold": S.MIN_COVERAGE, "ok": False}])
+            for p in PHASES[1:]: st.phase_done(p, "skipped")
+            st.finish("failed", "NO_DATA", f"Insufficient data for {sym} in portfolio basket", error="insufficient data")
+            return
+        eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
+        fric = _resolve_friction(sym, opts, eff_csize is not None and float(eff_csize) > 0)
+        sym_strat, _ = resolve(job["strategy_ref"], sym)
+        ctx = BacktestContext(
+            bars, sym, sym_strat, contract_size=eff_csize,
+            deposit=_deposit, leverage=_leverage,
+            commission_per_lot=fric["commission_per_lot"], slippage_frac=fric["slippage_frac"],
+            bar_minutes=bar_minutes, d1_mode=_d1_mode,
+        )
+        ctx.base_cfg = ctx.config(
+            swap_long_per_day_r=fric["swap_long_r_day"],
+            swap_short_per_day_r=fric["swap_short_r_day"],
+        )
+        cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
+        cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes)
+        if not cz["ok"]:
+            st.phase_done("data", "fail", metrics={"quality": qual_map, "causality": {sym: cz}})
+            for p in PHASES[1:]: st.phase_done(p, "skipped")
+            st.finish("failed", "LOOKAHEAD_DETECTED", f"Look-ahead detected on {sym}", error=json.dumps(cz["details"]))
+            return
+        contexts[sym] = ctx
+        bars_map[sym] = bars
+
+    st.phase_done("data", "pass", metrics={"symbols": symbols, "quality": qual_map},
+                  checks=[{"name": "portfolio symbols ready", "value": len(contexts), "op": ">=", "threshold": 2, "ok": True}])
+
+    cancel(); st.phase_start("backtest", f"PortfolioBacktest across {', '.join(symbols)}")
+    pf = PortfolioBacktest(
+        contexts, deposit=_deposit, leverage=_leverage,
+        max_total_open=_max_open, max_portfolio_heat_r=_max_heat,
+        max_corr=_max_corr, sizing_mode=_sizing_mode,
+    )
+    pf_res = pf.run()
+    m = pf_res["metrics"]
+    m["deposit"] = _deposit
+    m["leverage"] = _leverage
+    m["by_symbol"] = pf_res["by_symbol"]
+    m["skipped_portfolio"] = pf_res["skipped_portfolio"]
+    m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
+    m["ending_balance_usd"] = m.get("ending_equity", round(_deposit + m["net_profit_usd"], 2))
+
+    primary_sym = symbols[0]
+    _data_hash = store._hash_obj({sym: ds.compute_dataset_hash(b) for sym, b in bars_map.items()})
+    _code_hash = _compute_code_hash(strat)
+    provenance = {
+        "job_id": jid, "strategy_ref": job["strategy_ref"], "strategy_name": info["name"],
+        "lineage_id": job["lineage_id"], "symbols": symbols, "symbol": job["symbol"],
+        "timeframe": tf_label, "bar_minutes": bar_minutes, "code_hash": _code_hash,
+        "data_hash": _data_hash, "settings": _settings_snapshot(),
+        "live_parity": False, "backtest_only": True, "deployable": False,
+        "unsupported_live_features": ["portfolio_simulation"],
+    }
+    jdir = store.job_dir(jid)
+    (jdir / "provenance.json").write_text(json.dumps(provenance, indent=2, default=str), encoding="utf-8")
+    (jdir / "trades.json").write_text(json.dumps(pf_res["trades"], default=str), encoding="utf-8")
+    st.snap["provenance"] = provenance
+    store.update_job(jid, provenance=provenance)
+
+    checks = _gate_backtest(m)
+    low = m["trades"] < S.MIN_TRADES
+    positive = (not low) and all(c["ok"] for c in checks)
+    bt_status = "inconclusive" if low else ("pass" if positive else "fail")
+    st.phase_done("backtest", bt_status, checks=checks, metrics=m,
+                  detail={"skipped_portfolio": pf_res["skipped_portfolio"], "by_symbol": pf_res["by_symbol"]})
+    summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r",
+                                 "expectancy_gross_r", "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
+                                 "live_parity", "backtest_only", "unsupported_live_features") if k in m}
+    summary["deployable"] = False
+    summary["symbols"] = symbols
+    if low:
+        for p in PHASES[2:]: st.phase_done(p, "skipped")
+        st.finish("inconclusive", "INCONCLUSIVE_LOW_SAMPLE", f"Only {m['trades']} portfolio trades (< {S.MIN_TRADES}).", summary)
+        return
+    if not positive:
+        for p in PHASES[2:]: st.phase_done(p, "skipped")
+        st.finish("negative", "NEGATIVE", "Portfolio net expectancy is non-positive.", summary)
+        return
+
+    cancel(); st.phase_start("monte_carlo", "portfolio trade-sequence bootstrap")
+    mc = P.run_monte_carlo(pf_res["trades"], lambda f, msg="": st.phase_progress("monte_carlo", f, msg), cancel)
+    st.phase_done("monte_carlo", mc["status"].lower(), checks=mc["checks"], metrics=mc.get("metrics", {}), reason=mc.get("reason"))
+
+    p_ctx = contexts[primary_sym]
+    cancel(); st.phase_start("wfo", f"walk-forward on primary symbol ({primary_sym})")
+    wf = P.run_wfo(p_ctx, lambda f, msg="": st.phase_progress("wfo", f, msg), cancel)
+    st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"))
+
+    cancel(); st.phase_start("sensitivity", f"parameter sensitivity on primary symbol ({primary_sym})")
+    se = P.run_sensitivity(p_ctx, lambda f, msg="": st.phase_progress("sensitivity", f, msg), cancel)
+    st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"], metrics=se.get("metrics", {}), reason=se.get("reason"))
+
+    stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
+    failed = [k for k, v in stat.items() if v == "FAIL"]
+    inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
+    if not failed and not inc:
+        verdict, text = "ROBUST", "Portfolio + primary WFO/sensitivity passed (backtest_only=True)."
+    elif failed:
+        verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
+    else:
+        verdict, text = "INCONCLUSIVE", "Not enough data to judge: " + ", ".join(inc)
+    st.finish("completed", verdict, text, summary)
+
+
 def run_job(jid):
     job = store.get_job(jid)
     if not job: raise SystemExit(f"job {jid} not found")
@@ -127,8 +311,8 @@ def run_job(jid):
     # ── user-configurable parameters ─────────────────────────────────────────
     _deposit         = float(opts.get("deposit", 10000))
     _leverage        = int(opts.get("leverage", 100))
-    _commission_lot  = opts.get("commission_per_lot")          # None → engine default
-    _slippage_frac   = opts.get("slippage_frac")               # None → settings default
+    _commission_lot  = opts.get("commission_per_lot")          # None → engine/profile default
+    _slippage_frac   = opts.get("slippage_frac")               # None → settings/profile default
     _is_pct          = max(10, min(95, float(opts.get("is_pct", 70))))  # IS split %
     _holdout_isolate = bool(opts.get("holdout_isolate", S.HOLDOUT_ISOLATE))
     _mt5_trigger     = bool(opts.get("mt5_trigger", False))
@@ -136,11 +320,18 @@ def run_job(jid):
     _mt5_terminal    = (opts.get("mt5_terminal") or "").strip() or None
     _mt5_relaunch    = bool(opts.get("mt5_relaunch", True))
     try:
-        strat, info = resolve(job["strategy_ref"], job["symbol"])
-        symbol, days = job["symbol"], int(job["days"])
+        symbols = opts.get("symbols") or []
+        if isinstance(symbols, str):
+            symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+        primary_sym = symbols[0] if symbols else job["symbol"]
+        strat, info = resolve(job["strategy_ref"], primary_sym)
+        symbol, days = primary_sym, int(job["days"])
         eff_lineage = job["lineage_id"] if (job.get("lineage_id") and job["lineage_id"] != job["strategy_ref"]) else info.get("lineage_id", jid)
         st.snap["strategy_name"] = info["name"]; store.update_job(jid, strategy_name=info["name"], lineage_id=eff_lineage)
         job["strategy_name"] = info["name"]; job["lineage_id"] = eff_lineage
+        if len(symbols) >= 2:
+            _run_portfolio_job(st, job, strat, info, opts, symbols, cancel)
+            return
 
         # Date range: explicit start/end overrides days rolling window
         from datetime import date as _date
@@ -193,10 +384,17 @@ def run_job(jid):
             return
         try:
             eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
+            _fric = _resolve_friction(symbol, opts, eff_csize is not None and float(eff_csize) > 0)
+            _commission_lot = _fric["commission_per_lot"]
+            _slippage_frac = _fric["slippage_frac"]
             ctx = BacktestContext(bars, symbol, strat, contract_size=eff_csize,
                                  deposit=_deposit, leverage=_leverage,
                                  commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                                  bar_minutes=bar_minutes, d1_mode=_d1_mode)
+            ctx.base_cfg = ctx.config(
+                swap_long_per_day_r=_fric["swap_long_r_day"],
+                swap_short_per_day_r=_fric["swap_short_r_day"],
+            )
         except ValueError as _cex:
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
                           checks=[{"name": "contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])
@@ -238,6 +436,10 @@ def run_job(jid):
                 commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                 bar_minutes=bar_minutes, d1_mode=_d1_mode,
             )
+            _is_ctx.base_cfg = _is_ctx.config(
+                swap_long_per_day_r=_fric["swap_long_r_day"],
+                swap_short_per_day_r=_fric["swap_short_r_day"],
+            )
 
         cancel(); st.phase_start("backtest", f"{len(_is_ctx.df):,} bars · real spread costs" + (" · isolated IS" if _holdout_bars is not None else ""))
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
@@ -262,6 +464,7 @@ def run_job(jid):
             "lineage_id": job["lineage_id"], "symbol": symbol, "timeframe": tf_label,
             "bar_minutes": bar_minutes, "code_hash": _code_hash, "data_hash": _data_hash,
             "settings_hash": _settings_hash, "settings": _settings_snap,
+            "friction_profile": _fric["profile"],
             "resolved_strategy_params": dict(strat.params), "gate_policy": getattr(strat, "GATE_POLICY", "legacy"),
             "live_parity": _live_parity, "backtest_only": not _live_parity,
             "deployable": _live_parity, "unsupported_live_features": _unsupported_live,
@@ -351,6 +554,10 @@ def run_job(jid):
                     deposit=_deposit, leverage=_leverage,
                     commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                     bar_minutes=bar_minutes, d1_mode=_d1_mode,
+                )
+                ctx_oos.base_cfg = ctx_oos.config(
+                    swap_long_per_day_r=_fric["swap_long_r_day"],
+                    swap_short_per_day_r=_fric["swap_short_r_day"],
                 )
                 res_is = res if _holdout_bars is not None else ctx_is.run(cancel=cancel)
                 m_is = m if _holdout_bars is not None else summarize(res_is["trades"], ctx=ctx_is)
@@ -445,6 +652,8 @@ def run_job(jid):
                 stat["holdout"] = "FAIL"
             else:
                 stat["holdout"] = "PASS"
+        elif _holdout_bars is not None:
+            stat["holdout"] = "INCONCLUSIVE"
         failed = [k for k, v in stat.items() if v == "FAIL"]; inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
         if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
         elif failed: verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
@@ -505,14 +714,23 @@ def _council_flow(st, job, info, strat, summary, diag, m, notified=False):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(); ap.add_argument("--job-id"); ap.add_argument("--run", action="store_true")
-    ap.add_argument("--strategy"); ap.add_argument("--symbol"); ap.add_argument("--days", type=int, default=S.DEFAULT_DAYS)
+    ap.add_argument("--strategy"); ap.add_argument("--symbol"); ap.add_argument("--symbols"); ap.add_argument("--days", type=int, default=S.DEFAULT_DAYS)
     ap.add_argument("--cache-only", action="store_true"); ap.add_argument("--data-mode", default="ticks")
+    ap.add_argument("--friction-profile", default=None)
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     jid = a.job_id
     if a.run:
-        strat, info = resolve(a.strategy, a.symbol)
-        jid = store.create_job(a.strategy, a.symbol or info["symbol"], a.days, {"cache_only": a.cache_only, "data_mode": a.data_mode}, info["name"], info.get("lineage_id"))
+        syms = [s.strip() for s in a.symbols.split(",") if s.strip()] if a.symbols else None
+        primary = (syms[0] if syms else a.symbol)
+        strat, info = resolve(a.strategy, primary)
+        disp_sym = ",".join(syms) if (syms and len(syms) >= 2) else (primary or info["symbol"])
+        opts = {"cache_only": a.cache_only, "data_mode": a.data_mode}
+        if syms and len(syms) >= 2:
+            opts["symbols"] = syms
+        if a.friction_profile:
+            opts["friction_profile"] = a.friction_profile
+        jid = store.create_job(a.strategy, disp_sym, a.days, opts, info["name"], info.get("lineage_id"))
         print("job:", jid)
     if not jid: ap.error("--job-id or --run required")
     run_job(jid); return 0
