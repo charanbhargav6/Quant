@@ -2736,6 +2736,12 @@ async function _loadAccountStrategyAssigner(a, idx) {
   }
 }
 
+async function _safeJson(resp) {
+  const txt = await resp.text();
+  try { return JSON.parse(txt); }
+  catch (_) { return { ok: false, error: `HTTP ${resp.status} (non-JSON response — restart quant_server.py if you updated code)` }; }
+}
+
 async function toggleAcctStrat(accRef, strategyId, enabled, idx) {
   try {
     const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/strategies', {
@@ -2743,7 +2749,7 @@ async function toggleAcctStrat(accRef, strategyId, enabled, idx) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ strategy_id: strategyId, enabled }),
     });
-    const d = await r.json();
+    const d = await _safeJson(r);
     if (d.strategies_enabled && window._acctData && window._acctData[idx]) {
       window._acctData[idx].strategies_enabled = d.strategies_enabled;
       _loadAccountStrategyAssigner(window._acctData[idx], idx);
@@ -2762,7 +2768,7 @@ async function saveAccountRiskLimits(accRef, idx) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ daily_dd_limit_pct: daily, max_dd_limit_pct: maxdd }),
     });
-    const d = await r.json();
+    const d = await _safeJson(r);
     if (msgEl) {
       msgEl.style.display = 'block';
       msgEl.style.color = (r.ok && d.ok) ? '#34d399' : '#f87171';
@@ -2777,10 +2783,12 @@ async function resetAccountRiskLock(accRef, idx) {
     const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/risk_reset', {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
     });
-    const d = await r.json();
+    const d = await _safeJson(r);
     if (r.ok && d.ok) {
       if (typeof loadAccounts === 'function') await loadAccounts();
       openAcctDetail(idx);
+    } else {
+      alert('Reset blocked: ' + (d.error || ('HTTP ' + r.status)));
     }
   } catch (e) { alert('Reset failed: ' + e.message); }
 }
@@ -2794,7 +2802,7 @@ async function unlockMt5LiveAccount(loginId) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phrase, login: loginId }),
     });
-    const d = await r.json();
+    const d = await _safeJson(r);
     alert(d.message || d.error || 'Done');
     if (typeof loadAccounts === 'function') loadAccounts();
   } catch (e) { alert('Unlock error: ' + e.message); }
@@ -4149,7 +4157,7 @@ async function saveStrategyEdits(sid) {
         instruments: inst ? inst.split(',').map(x => x.trim()).filter(Boolean) : [],
       }),
     });
-    const d = await resp.json();
+    const d = await _safeJson(resp);
     if (!resp.ok || !d.ok) { _sdMsg(false, d.error || 'Update failed'); return; }
     const note = d.reset_live_ready
       ? 'Saved. Reset live_ready=False because: ' + (d.reset_reasons || []).join(', ')
@@ -4167,7 +4175,7 @@ async function toggleStrategyLiveReady(sid, makeLive) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ live_ready: makeLive }),
     });
-    const d = await resp.json();
+    const d = await _safeJson(resp);
     if (!resp.ok || !d.ok) { _sdMsg(false, d.error || 'Promotion blocked'); return; }
     _sdMsg(true, makeLive ? 'Approved for LIVE execution.' : 'Moved back to Paper Only.');
     DS.invalidate('getStrategies');

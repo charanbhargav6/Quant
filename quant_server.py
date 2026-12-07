@@ -46,6 +46,14 @@ app = Flask(__name__, static_folder=str(Path(__file__).parent), static_url_path=
 CORS(app, origins=["http://127.0.0.1:8765", "http://localhost:8765", "http://127.0.0.1:8766"])  # Restricted: no wildcard
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
+@app.errorhandler(404)
+@app.errorhandler(405)
+def _api_json_http_error(err):
+    if request.path.startswith("/api/"):
+        code = getattr(err, "code", 404)
+        return jsonify({"ok": False, "error": f"HTTP {code}: {getattr(err, 'description', str(err))}"}), code
+    return err
+
 # ── Singletons (lazy-loaded) ─────────────────────────────────────────────────
 _mt5 = None
 _db  = None
