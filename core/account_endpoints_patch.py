@@ -139,11 +139,14 @@ def register_account_routes(app, get_db_agent, log):
         if broker not in {"mt5", "binance", "zerodha"}:
             return jsonify({"status": "error", "reason": f"Unknown broker '{broker}'"})
 
-        requested_mode = str(data.get("trading_mode", "paper")).strip().lower()
-        if requested_mode not in {"paper", "live"}:
-            return jsonify({"status": "error", "reason": "trading_mode must be 'paper' or 'live'"})
-        if requested_mode == "live" and data.get("confirm_live") is not True:
-            return jsonify({"status": "error", "reason": "Live mode requires confirm_live=true; paper mode is the default"})
+        requested_mode = str(data.get("trading_mode", "demo" if acc_type == "demo" else "live")).strip().lower()
+        if requested_mode == "paper":
+            return jsonify({"status": "error", "reason": "Paper trading has been removed — connect an MT5 Demo, Prop Firm, or Live account"})
+        if requested_mode not in {"demo", "live"}:
+            return jsonify({"status": "error", "reason": "trading_mode must be 'demo' or 'live'"})
+        if (acc_type != "demo" or data.get("trading_mode") == "live") and data.get("confirm_live") is not True:
+            return jsonify({"status": "error", "reason": "Live/real-money accounts require confirm_live=true"})
+        env_trading_mode = "live"  # All broker connections route through BrokerRouter (MT5 Demo or Live)
 
         if acc_type == "prop_firm" and prop_firm_key not in FIRM_RULES:
             return jsonify({"status": "error",
@@ -245,7 +248,7 @@ def register_account_routes(app, get_db_agent, log):
                 "SERVER_PORT": data.get("port"),
                 "TELEGRAM_BOT_TOKEN": data.get("telegram"),
                 "MT5_TERMINAL_PATH": data.get("path"),
-                "TRADING_MODE": requested_mode,
+                "TRADING_MODE": env_trading_mode,
                 **prop_env,
             })
         elif broker == "binance":
@@ -255,7 +258,7 @@ def register_account_routes(app, get_db_agent, log):
                 "BINANCE_API_SECRET": enc_password,
                 "SERVER_PORT": data.get("port"),
                 "TELEGRAM_BOT_TOKEN": data.get("telegram"),
-                "TRADING_MODE": requested_mode,
+                "TRADING_MODE": env_trading_mode,
                 **prop_env,
             })
         # Zerodha's token is written by api_zerodha_complete() below, since

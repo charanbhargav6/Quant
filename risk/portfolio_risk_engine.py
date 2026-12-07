@@ -260,8 +260,17 @@ class PortfolioRiskEngine:
             pg           = get_greeks_monitor().get_portfolio_greeks()
             current_vega = abs(pg.get("total_vega", 0))
 
-            from core.paper_trading import get_paper_engine
-            equity = get_paper_engine().get_equity()
+            from config.config import ACCOUNT_SIZE
+            equity = float(ACCOUNT_SIZE)
+            try:
+                from brokers.mt5_agent import get_mt5
+                m = get_mt5()
+                if m and m.is_connected():
+                    info = m.get_account_info() or {}
+                    if float(info.get("equity", 0) or 0) > 0:
+                        equity = float(info["equity"])
+            except Exception:
+                pass
             vega_pct = (current_vega / equity * 100) if equity > 0 else 0
 
             if vega_pct + risk_pct > max_vega:

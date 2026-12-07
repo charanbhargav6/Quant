@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Risk Page — Phase 9
  * Data source:  GET /api/risk  (every 8 s) + SSE event "risk"
  * Engine makes ALL trading decisions. This page is monitoring only.
@@ -103,7 +103,7 @@
         "Config: RISK.max_daily_loss_pct")+
       checkRow("Drawdown Limit",ddOk,
         "Max allowed: "+pct(d.max_drawdown_pct)+" · Current: "+pct(d.daily_loss_pct),
-        "Config: PAPER_TRADING.max_drawdown_pct")+
+        "Config: RISK.max_account_drawdown_pct")+
       checkRow("Portfolio Heat",heatOk,
         pct(heatTotal,2)+" of "+pct(d.max_heat)+" max ("+pct(d.emergency_heat)+" = emergency close)",
         "Source: risk/portfolio_risk_engine.py — aggregated across all open positions")+

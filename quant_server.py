@@ -844,7 +844,7 @@ def api_strategy_promote_live(sid: str):
 
     body = request.get_json(silent=True) or {}
     if body.get("live_ready") is False:
-        updated = _update_strategy(sid, live_ready=False, status="paper_only")
+        updated = _update_strategy(sid, live_ready=False, status="backtest_only")
         return jsonify({"ok": True, "live_ready": False, "strategy": updated})
 
     # Verify passing ROBUST + live_parity backtest exists for this strategy
@@ -1774,8 +1774,8 @@ def api_risk():
     max_dd_pct     = 10.0
     max_corr_pct   = 2.0
     try:
-        from config.config import PAPER_TRADING, RISK as _RISK
-        max_dd_pct   = PAPER_TRADING.get("max_drawdown_pct", 10.0)
+        from config.config import RISK as _RISK
+        max_dd_pct   = _RISK.get("max_account_drawdown_pct", 10.0)
         max_corr_pct = _RISK.get("max_correlated_exposure_pct", 2.0)
     except Exception:
         pass
@@ -2864,8 +2864,8 @@ def api_admin():
     except Exception:
         pass
 
-    # Real trading mode from env — NOT hardcoded
-    trading_mode = os.environ.get("TRADING_MODE", "paper").upper()
+    # Broker execution mode (paper mode removed; demo/real handled per MT5 account)
+    trading_mode = "LIVE"
 
     mt5_telemetry = {}
     try:
@@ -3008,7 +3008,7 @@ def api_bot_status():
     except ImportError:
         pass
 
-    trading_mode = os.environ.get("TRADING_MODE", "paper").upper()
+    trading_mode = "LIVE"
 
     circuit_breaker = False
     consecutive_losses = 0
@@ -4715,7 +4715,7 @@ def api_health():
         "connection":  conn,
         "database":    db_ok,
         "server_time": datetime.now(timezone.utc).strftime("%H:%M:%S UTC"),
-        "trading_mode": os.environ.get("TRADING_MODE", "paper"),
+        "trading_mode": "live",
     })
 
 @app.route("/api/signals")

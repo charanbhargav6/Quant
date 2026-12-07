@@ -17,8 +17,9 @@ if str(ROOT) not in sys.path:
 
 from backtesting.pipeline.engine import BacktestContext, summarize
 from backtesting.pipeline.phases import run_monte_carlo, run_sensitivity, run_wfo
-from backtesting.pipeline.strategies import Signals, Strategy, TrendPAParam, VolBreakoutParam, causality_check
+from backtesting.pipeline.strategies import Signals, Strategy, causality_check
 from backtesting.strategies_custom.ema_cross_smoke import EmaCrossSmoke
+from tests.fixtures.regression_strategies import TrendPAParam, VolBreakoutParam
 
 FIXTURE_PATH = pathlib.Path(__file__).resolve().parent / "fixtures" / "backtest_baseline_snapshot.json"
 STRICT_FIXTURE_PATH = pathlib.Path(__file__).resolve().parent / "fixtures" / "backtest_strict_defaults_snapshot.json"

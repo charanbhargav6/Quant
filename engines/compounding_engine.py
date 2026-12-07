@@ -309,8 +309,8 @@ class CompoundingEngine:
 
     def _default_state(self) -> dict:
         try:
-            from config.config import PAPER_TRADING
-            start = float(PAPER_TRADING.get("starting_equity", 10000))
+            from config.config import ACCOUNT_SIZE
+            start = float(ACCOUNT_SIZE)
         except Exception:
             start = float(os.environ.get("ACCOUNT_SIZE", 10000))
         return {

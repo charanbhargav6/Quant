@@ -648,9 +648,9 @@ class TelegramInterface:
     def _cmd_stats(self, args: str):
         try:
             from core.database_manager import db
-            stats = db.get_trade_stats(days=30, is_paper=True)
+            stats = db.get_trade_stats(days=30, is_paper=False)
             if stats.get("trades", 0) == 0:
-                self.send("📊 No trades recorded yet. Start paper trading first.")
+                self.send("📊 No trades recorded yet. Connect an MT5 Demo or Live account first.")
                 return
             self.send(
                 f"📊 <b>PERFORMANCE STATS (30d)</b>\n"
@@ -668,7 +668,7 @@ class TelegramInterface:
     def _cmd_journal(self, args: str):
         try:
             from core.database_manager import db
-            trades = db.get_recent_trades(limit=10, is_paper=True)
+            trades = db.get_recent_trades(limit=10, is_paper=False)
             if not trades:
                 self.send("📓 No closed trades yet.")
                 return
@@ -685,47 +685,20 @@ class TelegramInterface:
             self.send(f"❌ Journal error: {e}")
 
     def _cmd_paper(self, args: str):
-        try:
-            from core.database_manager import db
-            from config.config import PAPER_TRADING
-            stats = db.get_trade_stats(days=90, is_paper=True)
-            trades = stats.get("trades", 0)
-            min_t  = PAPER_TRADING["min_trades_for_live"]
-            ready  = trades >= min_t
-            self.send(
-                f"📄 <b>PAPER TRADING STATUS</b>\n"
-                f"━━━━━━━━━━━━━━━\n"
-                f"Mode     : {'✅ PAPER' if PAPER_TRADING['enabled'] else '💰 LIVE'}\n"
-                f"Trades   : {trades} / {min_t} needed\n"
-                f"Win Rate : {stats.get('win_rate', 'N/A')}\n"
-                f"Ready    : {'✅ YES — use /live to request' if ready else f'❌ Need {min_t - trades} more trades'}"
-            )
-        except Exception as e:
-            self.send(f"❌ Paper status error: {e}")
+        self.send("ℹ️ Simulated paper mode has been removed. Connect an MT5 Demo or Live account via the dashboard.")
 
     def _cmd_live(self, args: str):
         try:
-            from core.database_manager import db
-            from config.config import PAPER_TRADING
-            stats = db.get_trade_stats(days=90, is_paper=True)
-            trades = stats.get("trades", 0)
-            min_t  = PAPER_TRADING["min_trades_for_live"]
-            if trades < min_t:
-                self.send(
-                    f"❌ <b>LIVE TRADING BLOCKED</b>\n"
-                    f"Need {min_t} paper trades. Have {trades}.\n"
-                    f"Paper trade {min_t - trades} more, then try again."
-                )
-            else:
-                self.send(
-                    f"⚠️ <b>LIVE TRADING REQUEST</b>\n"
-                    f"You have {trades} paper trades.\n"
-                    f"To enable live trading:\n"
-                    f"1. Add real API keys to .env\n"
-                    f"2. Set TRADING_MODE=live in .env\n"
-                    f"3. Restart bot\n\n"
-                    f"⚠️ Only do this after reviewing your paper results carefully."
-                )
+            from brokers.mt5_agent import get_mt5
+            m = get_mt5()
+            conn = m.is_connected() if m else False
+            self.send(
+                f"💰 <b>BROKER EXECUTION STATUS</b>\n"
+                f"━━━━━━━━━━━━━━━\n"
+                f"Mode          : LIVE (Broker-Routed)\n"
+                f"MT5 Connected : {'✅ YES' if conn else '❌ NO'}\n"
+                f"Use the dashboard Accounts drawer to unlock real-money MT5 accounts or monitor DD limits."
+            )
         except Exception as e:
             self.send(f"❌ Error: {e}")
 

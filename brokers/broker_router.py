@@ -9,7 +9,7 @@ ROUTING TABLE:
   alpaca   → data_agent.py Alpaca (existing, forex/gold)
   alpaca   + asset_class in (stocks, indices) → alpaca_stocks_agent.py
   zerodha  → zerodha_agent.py (Indian markets)
-  paper    → paper_trading.py simulate_fill() (no broker needed)
+  mt5      → mt5_agent.py (MetaTrader 5 demo & live accounts)
   yfinance → backtest data only, not routed to any live broker
 
 The router also handles:
@@ -22,8 +22,8 @@ The router also handles:
 USAGE:
   from brokers.broker_router import router
 
-  result = router.execute(validated_signal, current_price, is_paper=True)
-  # Returns: {"status": "paper_filled"/"filled"/"blocked", "trade_id": ...}
+  result = router.execute(validated_signal, current_price)
+  # Returns: {"status": "filled"/"blocked"/"failed", "trade_id": ...}
 """
 
 import logging
@@ -48,13 +48,8 @@ class BrokerRouter:
     def execute(self, validated: dict, current_price: float,
                 is_paper: Optional[bool] = None) -> dict:
         """
-        Route a validated signal to the correct execution path.
-
-        Paper mode is handled before exchange dispatch. The optional argument
-        preserves compatibility with emergency-close callers; when omitted,
-        TRADING_MODE is the source of truth.
-
-        For live mode:  routed to exchange-specific agent.
+        Route a validated signal directly to the configured exchange/broker agent.
+        Paper-mode virtual ledger simulation has been removed.
 
         Pre-execution checks:
           1. Market open check (stocks only)
@@ -63,18 +58,8 @@ class BrokerRouter:
           4. PDT rule check (US stocks, accounts < $25k)
           5. Share size calculation (stocks replace lot_size with shares)
         """
-        if is_paper is None:
-            import os
-            is_paper = os.environ.get("TRADING_MODE", "paper").strip().lower() != "live"
-
-        if is_paper:
-            from core.paper_trading import get_paper_engine
-            if validated.get("direction", "").lower() == "close":
-                return get_paper_engine().close_position(
-                    validated.get("trade_id", ""), current_price,
-                    reason=validated.get("reason", "manual"),
-                )
-            return get_paper_engine().execute(validated, current_price)
+        if is_paper is True:
+            return {"status": "blocked", "reason": "Paper trading has been removed; connect an MT5 Demo or Live broker account."}
 
         symbol   = validated.get("symbol", "UNKNOWN")
         from config.config import get_instrument, get_asset_class

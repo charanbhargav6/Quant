@@ -40,13 +40,20 @@ def test_account_add_rejects_unsafe_profile_and_unconfirmed_live(monkeypatch):
 
     unsafe = client.post("/api/accounts/add", json={
         "profile": "../escape", "broker": "mt5", "login": 123,
-        "password": "pw", "server": "Demo", "trading_mode": "paper",
+        "password": "pw", "server": "Demo", "trading_mode": "demo",
     })
     assert unsafe.get_json()["status"] == "error"
 
+    paper_rej = client.post("/api/accounts/add", json={
+        "profile": "demo1", "broker": "mt5", "login": 123,
+        "password": "pw", "server": "Demo", "trading_mode": "paper",
+    })
+    assert paper_rej.get_json()["status"] == "error"
+    assert "removed" in paper_rej.get_json()["reason"].lower()
+
     unconfirmed = client.post("/api/accounts/add", json={
-        "profile": "demo", "broker": "mt5", "login": 123,
-        "password": "pw", "server": "Demo", "trading_mode": "live",
+        "profile": "real1", "type": "real", "broker": "mt5", "login": 123,
+        "password": "pw", "server": "Live", "trading_mode": "live",
     })
     assert unconfirmed.get_json()["status"] == "error"
     assert "confirm_live" in unconfirmed.get_json()["reason"]

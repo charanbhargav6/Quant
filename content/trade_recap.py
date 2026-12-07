@@ -299,27 +299,25 @@ trading looks like. No emotion. Just process.
         """
         try:
             from core.database_manager import db
-            from core.paper_trading import get_paper_engine
 
             trades = db.get_recent_trades(limit=200)
-            stats  = get_paper_engine().get_stats()
+            stats  = db.get_trade_stats(days=90) or {}
 
             if not trades:
                 return "No trades to export yet."
 
-            total  = stats.get("total_trades", 0)
+            total  = stats.get("trades", len(trades))
             wr     = stats.get("win_rate_float", 0)
             pf     = stats.get("profit_factor_float", 0)
             sharpe = stats.get("sharpe_float", 0)
             ret    = stats.get("total_return", "+0.00%")
             dd     = stats.get("max_drawdown", "0.00%")
 
-            # Build normalised equity curve (% not $)
-            start = get_paper_engine()._state.get("starting_equity", 10000)
-            curve = get_paper_engine()._state.get("equity_curve", [])
-            curve_pct = [
-                round((e - start) / start * 100, 2) for e in curve
-            ]
+            curve_pct = []
+            cum = 0.0
+            for t in trades:
+                cum += float(t.get("pnl_pct", 0) or 0)
+                curve_pct.append(round(cum, 2))
 
             # Build trade log (sanitised)
             trade_rows = ""

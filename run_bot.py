@@ -814,42 +814,27 @@ def main():
     # ── CLI Arguments ────────────────────────────────────────────────────────
     parser = argparse.ArgumentParser(description="Trading Engine v12.2")
     parser.add_argument("--backtest", action="store_true", help="Run in backtest mode")
-    mode_group = parser.add_mutually_exclusive_group()
-    mode_group.add_argument("--live", action="store_true", help="Enable live order execution")
-    mode_group.add_argument("--paper", action="store_true", help="Force paper execution")
-    parser.add_argument("--readiness", action="store_true", help="Print the paper/live readiness report")
+    parser.add_argument("--live", action="store_true", help="Broker execution mode (always active)")
     parser.add_argument("--status",     action="store_true")
     parser.add_argument("--setup",      action="store_true")
     parser.add_argument("--node",       type=str)
     parser.add_argument("--profile",    type=str, help="Instance profile (e.g. xm, metaquotes)")
     args = parser.parse_args()
 
-    # CLI flags override the environment. A configured TRADING_MODE=live is
-    # respected, but an unset or malformed value remains safely paper.
-    env_mode = os.environ.get("TRADING_MODE", "paper").strip().lower()
-    runtime_mode = "live" if (args.live or (env_mode == "live" and not args.paper)) else "paper"
+    runtime_mode = "live"
     os.environ["TRADING_MODE"] = runtime_mode
 
-    # config.py is imported earlier for logging, so synchronize its runtime
-    # mode/config dictionary after parsing CLI arguments.
     import config.config as runtime_config
     runtime_config.TRADING_MODE = runtime_mode
-    runtime_config.PAPER_TRADING["enabled"] = runtime_mode == "paper"
 
     node              = args.node or detect_node()
     has_exchange_keys = check_env()
     mode              = runtime_mode.upper()
 
-    if not has_exchange_keys and runtime_mode == "live":
+    if not has_exchange_keys:
         logger.warning("No broker API keys found. Live execution cannot place trades.")
 
     print_banner(node, mode)
-
-    if args.readiness:
-        from core.paper_trading import get_paper_engine
-        _, report = get_paper_engine().check_readiness()
-        print(report)
-        return
 
     if args.status:
         from core.streak_state   import streak
@@ -883,7 +868,7 @@ def run_backtest_mode():
     dashboard Backtest tab uses the same runner in a separate process."""
     print("\n📊 Backtest pipeline")
     print("─────────────────────────────────────")
-    ref = input("Strategy id (e.g. trend_pa_gold, volatility_breakout_xau, candidate:<id>): ").strip()
+    ref = input("Strategy id (e.g. adapter:liquidity_sweep or custom:<id>): ").strip()
     symbol = input("Symbol (blank = strategy default): ").strip()
     days = int(input("Days 30-730 (default 180): ").strip() or "180")
     from backtesting.pipeline import runner

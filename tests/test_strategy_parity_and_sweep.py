@@ -11,8 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backtesting.pipeline.strategies import Signals, Strategy, causality_check
-from backtesting.pipeline.strategies_mr import MeanReversionStrategy
+from backtesting.pipeline.strategies import CANDIDATE_ADAPTERS, Signals, Strategy, causality_check, list_backtestable
 from backtesting.pipeline.strategies_sweep import LiquiditySweepStrategy
 from core.risk_agent import RiskAgent
 from core.strategy_agent import StrategyAgent
@@ -46,13 +45,14 @@ def test_strategy_agent_structure_and_pivots_are_causal():
     assert vis_full == vis_pref
 
 
-def test_liquidity_sweep_and_mean_reversion_pass_causality_check():
+def test_liquidity_sweep_passes_causality_check_and_is_only_builtin_strategy():
     df = _synthetic_5m(500)
     res_sweep = causality_check(LiquiditySweepStrategy(), df, n_samples=10, bar_minutes=5)
     assert res_sweep["ok"], f"Sweep causality mismatch: {res_sweep['details']}"
-
-    res_mr = causality_check(MeanReversionStrategy(), df, n_samples=10, bar_minutes=15)
-    assert res_mr["ok"], f"MR causality mismatch: {res_mr['details']}"
+    assert CANDIDATE_ADAPTERS == {"liquidity_sweep"}
+    refs = {x.get("ref") for x in list_backtestable()}
+    assert "adapter:liquidity_sweep" in refs
+    assert not (refs & {"adapter:vol_breakout", "adapter:hybrid", "adapter:structure", "adapter:mean_reversion", "custom:ema_cross_smoke"})
 
 
 def test_trading_loop_follows_custom_strategy_rules_without_hardcoded_tp_or_rr(tmp_path, monkeypatch):

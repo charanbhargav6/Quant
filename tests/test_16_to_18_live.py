@@ -11,7 +11,7 @@ if str(ROOT) not in sys.path:
 from backtesting.pipeline.engine import BacktestContext
 from backtesting.pipeline.portfolio import PortfolioBacktest
 from backtesting.pipeline.strategies import Signals, Strategy
-from core.paper_trading import PaperTradingEngine
+from brokers.broker_router import BrokerRouter
 
 
 def _make_bars(seed: int = 1) -> pd.DataFrame:
@@ -48,14 +48,11 @@ class TestLiveDeployment:
         assert len(res["trades"]) <= 2
         assert res["skipped_portfolio"]["max_total_open"] >= 1
 
-    def test_17_paper_trading(self, tmp_path, monkeypatch):
-        """PaperTradingEngine simulate_fill applies asset-class slippage and preserves equity accounting."""
-        monkeypatch.setattr("config.config.STATE_DIR", tmp_path)
-        pe = PaperTradingEngine()
-        buy_fill = pe.simulate_fill({"symbol": "EURUSD=X", "direction": "buy"}, 1.1000)
-        sell_fill = pe.simulate_fill({"symbol": "EURUSD=X", "direction": "sell"}, 1.1000)
-        assert buy_fill["fill_price"] > 1.1000
-        assert sell_fill["fill_price"] < 1.1000
+    def test_17_paper_mode_disabled(self):
+        """Paper trading virtual ledger is removed; BrokerRouter blocks explicit is_paper=True calls."""
+        res = BrokerRouter().execute({"symbol": "EURUSD=X", "direction": "buy"}, 1.1000, is_paper=True)
+        assert res["status"] == "blocked"
+        assert "removed" in res["reason"].lower()
 
     def test_18_small_capital_live(self):
         """strategy_registry live_ready gate blocks unapproved strategies from live execution."""

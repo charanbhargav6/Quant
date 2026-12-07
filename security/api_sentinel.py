@@ -269,8 +269,8 @@ class APISentinel:
                         order_value  = float(order.get("cost", 0) or 0)
 
                         try:
-                            from core.paper_trading import get_paper_engine
-                            equity = get_paper_engine().get_equity()
+                            from config.config import ACCOUNT_SIZE
+                            equity = float(ACCOUNT_SIZE)
                             if equity > 0:
                                 order_risk_pct = order_value / equity * 100
                                 if order_risk_pct > max_risk_pct * 3:
@@ -307,7 +307,7 @@ class APISentinel:
                 from alpaca.trading.requests import GetOrdersRequest
                 client = TradingClient(
                     api_key, os.environ.get("ALPACA_SECRET_KEY", ""),
-                    paper=(os.environ.get("TRADING_MODE", "paper") == "paper")
+                    paper=False
                 )
                 orders = client.get_orders(
                     GetOrdersRequest(status="all", limit=20)
@@ -379,7 +379,7 @@ class APISentinel:
                         {"symbol": pos["symbol"], "direction": "close",
                          "trade_id": pos["trade_id"]},
                         0,
-                        is_paper=pos.get("is_paper", True),
+                        is_paper=False,
                     )
                 except Exception as e:
                     logger.error(
@@ -423,7 +423,7 @@ class APISentinel:
             client = TradingClient(
                 os.environ.get("ALPACA_API_KEY", ""),
                 os.environ.get("ALPACA_SECRET_KEY", ""),
-                paper=(os.environ.get("TRADING_MODE", "paper") == "paper"),
+                paper=False,
             )
             client.cancel_orders()
             logger.info("[Sentinel] Alpaca orders cancelled.")

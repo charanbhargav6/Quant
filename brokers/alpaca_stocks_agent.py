@@ -59,7 +59,7 @@ class AlpacaStocksAgent:
         try:
             api_key = os.environ.get("ALPACA_API_KEY", "")
             secret  = os.environ.get("ALPACA_SECRET_KEY", "")
-            is_paper = os.environ.get("TRADING_MODE", "paper") == "paper"
+            is_paper = False
 
             if not api_key or not secret:
                 logger.info("[AlpacaStocks] No API keys — US stocks disabled.")
@@ -259,10 +259,6 @@ class AlpacaStocksAgent:
         PDT only applies to accounts under $25,000.
         Paper accounts are exempt.
         """
-        is_paper = os.environ.get("TRADING_MODE", "paper") == "paper"
-        if is_paper:
-            return True, "Paper account — PDT not applicable"
-
         if equity >= 25000:
             return True, "Account >= $25,000 — PDT not applicable"
 

@@ -82,25 +82,9 @@ except ValueError:
 USE_DEEP_REGIME = os.environ.get("USE_DEEP_REGIME", "false").lower() == "true"
 ENABLE_VOLATILITY_BREAKOUT = os.environ.get("ENABLE_VOLATILITY_BREAKOUT", "false").lower() == "true"
 
-# Runtime mode is deliberately paper by default. Live execution must be an
-# explicit choice, so a missing or malformed environment variable cannot turn
-# a fresh checkout into an order-placing process.
-TRADING_MODE = os.environ.get("TRADING_MODE", "paper").strip().lower()
-if TRADING_MODE not in {"paper", "live"}:
-    TRADING_MODE = "paper"
-
-try:
-    MIN_TRADES_FOR_LIVE = int(os.environ.get("MIN_TRADES_FOR_LIVE", "30"))
-except ValueError:
-    MIN_TRADES_FOR_LIVE = 30
-
-PAPER_TRADING = {
-    "enabled": TRADING_MODE == "paper",
-    "starting_equity": ACCOUNT_SIZE,
-    "min_trades_for_live": max(1, MIN_TRADES_FOR_LIVE),
-    "min_win_rate": 50.0,
-    "max_drawdown_pct": 10.0,
-}
+# Paper trading ledger has been removed; all broker execution runs against real
+# MT5 Demo / Live / Prop Firm / exchange connections.
+TRADING_MODE = "live"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # NODE DETECTION

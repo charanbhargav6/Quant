@@ -349,19 +349,11 @@ class BacktestAgent:
 
         df['atr'] = _wilder_atr(df, 14)
         
-        # ── Route gold to dedicated gold strategy ─────────────────────────
-        is_gold = ticker in ("GC=F", "XAUUSD=X")
-        
-        if is_gold:
-            from engines.gold_strategy import attach_gold_indicators, analyze_gold
-            df = attach_gold_indicators(df)
-            logger.info(f"[Backtest] Using Gold Trend-Pullback strategy for {ticker}")
-        else:
-            df = self._attach_indicators(df)
-            # Build SMC pattern catalogs once on the full dataframe
-            fvg_catalog = self.strategy._build_fvg_catalog(df)
-            ob_catalog  = self.strategy._build_ob_catalog(df)
-            structure   = self.strategy._build_structure(df)
+        # ── Attach standard indicators + SMC catalogs ───────────────────────
+        df = self._attach_indicators(df)
+        fvg_catalog = self.strategy._build_fvg_catalog(df)
+        ob_catalog  = self.strategy._build_ob_catalog(df)
+        structure   = self.strategy._build_structure(df)
 
         # ── Find where the actual test window starts ──
         test_start_cutoff = df['time'].iloc[-1] - pd.Timedelta(days=days)
@@ -390,32 +382,20 @@ class BacktestAgent:
             future = df.iloc[i: i + lookahead].copy()
 
             # ── Gold: use dedicated strategy ──
-            if is_gold:
-                gold_sig = analyze_gold(df, i)
-                if gold_sig["direction"] is None:
-                    if gold_sig.get("macro_trend") == "Unknown":
-                        skipped_unknown_trend += 1
-                    continue
-                confidence  = gold_sig["confidence"]
-                score       = f"Grade {gold_sig['grade']}"
-                macro_trend = gold_sig["macro_trend"]
-                direction   = gold_sig["direction"]
-            else:
-                # ── SMC: use standard strategy ──
-                context = self.strategy.analyze_market_context(
-                    ticker, df, i-1, fvg_catalog, ob_catalog, structure
-                )
-                if "error" in context:
-                    continue
-                confidence  = context.get("Confidence_Pct", 0)
-                score       = context.get("Structure_Score", "C")
-                macro_trend = context.get("Macro_Trend", "Unknown")
+            context = self.strategy.analyze_market_context(
+                ticker, df, i-1, fvg_catalog, ob_catalog, structure
+            )
+            if "error" in context:
+                continue
+            confidence  = context.get("Confidence_Pct", 0)
+            score       = context.get("Structure_Score", "C")
+            macro_trend = context.get("Macro_Trend", "Unknown")
 
-                if macro_trend == "Unknown":
-                    skipped_unknown_trend += 1
-                    continue
+            if macro_trend == "Unknown":
+                skipped_unknown_trend += 1
+                continue
 
-                direction = "buy" if macro_trend == "Bullish" else "sell"
+            direction = "buy" if macro_trend == "Bullish" else "sell"
 
             # ── Optional session/kill-zone filter (v11.3) ──
             if enforce_kill_zones and not _in_kill_zone(df.iloc[i-1]['time'], ticker):

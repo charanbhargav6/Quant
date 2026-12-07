@@ -56,7 +56,6 @@ logger = logging.getLogger("crave.trading_loop")
 
 from core.prop_firm_guard import PropFirmGuard
 from engines.economic_calendar import EconomicCalendar
-from engines.mean_reversion_engine import get_mr_engine
 from config.config import PROP_FIRM, ACCOUNT_SIZE, CONFIDENCE_GATES
 
 
@@ -235,7 +234,7 @@ class TradingLoop:
 
         logger.info(
             f"[TradingLoop] Initialised. Mode: "
-            f"{os.environ.get('TRADING_MODE', 'paper').upper()}"
+            f"{os.environ.get('TRADING_MODE', 'live').upper()}"
         )
 
     def start(self):
@@ -1394,7 +1393,7 @@ class TradingLoop:
         logger.info(
             f"[TradingLoop] SIGNAL: {symbol} {direction.upper()} "
             f"grade={grade} conf={confidence}% risk={risk_pct:.2f}% "
-            f"[{os.environ.get('TRADING_MODE', 'paper').upper()}]"
+            f"[{os.environ.get('TRADING_MODE', 'live').upper()}]"
         )
 
         # Generate signal_id BEFORE execution so it can be stored in position
@@ -1530,36 +1529,16 @@ class TradingLoop:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _execute(self, validated: dict, current_price: float) -> dict:
-        """
-        Route to broker_router which handles:
-          - Exchange routing (Binance / Alpaca / Zerodha)
-          - Market-specific pre-checks (earnings, circuit breakers, PDT)
-          - Share vs unit sizing (stocks need shares, not lot_size)
-        """
-        mode = os.environ.get("TRADING_MODE", "paper").strip().lower()
-        if mode == "paper":
-            try:
-                from core.paper_trading import get_paper_engine
-                return get_paper_engine().execute(validated, current_price)
-            except Exception as e:
-                # Paper-mode failures must never fall through to a live broker.
-                logger.error(
-                    f"[TradingLoop] Paper execution error: "
-                    f"{type(e).__name__}: {e!r}", exc_info=True
-                )
-                return {"status": "failed", "reason": f"Paper execution error: {type(e).__name__}: {e}"}
-
+        """Route directly through broker_router (no virtual paper ledger)."""
         try:
             from brokers.broker_router import get_router
-            return get_router().execute(validated, current_price)
+            return get_router().execute(validated, current_price, is_paper=False)
         except Exception as e:
-            # Fail closed. The legacy fallback bypassed the centralized router,
-            # so a router exception could skip broker/account/readiness checks.
             logger.error(
-                f"[TradingLoop] Live router error: {type(e).__name__}: {e!r}",
+                f"[TradingLoop] Broker router error: {type(e).__name__}: {e!r}",
                 exc_info=True,
             )
-            return {"status": "failed", "reason": f"Live router error: {type(e).__name__}: {e}"}
+            return {"status": "failed", "reason": f"Broker router error: {type(e).__name__}: {e}"}
 
     def _live_execute(self, validated: dict, current_price: float) -> dict:
         """Execute only through the centralized, account-aware router.
@@ -1584,23 +1563,8 @@ class TradingLoop:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _get_current_equity(self) -> float:
-        """
-        Get equity from live broker account.
-        In paper mode, use the simulator's current equity. In live mode,
-        prioritize MT5, then Alpaca, then the conservative $10k fallback.
-        """
-        if os.environ.get("TRADING_MODE", "paper").strip().lower() == "paper":
-            try:
-                from core.paper_trading import get_paper_engine
-                return float(get_paper_engine().get_equity())
-            except Exception as e:
-                logger.error(
-                    f"[TradingLoop] Paper equity unavailable: "
-                    f"{type(e).__name__}: {e!r}"
-                )
-                return 10000.0
-
-        # MT5 first — most common live broker in this engine
+        """Get real equity from connected broker account (MT5 -> Alpaca -> ACCOUNT_SIZE fallback)."""
+        # MT5 first — primary broker in this engine (supports MT5 Demo & Real)
         try:
             from brokers.mt5_agent import get_mt5
             agent = get_mt5()

@@ -209,12 +209,11 @@ for path, timeout, label in endpoints:
 section("6. TRADE CAPABILITY CHECK")
 
 try:
-    from config.config import PAPER_TRADING, RISK, INSTRUMENTS
-    paper_enabled = PAPER_TRADING.get("enabled", False)
+    from config.config import RISK, INSTRUMENTS
     max_risk_pct  = RISK.get("risk_per_trade_pct", 1.0)
     max_daily     = RISK.get("max_daily_loss_pct", 4.0)
 
-    ok(f"Config loaded — paper_trading={paper_enabled}")
+    ok(f"Config loaded — mode=LIVE (broker-routed)")
     ok(f"Risk limits — {max_risk_pct}% per trade, {max_daily}% daily loss limit")
     info(f"Instruments in config: {len(INSTRUMENTS)}")
 
@@ -234,8 +233,8 @@ try:
     try:
         from core.strategy_registry import STRATEGY_DEFS, ENFORCE_LIVE_READY_GATE
         live_ready = [s for s in STRATEGY_DEFS if s.get("live_ready")]
-        paper_only = [s for s in STRATEGY_DEFS if not s.get("live_ready")]
-        ok(f"Strategies: {len(live_ready)} live-ready, {len(paper_only)} paper-only")
+        not_promoted = [s for s in STRATEGY_DEFS if not s.get("live_ready")]
+        ok(f"Strategies: {len(live_ready)} live-ready, {len(not_promoted)} backtest-only")
         info(f"Live gate enforced: {ENFORCE_LIVE_READY_GATE}")
         for s in live_ready:
             exp_r = s.get("static_backtest", {}).get("expectancy_r", 0)

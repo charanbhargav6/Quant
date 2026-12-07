@@ -463,18 +463,6 @@ class PositionTracker:
         except Exception as e:
             logger.warning(f"[Positions] Streak update failed: {e}")
 
-        if pos.get("is_paper", True):
-            try:
-                from core.paper_trading import get_paper_engine
-                pe = get_paper_engine()
-                pe.record_trade_result(r_multiple, risk_pct)
-                logger.debug(
-                    f"[Positions] Paper equity: "
-                    f"R={r_multiple:+.2f} → ${pe.get_equity():,.2f}"
-                )
-            except Exception as e:
-                logger.warning(f"[Positions] Paper equity update failed: {e}")
-
         try:
             from interfaces.telegram_interface import tg
             tg.send_trade_close(closed_trade)

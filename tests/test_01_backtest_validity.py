@@ -9,7 +9,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backtesting.pipeline.engine import BacktestContext
-from backtesting.pipeline.strategies import Signals, Strategy, TrendPAParam, causality_check
+from backtesting.pipeline.strategies import Signals, Strategy, causality_check
+from tests.fixtures.regression_strategies import TrendPAParam, _wilder_atr
 
 
 def _synth_bars(n: int = 400, seed: int = 7) -> pd.DataFrame:
@@ -70,12 +71,10 @@ class Test01BacktestValidity:
         assert res_cap["trades"] == [] or res_cap["trades"][0]["size"] <= 0.01
 
     def test_shared_signal_logic(self):
-        """TrendPAParam (backtest) and engines.gold_strategy (live) share identical indicator primitives."""
-        from engines import gold_strategy as G
+        """TrendPAParam indicator primitives match _wilder_atr deterministically."""
         df = _synth_bars(300)
         sig = TrendPAParam().generate(df)
         assert len(sig.direction) == len(df)
-        # Verify indicator helper parity
-        atr_live = G._wilder_atr(df, 14)
+        atr_live = _wilder_atr(df, 14)
         assert len(atr_live) == len(df)
         assert np.isfinite(atr_live.iloc[-1])

@@ -290,9 +290,9 @@
     </div>
 
     <div class="header-status-group">
-      <div class="status-chip paper" id="broker-status-chip">
-        <span class="status-dot paper"></span>
-        <span id="broker-status-text">Paper Mode</span>
+      <div class="status-chip offline" id="broker-status-chip">
+        <span class="status-dot offline"></span>
+        <span id="broker-status-text">Broker Offline</span>
       </div>
       <div class="status-chip" id="data-status-chip">
         <span class="status-dot stale" id="data-status-dot"></span>
@@ -1699,11 +1699,11 @@ async function loadOverview() {
   const balance     = cc.balance || 0;
   const todayPnl    = cc.today_pnl || 0;
   const unrealized  = cc.unrealized || 0;
-  const openPos     = (cc.open_positions || 0) + (cc.paper_positions || 0);
+  const openPos     = cc.open_positions || 0;
 
   // Bot / trading mode from real engine
   const botSt       = botStatus.bot_status || (cc.bot_running ? 'RUNNING' : 'UNKNOWN');
-  const tradingMode = botStatus.trading_mode || (cc.trading_mode || 'PAPER').toUpperCase();
+  const tradingMode = botStatus.trading_mode || (cc.trading_mode || 'LIVE').toUpperCase();
   const botColor    = botSt === 'RUNNING' ? 'green' : botSt === 'HALTED' ? 'red' : 'amber';
   const botValClass = botSt === 'RUNNING' ? 'positive' : 'negative';
 
@@ -1715,7 +1715,7 @@ async function loadOverview() {
   const exposurePct = exposure.reduce((a, e) => a + e.pct, 0);
 
   // Margin from first MT5 account
-  const mt5Acc = (portfolio.accounts || []).find(a => a.type !== 'paper');
+  const mt5Acc = (portfolio.accounts || [])[0];
   const marginPct = mt5Acc ? Math.round((mt5Acc.margin || 0) / (mt5Acc.equity || 1) * 100) : 0;
 
   // Active strategies: count live-ready ones
@@ -1726,7 +1726,7 @@ async function loadOverview() {
     { label: 'Total Equity',  value: fmt.currency(totalEquity, 'USD', true), icon: 'dollar-sign', iconClass: 'blue', meta: `Balance: ${fmt.currency(balance, 'USD', true)}` },
     { label: 'Available Balance', value: fmt.currency(mt5Acc?.free_margin || balance, 'USD', true), icon: 'banknote', iconClass: 'green', meta: 'Free margin' },
     { label: "Today's P&L",   value: fmt.currency(todayPnl), icon: 'trending-up', iconClass: todayPnl >= 0 ? 'green' : 'red', valueClass: todayPnl >= 0 ? 'positive' : 'negative', meta: `Unrealized: ${fmt.currency(unrealized)}` },
-    { label: 'Overall P&L',   value: fmt.currency((mt5Acc?.profit || 0) + (portfolio.accounts?.find(a=>a.type==='paper')?.profit||0), 'USD', true), icon: 'bar-chart-2', iconClass: 'purple', meta: 'All accounts' },
+    { label: 'Overall P&L',   value: fmt.currency(mt5Acc?.profit || 0, 'USD', true), icon: 'bar-chart-2', iconClass: 'purple', meta: 'Connected broker accounts' },
     { label: 'Drawdown',      value: fmt.pct(-drawdown), icon: 'trending-down', iconClass: 'amber', valueClass: 'negative', meta: 'Current session' },
   ]);
 
@@ -1734,7 +1734,7 @@ async function loadOverview() {
   document.getElementById('kpi-row-2').innerHTML = buildKpiCards([
     { label: 'Exposure',        value: fmt.pct(exposurePct), icon: 'percent', iconClass: 'cyan', meta: `${exposure.length} instrument(s)` },
     { label: 'Margin Usage',    value: `${marginPct}%`, icon: 'gauge', iconClass: marginPct > 70 ? 'red' : 'amber', meta: `${fmt.currency(mt5Acc?.margin || 0)} used` },
-    { label: 'Open Positions',  value: String(openPos), icon: 'layers', iconClass: 'blue', meta: `${cc.open_positions||0} live · ${cc.paper_positions||0} paper` },
+    { label: 'Open Positions',  value: String(openPos), icon: 'layers', iconClass: 'blue', meta: `${cc.open_positions||0} broker positions` },
     { label: 'Active Strategies', value: String(activeStrats), icon: 'cpu', iconClass: 'purple', meta: `${cc.live_strategies||0} live-ready` },
     { label: 'Bot Status',      value: botSt, icon: 'activity', iconClass: botColor,
       meta: `${tradingMode} mode · ${cc.ping_ms || 0}ms`, valueClass: botValClass },
@@ -1745,7 +1745,7 @@ async function loadOverview() {
 
   // Subtitle
   document.getElementById('overview-subtitle').textContent =
-    `Engine ${DS.isMock() ? 'MOCK' : tradingMode + ' mode'} · ${cc.open_positions||0} live · ${cc.paper_positions||0} paper · ${cc.server_time || ''}`;
+    `Engine ${DS.isMock() ? 'MOCK' : tradingMode + ' mode'} · ${cc.open_positions||0} open · ${cc.server_time || ''}`;
   document.getElementById('overview-server-time').textContent = cc.server_time || '';
 
   // Alerts
@@ -2399,7 +2399,7 @@ async function loadStrategies() {
       ? '<span class="badge badge-muted">Disabled</span>'
       : isCandidate
         ? '<span class="badge badge-purple">🧪 Candidate</span>'
-        : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Paper Only'}</span>`;
+        : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Backtest Only'}</span>`;
     return `
       <div class="strategy-card animate-fade-in${isCandidate ? ' strategy-card-candidate' : ''}" data-strategy="${_escHtml(sid)}" style="${isEnabled ? '' : 'opacity:0.55;filter:grayscale(35%);'}">
         <div class="strategy-card-header">
@@ -2479,7 +2479,7 @@ async function loadStrategies() {
       <td class="mono ${(bt.expectancy_r||0) >= 0.2 ? 'td-positive' : 'td-negative'}">${bt.expectancy_r != null ? (bt.expectancy_r > 0 ? '+' : '') + bt.expectancy_r + 'R' : '—'}</td>
       <td class="mono ${(s.max_drawdown||0) < -15 ? 'td-negative' : ''}">${s.max_drawdown != null ? s.max_drawdown + '%' : '—'}</td>
       <td><span class="badge badge-muted">${_escHtml(!isEnabled ? 'Disabled' : (s.eligible || (s._candidate ? 'Pending' : 'Active')))}</span></td>
-      <td><span class="badge ${!isEnabled ? 'badge-muted' : s._candidate ? 'badge-purple' : isLive ? 'badge-green' : 'badge-amber'}">${!isEnabled ? 'Disabled' : s._candidate ? '🧪 Cand' : isLive ? '✓ Live' : '◌ Paper'}</span></td>
+      <td><span class="badge ${!isEnabled ? 'badge-muted' : s._candidate ? 'badge-purple' : isLive ? 'badge-green' : 'badge-amber'}">${!isEnabled ? 'Disabled' : s._candidate ? '🧪 Cand' : isLive ? '✓ Live' : '◌ Backtest'}</span></td>
       <td>
         <div style="display:flex;align-items:center;gap:4px">
           <button class="btn btn-ghost btn-sm" style="color:${isEnabled ? '#fbbf24' : '#34d399'}"
@@ -2727,7 +2727,7 @@ async function _loadAccountStrategyAssigner(a, idx) {
             <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleAcctStrat('${_escHtml(accRef)}', '${_escHtml(s.id)}', this.checked, ${idx})">
             <span>${_escHtml(s.name)} <span style="color:var(--text-muted)">(${_escHtml(s.timeframe || '—')} · ${_escHtml((s.instruments||[]).join(','))})</span></span>
           </span>
-          <span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}">${s.live_ready ? 'Live Ready' : 'Paper'}</span>
+          <span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}">${s.live_ready ? 'Live Ready' : 'Not Approved'}</span>
         </label>`;
       }).join('') : '<div style="font-size:12px;color:var(--text-muted);padding-top:6px">No strategies registered yet.</div>'}
     `;
@@ -3813,8 +3813,8 @@ ConnMgr.on('heartbeat', (d) => {
       window._brokerDbounce.last = isLive;
     }
     if (window._brokerDbounce.count >= 3) {
-      brokerText.textContent = isLive ? 'Engine Live' : 'Paper Mode';
-      brokerChip.className = `status-chip ${isLive ? 'live' : 'paper'}`;
+      brokerText.textContent = isLive ? 'Engine Live' : 'Broker Offline';
+      brokerChip.className = `status-chip ${isLive ? 'live' : 'offline'}`;
     }
   }
 });
@@ -4063,7 +4063,7 @@ function renderStrategyDetail(s) {
 
   document.getElementById('sd-title').textContent = s.name || s.id;
   document.getElementById('sd-sub').innerHTML =
-    `<span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}" style="margin-right:6px">${s.live_ready ? '✓ Live Ready' : '◌ Paper Only'}</span>` +
+    `<span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}" style="margin-right:6px">${s.live_ready ? '✓ Live Ready' : '◌ Backtest Only'}</span>` +
     `<span style="color:var(--text-muted)">${(s.instruments||[]).slice(0,3).join(', ')} · ${s.timeframe || ''}</span>`;
 
   document.getElementById('sd-body').innerHTML = `
@@ -4116,7 +4116,7 @@ function renderStrategyDetail(s) {
           <i data-lucide="save" width="13" height="13"></i>&nbsp; Save Settings
         </button>
         ${s.live_ready
-          ? `<button class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;color:#fbbf24" onclick="toggleStrategyLiveReady('${_escHtml(s.id)}', false)">Move to Paper</button>`
+          ? `<button class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;color:#fbbf24" onclick="toggleStrategyLiveReady('${_escHtml(s.id)}', false)">Revoke Live</button>`
           : `<button class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;color:#34d399;border-color:rgba(16,185,129,.35)" onclick="toggleStrategyLiveReady('${_escHtml(s.id)}', true)">✓ Approve for Live</button>`}
       </div>
     </div>
@@ -4177,7 +4177,7 @@ async function toggleStrategyLiveReady(sid, makeLive) {
     });
     const d = await _safeJson(resp);
     if (!resp.ok || !d.ok) { _sdMsg(false, d.error || 'Promotion blocked'); return; }
-    _sdMsg(true, makeLive ? 'Approved for LIVE execution.' : 'Moved back to Paper Only.');
+    _sdMsg(true, makeLive ? 'Approved for LIVE execution.' : 'Live approval revoked (Backtest Only).');
     DS.invalidate('getStrategies');
     if (typeof loadStrategies === 'function') loadStrategies();
     showStrategyDetail(sid, '');
@@ -4247,7 +4247,7 @@ window.addEventListener('accountChanged', function(e) {
 
       <div class="crave-notice warn">
         <i data-lucide="shield-alert" width="15" height="15" style="flex-shrink:0;margin-top:2px"></i>
-        <span>New strategies are created as <strong>candidates only</strong>. They require backtesting, safety/AI review and your explicit approval before any paper or live deployment.</span>
+        <span>New strategies are created as <strong>candidates only</strong>. They require backtesting, safety/AI review and your explicit approval before live/demo broker deployment.</span>
       </div>
 
       <div class="crave-mode-tabs" role="tablist" aria-label="Strategy input mode">
@@ -4428,7 +4428,7 @@ window.addEventListener('accountChanged', function(e) {
           <div>
             <label for="aw-mode" class="crave-field-label">Trading Mode</label>
             <select id="aw-mode" class="crave-select" onchange="onAwModeChange()">
-              <option value="paper">Paper (Safe)</option>
+              <option value="demo">MT5 Demo (Simulated Broker)</option>
               <option value="live">Live (Real Money)</option>
             </select>
           </div>
@@ -4481,8 +4481,7 @@ window.addEventListener('accountChanged', function(e) {
           <div>
             <label for="aw-other-mode" class="crave-field-label">Trading Mode</label>
             <select id="aw-other-mode" class="crave-select" onchange="onAwModeChange()">
-              <option value="paper">Paper (Safe)</option>
-              <option value="live">Live (Real Money)</option>
+              <option value="live">Live (Broker Execution)</option>
             </select>
           </div>
         </div>
@@ -4908,7 +4907,7 @@ async function submitAccountWizard() {
     const profile = (document.getElementById('aw-profile')?.value || '').trim();
     const alias   = (document.getElementById('aw-alias')?.value || '').trim() || profile;
     const accType = document.getElementById('aw-type')?.value || 'demo';
-    const mode    = document.getElementById('aw-mode')?.value || 'paper';
+    const mode    = document.getElementById('aw-mode')?.value || 'demo';
     const login   = (document.getElementById('aw-login')?.value || '').trim();
     const server  = (document.getElementById('aw-server')?.value || '').trim();
     const password = document.getElementById('aw-password')?.value || '';
@@ -4934,7 +4933,7 @@ async function submitAccountWizard() {
     if (termPath) payload.mt5_terminal_path = termPath;
   } else {
     const profile   = (document.getElementById('aw-other-profile')?.value || '').trim();
-    const mode      = document.getElementById('aw-other-mode')?.value || 'paper';
+    const mode      = document.getElementById('aw-other-mode')?.value || 'live';
     const apiKey    = (document.getElementById('aw-api-key')?.value || '').trim();
     const apiSecret = document.getElementById('aw-api-secret')?.value || '';
     if (!profile) { _awStatus('error', 'Profile Name is required (letters, numbers, _ or -).'); return; }
