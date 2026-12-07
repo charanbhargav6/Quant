@@ -291,7 +291,7 @@
 
     <div class="header-status-group">
       <div class="status-chip offline" id="broker-status-chip">
-        <span class="status-dot offline"></span>
+        <span class="status-dot offline" id="broker-status-dot"></span>
         <span id="broker-status-text">Broker Offline</span>
       </div>
       <div class="status-chip" id="data-status-chip">
@@ -3802,6 +3802,7 @@ ConnMgr.on('heartbeat', (d) => {
   // Broker chip — debounced: require 3 consecutive readings before flipping
   // Prevents 'Paper Mode' flicker from a single transient MT5 IPC timeout
   const brokerChip = document.getElementById('broker-status-chip');
+  const brokerDot  = document.getElementById('broker-status-dot');
   const brokerText = document.getElementById('broker-status-text');
   if (brokerChip && brokerText) {
     const isLive = d.mt5 || d.binance || d.zerodha;
@@ -3815,6 +3816,7 @@ ConnMgr.on('heartbeat', (d) => {
     if (window._brokerDbounce.count >= 3) {
       brokerText.textContent = isLive ? 'Engine Live' : 'Broker Offline';
       brokerChip.className = `status-chip ${isLive ? 'live' : 'offline'}`;
+      if (brokerDot) brokerDot.className = `status-dot ${isLive ? 'live' : 'offline'}`;
     }
   }
 });
