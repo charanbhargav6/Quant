@@ -170,3 +170,24 @@ class DemoUploadStrat(Strategy):
             for pf in created_py_files:
                 if pf:
                     pathlib.Path(pf).unlink(missing_ok=True)
+
+
+def test_quant_server_heals_mt5_after_delayed_terminal_boot(monkeypatch):
+    """If MT5 terminal isn't logged in yet at quant_server startup, later reconnect succeeds cleanly."""
+    stubs = {}
+    if "flask_cors" not in sys.modules:
+        stubs["flask_cors"] = SimpleNamespace(CORS=lambda *a, **k: None)
+    if "dotenv" not in sys.modules:
+        stubs["dotenv"] = SimpleNamespace(load_dotenv=lambda *a, **k: None)
+
+    with patch.dict(sys.modules, stubs):
+        import quant_server as qs
+        fake_mt5 = MagicMock()
+        # First call simulates startup while MT5 GUI is still booting; second call simulates GUI logged in
+        fake_mt5.is_connected.side_effect = [False, True]
+        fake_mt5.ensure_connected.return_value = True
+        monkeypatch.setattr(qs, "_mt5", fake_mt5)
+        monkeypatch.setattr(qs, "_conn", {"mt5": False, "ts": 0})
+        assert qs.check_conn()["mt5"] is False  # expired ts -> checks is_connected() == False
+        qs._conn["ts"] = 0
+        assert qs.check_conn()["mt5"] is True   # once connected, check_conn() reports True immediately

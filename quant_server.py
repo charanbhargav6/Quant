@@ -57,34 +57,51 @@ def _api_json_http_error(err):
 # ── Singletons (lazy-loaded) ─────────────────────────────────────────────────
 _mt5 = None
 _db  = None
+_mt5_lock = threading.Lock()
+_conn = {"mt5": False, "ts": 0}
 
-_mt5_init_failed = False  # set True after first failed connect
-_broker_ready = False        # True once connect() returns (success or fail)
+_mt5_init_failed = False  # True if last connect attempt failed (auto-retried by _sse_data_loop)
+_broker_ready = False     # True once initial startup probe completes
+
+def _get_or_create_broker_agent():
+    global _mt5
+    with _mt5_lock:
+        if _mt5 is None:
+            from brokers.broker_factory import get_broker
+            _mt5 = get_broker()
+        return _mt5
 
 def _init_broker_background():
-    """Connect to Broker in a background thread so Flask never blocks."""
+    """Connect to Broker in a background thread so Flask never blocks.
+    Retries briefly at startup because MT5 terminal may still be booting/authorizing.
+    """
     global _mt5, _mt5_init_failed, _broker_ready
     try:
-        from brokers.broker_factory import get_broker
-        agent = get_broker()
-        ok = agent.connect()
-        if ok:
-            _mt5 = agent
-        else:
+        agent = _get_or_create_broker_agent()
+        ok = False
+        for attempt in range(2):
+            ok = bool(agent.connect())
+            if ok:
+                _mt5_init_failed = False
+                _conn["mt5"] = True
+                _conn["ts"] = time.time()
+                break
             _mt5_init_failed = True
+            if attempt == 0:
+                time.sleep(5)
     except Exception as e:
         log.error(f"Broker background init: {e}")
         _mt5_init_failed = True
     finally:
         _broker_ready = True
-    log.info(f"[Broker] Init done: connected={_mt5 is not None}")
+    log.info(f"[Broker] Init done: connected={bool(_mt5 and _mt5.is_connected())}")
 
 # Kick off the Broker connection in the background — Flask starts immediately
 threading.Thread(target=_init_broker_background, daemon=True, name="mt5-init").start()
 
 def get_broker_agent():
-    """Return the Broker agent if ready, or None (non-blocking)."""
-    return _mt5  # None while still connecting or if failed
+    """Return the Broker agent singleton if initialized (even before connected so SSE can reconnect)."""
+    return _mt5
 
 def get_db_agent():
     global _db
@@ -95,9 +112,6 @@ def get_db_agent():
         except Exception as e:
             log.error(f"DB init: {e}")
     return _db
-
-# ── Connection status (cached 30s) ───────────────────────────────────────────
-_conn = {"mt5": False, "ts": 0}
 
 def check_conn():
     now = time.time()
@@ -3302,18 +3316,22 @@ def _sse_data_loop():
     _mt5_miss_consecutive = 0
     while True:
         try:
-            mt5 = get_broker_agent()
+            mt5 = get_broker_agent() or _get_or_create_broker_agent()
             db  = get_db_agent()
 
-            # ── MT5 connection check (non-blocking: use cached _conn) ──────
-            # is_connected() calls account_info() — that's the slow call.
-            # We run it here (slow thread) and cache the result.
+            # ── MT5 connection check & auto-reconnect ─────────────────────
+            # ensure_connected() enforces a 30s cooldown so it never spams IPC
+            # while MT5 is booting, and heals automatically once MT5 GUI finishes login.
             mt5_ok = False
             if mt5:
                 try:
-                    mt5_ok = mt5.is_connected()
+                    mt5_ok = bool(mt5.is_connected())
+                    if not mt5_ok and _broker_ready and hasattr(mt5, "ensure_connected"):
+                        mt5_ok = bool(mt5.ensure_connected())
                 except Exception:
                     mt5_ok = False
+            _conn["mt5"] = mt5_ok
+            _conn["ts"] = _t.time()
 
             # Debounce: require 3 consecutive misses before declaring offline
             # (protects against transient IPC blips)
