@@ -10489,7 +10489,7 @@
       "data_gap": 0,
       "bad_atr": 0
     },
-    "live_parity": false,
+    "live_parity": true,
     "trades": [
       {
         "i": 25,

@@ -2535,7 +2535,9 @@ async function loadAccounts() {
           </div>
           <div style="display:flex;align-items:center;gap:6px">
             <span class="badge ${typeBadgeCls}">${typeLabel}</span>
-            <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}">${a.connected ? 'Live' : 'Offline'}</span>
+            ${a.risk_halted
+              ? '<span class="badge badge-red">🚨 Halted (DD)</span>'
+              : `<span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}">${a.connected ? 'Live' : 'Offline'}</span>`}
             <i data-lucide="chevron-right" width="14" height="14" style="color:var(--text-faint)"></i>
           </div>
         </div>
@@ -2648,9 +2650,45 @@ function openAcctDetail(idx) {
       </div>
     </div>
 
+    <div class="panel" style="margin-bottom:14px">
+      <div class="panel-header">
+        <div class="panel-title">Account Drawdown Guard &amp; Risk Lock</div>
+        ${a.risk_halted ? '<span class="badge badge-red">🚨 HALTED UNTIL RESET</span>' : '<span class="badge badge-green">Active</span>'}
+      </div>
+      <div class="panel-body">
+        ${a.risk_halted ? `<div style="margin-bottom:10px;padding:9px 11px;border-radius:var(--radius);background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#fca5a5;font-size:12px">
+          <b>Trading Halted:</b> ${_escHtml(a.halt_reason || 'Drawdown limit hit')}<br>
+          <button class="btn btn-primary btn-sm" style="margin-top:8px" onclick="resetAccountRiskLock('${_escHtml(a.db_id != null ? a.db_id : a.id)}', ${idx})">🔓 Reset Risk Lock &amp; Resume</button>
+        </div>` : ''}
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+          <div>
+            <label style="font-size:11px;color:var(--text-muted)">Daily DD Limit (%) · Now ${Number(a.daily_dd_pct || 0).toFixed(2)}%</label>
+            <input id="acct-daily-dd" type="number" min="0.5" max="50" step="0.5" value="${a.daily_dd_limit_pct != null ? a.daily_dd_limit_pct : 5}" class="crave-input" style="margin-top:3px">
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--text-muted)">Max DD Limit (%) · Now ${Number(a.max_dd_pct || 0).toFixed(2)}%</label>
+            <input id="acct-max-dd" type="number" min="1" max="80" step="0.5" value="${a.max_dd_limit_pct != null ? a.max_dd_limit_pct : 10}" class="crave-input" style="margin-top:3px">
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn btn-secondary btn-sm" onclick="saveAccountRiskLimits('${_escHtml(a.db_id != null ? a.db_id : a.id)}', ${idx})">Save DD Limits</button>
+          ${!a.risk_halted ? `<button class="btn btn-ghost btn-sm" onclick="resetAccountRiskLock('${_escHtml(a.db_id != null ? a.db_id : a.id)}', ${idx})">Reset DD Baseline</button>` : ''}
+          ${(a.broker === 'mt5' || !a.broker) && !a.live_unlocked ? `<button class="btn btn-secondary btn-sm" style="color:#fbbf24" onclick="unlockMt5LiveAccount('${_escHtml(a.id)}')">🔐 Unlock Real Live Trading</button>` : ''}
+        </div>
+        <div id="acct-risk-status" style="display:none;font-size:11px;margin-top:6px"></div>
+      </div>
+    </div>
+
+    <div class="panel" style="margin-bottom:14px">
+      <div class="panel-header"><div class="panel-title">Assigned Strategies (Mix 1 or More)</div></div>
+      <div class="panel-body" id="acct-strat-assign-body">
+        <div style="font-size:12px;color:var(--text-muted)">Loading strategies…</div>
+      </div>
+    </div>
+
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:8px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}" style="font-size:12px;padding:4px 12px">${a.connected ? 'Connected' : 'Offline'}</span>
+        <span class="badge ${a.risk_halted ? 'badge-red' : (a.connected ? 'badge-green' : 'badge-muted')}" style="font-size:12px;padding:4px 12px">${a.risk_halted ? 'Halted' : (a.connected ? 'Connected' : 'Offline')}</span>
         <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Risk: ${_escHtml(a.risk_status || '—')}</span>
         <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Strategies: ${Array.isArray(a.strategies_enabled) && a.strategies_enabled[0]==='all' ? 'All' : (a.strategies_enabled||[]).length}</span>
       </div>
@@ -2665,6 +2703,101 @@ function openAcctDetail(idx) {
 
   overlay.classList.add('open');
   if (typeof lucide !== 'undefined') lucide.createIcons();
+  _loadAccountStrategyAssigner(a, idx);
+}
+
+async function _loadAccountStrategyAssigner(a, idx) {
+  const wrap = document.getElementById('acct-strat-assign-body');
+  if (!wrap) return;
+  try {
+    const data = await DS.getStrategies();
+    const allStrats = data.strategies || [];
+    const cur = Array.isArray(a.strategies_enabled) ? a.strategies_enabled : ['all'];
+    const isAll = cur.includes('all');
+    const accRef = a.db_id != null ? a.db_id : a.id;
+    wrap.innerHTML = `
+      <label style="display:flex;align-items:center;gap:8px;font-size:12px;padding:5px 0;border-bottom:1px solid var(--border-subtle);cursor:pointer">
+        <input type="checkbox" ${isAll ? 'checked' : ''} onchange="toggleAcctStrat('${_escHtml(accRef)}', 'all', this.checked, ${idx})">
+        <b>All Live-Ready Strategies</b>
+      </label>
+      ${allStrats.length ? allStrats.map(s => {
+        const checked = isAll || cur.includes(s.id);
+        return `<label style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;padding:6px 0;border-bottom:1px solid var(--border-subtle);cursor:pointer">
+          <span style="display:flex;align-items:center;gap:8px">
+            <input type="checkbox" ${checked ? 'checked' : ''} onchange="toggleAcctStrat('${_escHtml(accRef)}', '${_escHtml(s.id)}', this.checked, ${idx})">
+            <span>${_escHtml(s.name)} <span style="color:var(--text-muted)">(${_escHtml(s.timeframe || '—')} · ${_escHtml((s.instruments||[]).join(','))})</span></span>
+          </span>
+          <span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}">${s.live_ready ? 'Live Ready' : 'Paper'}</span>
+        </label>`;
+      }).join('') : '<div style="font-size:12px;color:var(--text-muted);padding-top:6px">No strategies registered yet.</div>'}
+    `;
+  } catch (e) {
+    wrap.innerHTML = `<div style="font-size:12px;color:#f87171">${_escHtml(e.message)}</div>`;
+  }
+}
+
+async function toggleAcctStrat(accRef, strategyId, enabled, idx) {
+  try {
+    const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/strategies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strategy_id: strategyId, enabled }),
+    });
+    const d = await r.json();
+    if (d.strategies_enabled && window._acctData && window._acctData[idx]) {
+      window._acctData[idx].strategies_enabled = d.strategies_enabled;
+      _loadAccountStrategyAssigner(window._acctData[idx], idx);
+    }
+    if (typeof loadAccounts === 'function') loadAccounts();
+  } catch (e) { console.error(e); }
+}
+
+async function saveAccountRiskLimits(accRef, idx) {
+  const daily = parseFloat(document.getElementById('acct-daily-dd')?.value);
+  const maxdd = parseFloat(document.getElementById('acct-max-dd')?.value);
+  const msgEl = document.getElementById('acct-risk-status');
+  try {
+    const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/risk_limits', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ daily_dd_limit_pct: daily, max_dd_limit_pct: maxdd }),
+    });
+    const d = await r.json();
+    if (msgEl) {
+      msgEl.style.display = 'block';
+      msgEl.style.color = (r.ok && d.ok) ? '#34d399' : '#f87171';
+      msgEl.textContent = (r.ok && d.ok) ? `Saved DD limits: ${d.daily_dd_limit_pct}% daily / ${d.max_dd_limit_pct}% max.` : (d.error || 'Failed');
+    }
+    if (typeof loadAccounts === 'function') loadAccounts();
+  } catch (e) { if (msgEl) { msgEl.style.display = 'block'; msgEl.textContent = e.message; } }
+}
+
+async function resetAccountRiskLock(accRef, idx) {
+  try {
+    const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/risk_reset', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      if (typeof loadAccounts === 'function') await loadAccounts();
+      openAcctDetail(idx);
+    }
+  } catch (e) { alert('Reset failed: ' + e.message); }
+}
+
+async function unlockMt5LiveAccount(loginId) {
+  const phrase = prompt('To unlock REAL-MONEY orders on MT5 account ' + loginId + ', type exact phrase: I UNDERSTAND THE RISK');
+  if (!phrase) return;
+  try {
+    const r = await fetch('/api/accounts/mt5/unlock_live', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phrase, login: loginId }),
+    });
+    const d = await r.json();
+    alert(d.message || d.error || 'Done');
+    if (typeof loadAccounts === 'function') loadAccounts();
+  } catch (e) { alert('Unlock error: ' + e.message); }
 }
 
 function armDeleteAccount(accRef) {
@@ -3946,25 +4079,101 @@ function renderStrategyDetail(s) {
       ${row('Eligibility', s.eligible || null)}
     </div>
     <div style="margin-bottom:var(--space-4)">
-      <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Configuration</div>
-      ${row('Instruments', (s.instruments||[]).join(', ') || null)}
-      ${row('Timeframe',   s.timeframe || null)}
-      ${row('Style',       s.style || null)}
-    </div>
-    <div style="margin-top:var(--space-4);padding:12px;background:rgba(245,158,11,.06);border:1px solid rgba(245,158,11,.2);border-radius:var(--radius);font-size:11px;color:var(--amber-text)">
-      ⚠️ Strategy logic runs exclusively inside the trading engine.<br>
-      This view is read-only monitoring. No changes can be made here.
+      <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Edit Strategy Rules &amp; Allocation</div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:8px">
+        <div>
+          <label style="font-size:11px;color:var(--text-muted)">Risk / Trade (%)</label>
+          <input id="sd-edit-risk" type="number" min="0.05" max="5" step="0.05" value="${s.risk_per_trade != null ? s.risk_per_trade : ''}" placeholder="Auto (streak)" class="crave-input" style="margin-top:3px">
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-muted)">Max Positions</label>
+          <input id="sd-edit-maxpos" type="number" min="1" max="20" step="1" value="${s.max_positions != null ? s.max_positions : 1}" class="crave-input" style="margin-top:3px">
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-muted)">Timeframe <span style="font-size:10px;color:#fbbf24">(resets live)</span></label>
+          <input id="sd-edit-tf" type="text" value="${_escHtml(s.timeframe || '15m')}" placeholder="5m, 15m, 1h, 4h" class="crave-input" style="margin-top:3px">
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-muted)">Market</label>
+          <input id="sd-edit-market" type="text" value="${_escHtml(s.market || 'auto')}" class="crave-input" style="margin-top:3px">
+        </div>
+      </div>
+      <div style="margin-bottom:8px">
+        <label style="font-size:11px;color:var(--text-muted)">Instruments (comma-separated · adding new symbols resets live)</label>
+        <input id="sd-edit-inst" type="text" value="${_escHtml((s.instruments || []).join(', '))}" class="crave-input" style="margin-top:3px">
+      </div>
+      <div id="sd-edit-status" style="display:none;font-size:11px;margin-bottom:8px;padding:7px 9px;border-radius:var(--radius)"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn btn-primary btn-sm" style="flex:1;justify-content:center" onclick="saveStrategyEdits('${_escHtml(s.id)}')">
+          <i data-lucide="save" width="13" height="13"></i>&nbsp; Save Settings
+        </button>
+        ${s.live_ready
+          ? `<button class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;color:#fbbf24" onclick="toggleStrategyLiveReady('${_escHtml(s.id)}', false)">Move to Paper</button>`
+          : `<button class="btn btn-secondary btn-sm" style="flex:1;justify-content:center;color:#34d399;border-color:rgba(16,185,129,.35)" onclick="toggleStrategyLiveReady('${_escHtml(s.id)}', true)">✓ Approve for Live</button>`}
+      </div>
     </div>
     <div style="margin-top:var(--space-4)">
       <button class="btn btn-secondary btn-sm" style="width:100%;justify-content:center"
-
-        data-sid="${s.id||''}" data-sname="${s.name||''}" onclick="requestCouncilReview(this.dataset.sid, this.dataset.sname)">
-
+        data-sid="${_escHtml(s.id||'')}" data-sname="${_escHtml(s.name||'')}" onclick="requestCouncilReview(this.dataset.sid, this.dataset.sname)">
         <i data-lucide="users" width="13" height="13"></i>&nbsp; Request AI Council Review
       </button>
     </div>
   `;
   if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function _sdMsg(ok, msg) {
+  const el = document.getElementById('sd-edit-status');
+  if (!el) return;
+  el.style.display = 'block';
+  el.style.background = ok ? 'rgba(16,185,129,.12)' : 'rgba(239,68,68,.12)';
+  el.style.color = ok ? '#34d399' : '#f87171';
+  el.textContent = msg;
+}
+
+async function saveStrategyEdits(sid) {
+  const riskRaw = (document.getElementById('sd-edit-risk')?.value || '').trim();
+  const maxpos = parseInt(document.getElementById('sd-edit-maxpos')?.value) || 1;
+  const tf = (document.getElementById('sd-edit-tf')?.value || '').trim();
+  const market = (document.getElementById('sd-edit-market')?.value || '').trim();
+  const inst = (document.getElementById('sd-edit-inst')?.value || '').trim();
+  try {
+    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
+        max_positions: maxpos,
+        timeframe: tf,
+        market: market || 'auto',
+        instruments: inst ? inst.split(',').map(x => x.trim()).filter(Boolean) : [],
+      }),
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) { _sdMsg(false, d.error || 'Update failed'); return; }
+    const note = d.reset_live_ready
+      ? 'Saved. Reset live_ready=False because: ' + (d.reset_reasons || []).join(', ')
+      : 'Strategy settings saved.';
+    _sdMsg(true, note);
+    DS.invalidate('getStrategies');
+    if (typeof loadStrategies === 'function') loadStrategies();
+  } catch (e) { _sdMsg(false, e.message); }
+}
+
+async function toggleStrategyLiveReady(sid, makeLive) {
+  try {
+    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid) + '/promote_live', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ live_ready: makeLive }),
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) { _sdMsg(false, d.error || 'Promotion blocked'); return; }
+    _sdMsg(true, makeLive ? 'Approved for LIVE execution.' : 'Moved back to Paper Only.');
+    DS.invalidate('getStrategies');
+    if (typeof loadStrategies === 'function') loadStrategies();
+    showStrategyDetail(sid, '');
+  } catch (e) { _sdMsg(false, e.message); }
 }
 
 // ── Account Change → Re-fetch current page ─────────────────────────────────
@@ -4120,6 +4329,7 @@ window.addEventListener('accountChanged', function(e) {
           Scanned by the AST safety gate + AI Council before saving — no OS, network, or dynamic exec imports allowed.
         </div>
         <textarea id="sc-code" rows="11" class="crave-textarea"
+          oninput="_applyPyMetaToCreatorUI(this.value)"
           style="font-family:var(--font-mono);font-size:12px;line-height:1.6;resize:vertical"
           placeholder="import numpy as np&#10;import pandas as pd&#10;from backtesting.pipeline.strategies import Strategy, Signals, ParamSpec&#10;&#10;class MyStrategy(Strategy):&#10;    key = 'my_strat'&#10;    PARAMS = (ParamSpec('period', 14, 5, 40, 1, 'int'),)&#10;    def generate(self, df) -> Signals:&#10;        ..."></textarea>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:4px">
@@ -4361,18 +4571,63 @@ function toggleCodeUpload(enabled) {
   if (st) st.style.display = 'none';
 }
 
+function _extractPyStrategyMeta(code) {
+  const out = {};
+  const tfM = code.match(/^\s*TIMEFRAME\s*=\s*["']([^"']+)["']/m);
+  if (tfM) out.timeframe = tfM[1].trim();
+  const mkM = code.match(/^\s*MARKET\s*=\s*["']([^"']+)["']/m);
+  if (mkM) out.market = mkM[1].trim();
+  const insM = code.match(/^\s*INSTRUMENTS\s*=\s*[\[\(]([^\]\)]+)[\]\)]/m);
+  if (insM) {
+    out.instruments = insM[1].split(',').map(s => s.replace(/["'\s]/g, '')).filter(Boolean);
+  }
+  const rM = code.match(/^\s*RISK_PER_TRADE\s*=\s*([0-9]+(?:\.[0-9]+)?)/m);
+  if (rM) out.risk_per_trade = parseFloat(rM[1]);
+  const mpM = code.match(/^\s*MAX_POSITIONS\s*=\s*([0-9]+)/m) || code.match(/["']max_open["']\s*:\s*([0-9]+)/);
+  if (mpM) out.max_positions = parseInt(mpM[1], 10);
+  return out;
+}
+
+function _applyPyMetaToCreatorUI(code) {
+  const meta = _extractPyStrategyMeta(String(code || ''));
+  if (meta.timeframe) {
+    const tfSel = document.getElementById('sc-timeframe');
+    const normMap = { '5m': 'M5', 'm5': 'M5', '15m': 'M15', 'm15': 'M15', '30m': 'M30', 'm30': 'M30', '1h': 'H1', 'h1': 'H1', '4h': 'H4', 'h4': 'H4', '1d': 'D1', 'd1': 'D1' };
+    const mapped = normMap[meta.timeframe.toLowerCase()];
+    if (tfSel && mapped) tfSel.value = mapped;
+  }
+  if (meta.market) {
+    const mSel = document.getElementById('sc-market');
+    if (mSel) mSel.value = meta.market;
+  }
+  if (meta.instruments && meta.instruments.length) {
+    const iEl = document.getElementById('sc-instruments');
+    if (iEl && !iEl.value.trim()) iEl.value = meta.instruments.join(', ');
+  }
+  if (meta.risk_per_trade != null) {
+    const rEl = document.getElementById('sc-risk');
+    if (rEl) rEl.value = String(meta.risk_per_trade);
+  }
+  if (meta.max_positions != null) {
+    const mpEl = document.getElementById('sc-maxpos');
+    if (mpEl) mpEl.value = String(meta.max_positions);
+  }
+}
+
 function loadStrategyPyFile(input) {
   const file = input?.files?.[0];
   if (!file) return;
   const reader = new FileReader();
   reader.onload = () => {
+    const src = String(reader.result || '');
     const codeEl = document.getElementById('sc-code');
-    if (codeEl) codeEl.value = String(reader.result || '');
+    if (codeEl) codeEl.value = src;
+    _applyPyMetaToCreatorUI(src);
     const nameEl = document.getElementById('sc-name');
     if (nameEl && !nameEl.value.trim()) {
       nameEl.value = file.name.replace(/\.py$/i, '').replace(/[_-]+/g, ' ');
     }
-    _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Click "Validate & Save Code" to run safety audit.`);
+    _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Code metadata synced into fields above.`);
   };
   reader.readAsText(file);
   input.value = '';
@@ -4400,6 +4655,9 @@ async function submitStrategyCreator() {
     const code   = (document.getElementById('sc-code')?.value || '').trim();
     const market = document.getElementById('sc-market')?.value || 'auto';
     const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
+    const timeframe   = document.getElementById('sc-timeframe')?.value || '';
+    const riskRaw     = (document.getElementById('sc-risk')?.value || '').trim();
+    const maxpos      = parseInt(document.getElementById('sc-maxpos')?.value) || '';
     const autoBacktest= document.getElementById('sc-auto-backtest')?.checked ?? true;
 
     if (!code) { _scStatus('error', '⚠ Please paste your Python strategy code.'); return; }
@@ -4416,6 +4674,9 @@ async function submitStrategyCreator() {
           name: name || 'Unnamed Code Strategy',
           code, market,
           instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
+          timeframe,
+          risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
+          max_positions: maxpos || null,
           run_backtest: autoBacktest,
           days: 180,
         })

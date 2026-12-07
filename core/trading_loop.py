@@ -226,6 +226,8 @@ class TradingLoop:
         self._trades_today    = 0
         self._last_trade_date = ""
         self._volatile_override = False
+        self._last_bar_ts:    dict = {}   # (strategy_id, symbol, tf) -> pd.Timestamp
+        self._last_cycle_wall: float = 0.0
 
         guard_account_size = ACCOUNT_SIZE
         self.prop_firm_guard = PropFirmGuard(firm=PROP_FIRM, account_size=guard_account_size)
@@ -238,6 +240,12 @@ class TradingLoop:
 
     def start(self):
         self._running = True
+        try:
+            from infra.power_guard import keep_awake
+            if os.environ.get("KEEP_AWAKE", "true").lower() == "true":
+                keep_awake(True)
+        except Exception:
+            pass
         self._thread  = threading.Thread(
             target=self._loop, daemon=True, name="CRAVETradingLoop"
         )
@@ -271,6 +279,11 @@ class TradingLoop:
 
     def stop(self):
         self._running = False
+        try:
+            from infra.power_guard import keep_awake
+            keep_awake(False)
+        except Exception:
+            pass
         logger.info("[TradingLoop] Stopped.")
 
     def _loop(self):
@@ -280,6 +293,126 @@ class TradingLoop:
             except Exception as e:
                 logger.error(f"[TradingLoop] Cycle error: {e}")
             time.sleep(self.SCAN_INTERVAL_SECS)
+
+    @staticmethod
+    def _norm_timeframe(tf: str) -> str:
+        t = str(tf or "15m").strip().lower()
+        aliases = {
+            "m1": "1m", "1m": "1m",
+            "m5": "5m", "5m": "5m",
+            "m15": "15m", "15m": "15m",
+            "m30": "30m", "30m": "30m",
+            "h1": "1h", "1h": "1h", "60m": "1h",
+            "h4": "4h", "4h": "4h", "240m": "4h",
+            "d1": "1d", "1d": "1d", "d": "1d",
+        }
+        return aliases.get(t, "15m")
+
+    @staticmethod
+    def _tf_seconds(tf: str) -> int:
+        return {
+            "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
+            "1h": 3600, "4h": 14400, "1d": 86400,
+        }.get(tf, 900)
+
+    @staticmethod
+    def _get_live_quote_and_spread(symbol: str, exchange: str, direction: str) -> tuple[Optional[float], Optional[float]]:
+        """Return (execution_price, spread_in_price_units) from live tick when available."""
+        if exchange == "mt5":
+            try:
+                from brokers.mt5_agent import get_mt5
+                agent = get_mt5()
+                if agent.is_connected() and agent._mt5 is not None:
+                    mt5_sym = agent._map_symbol(symbol)
+                    tick = agent._mt5.symbol_info_tick(mt5_sym)
+                    if tick and getattr(tick, "bid", 0) > 0 and getattr(tick, "ask", 0) > 0:
+                        px = float(tick.ask) if direction in ("buy", "long") else float(tick.bid)
+                        spr = max(0.0, float(tick.ask) - float(tick.bid))
+                        return px, spr
+            except Exception:
+                pass
+        try:
+            from data.market_data_router import get_data_router
+            px = get_data_router().get_live_price(symbol)
+            if px and px > 0:
+                return float(px), None
+        except Exception:
+            pass
+        return None, None
+
+    def _process_strategy_open_exit(self, pos: dict, high: float, low: float, current_price: float) -> Optional[tuple[float, str]]:
+        """Check strategy-defined open-position exit rules (exit_signal, exit_stop_px, trail, max_hold, eod)."""
+        direction = pos.get("direction", "buy")
+        is_buy = direction in ("buy", "long")
+
+        # 1) Max hold bars timeout
+        max_hold = pos.get("max_hold_bars")
+        if max_hold and int(max_hold) > 0 and pos.get("open_time"):
+            try:
+                opened = datetime.fromisoformat(str(pos["open_time"]).replace("Z", "+00:00"))
+                tf_s = self._tf_seconds(self._norm_timeframe(pos.get("timeframe", "15m")))
+                bars_elapsed = (datetime.now(timezone.utc) - opened).total_seconds() / max(1, tf_s)
+                if bars_elapsed >= int(max_hold):
+                    return current_price, "max_hold_bars"
+            except Exception:
+                pass
+
+        # 2) EOD flatten
+        if pos.get("eod_flatten"):
+            now_utc = datetime.now(timezone.utc)
+            if now_utc.hour == 21 and now_utc.minute >= 55:
+                return current_price, "eod_flatten"
+
+        # 3) Live strategy exit_signal / dynamic stop refresh on closed bar
+        sid = pos.get("strategy_id")
+        if sid and sid not in ("unknown", ""):
+            try:
+                from backtesting.pipeline.strategies import resolve as _resolve_strat
+                tf = self._norm_timeframe(pos.get("timeframe", "15m"))
+                df_tf = _get_ohlcv_with_ws_fallback(pos["symbol"], tf, 500)
+                if df_tf is not None and len(df_tf) >= 20:
+                    strat_obj, _ = _resolve_strat(sid, pos["symbol"])
+                    sigs = strat_obj.generate(df_tf)
+                    ex_arr = getattr(sigs, "exit_signal", None)
+                    if ex_arr is not None and len(ex_arr):
+                        ex = int(ex_arr[-1])
+                        if ex == 2 or (is_buy and ex == 1) or ((not is_buy) and ex == -1):
+                            return float(df_tf["close"].iloc[-1]), "strategy_exit_signal"
+                    # Causal channel exit stop update
+                    es_arr = getattr(sigs, "exit_stop_px", None)
+                    if es_arr is not None and len(es_arr):
+                        import math
+                        new_exit_sl = float(es_arr[-1])
+                        if math.isfinite(new_exit_sl) and new_exit_sl > 0:
+                            from core.position_tracker import positions
+                            cur_sl = float(pos.get("current_sl", 0.0) or 0.0)
+                            if (is_buy and new_exit_sl > cur_sl and new_exit_sl < current_price) or (
+                                (not is_buy) and (cur_sl <= 0 or new_exit_sl < cur_sl) and new_exit_sl > current_price
+                            ):
+                                positions.update_sl(pos["trade_id"], new_exit_sl, reason="strategy_exit_stop_px")
+                    # Strategy ATR trail ratchet
+                    tr_arr = getattr(sigs, "trail_atr_mult", None)
+                    tr_mult = pos.get("trail_atr_mult")
+                    if tr_arr is not None and len(tr_arr):
+                        import math
+                        v = float(tr_arr[-1])
+                        if math.isfinite(v) and v > 0:
+                            tr_mult = v
+                    if tr_mult and float(tr_mult) > 0:
+                        tr_df = df_tf.tail(20)
+                        tr_s = pd.concat([
+                            tr_df["high"] - tr_df["low"],
+                            (tr_df["high"] - tr_df["close"].shift()).abs(),
+                            (tr_df["low"] - tr_df["close"].shift()).abs(),
+                        ], axis=1).max(axis=1)
+                        atr_now = float(tr_s.ewm(alpha=1.0 / 14, adjust=False).mean().iloc[-1])
+                        if atr_now > 0:
+                            cand_sl = (current_price - float(tr_mult) * atr_now) if is_buy else (current_price + float(tr_mult) * atr_now)
+                            from core.position_tracker import positions
+                            positions.update_sl(pos["trade_id"], cand_sl, reason=f"strategy_trail_{tr_mult}atr")
+            except Exception as exc:
+                logger.debug(f"[TradingLoop] Strategy open-exit hook skip ({sid}): {exc}")
+        return None
 
     def _process_exit_signals(self):
         try:
@@ -306,7 +439,7 @@ class TradingLoop:
                     logger.info(f"[TradingLoop] Executing exit signal for {symbol} ({trade_id}) @ {exit_px} ({reason})")
                     try:
                         from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""))
+                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
                     except Exception as e:
                         logger.error(f"[TradingLoop] Exit signal live close error: {e}")
                     positions.close(
@@ -335,7 +468,7 @@ class TradingLoop:
                             
                             try:
                                 from brokers.broker_router import get_router
-                                get_router().close_position(symbol, pos.get("exchange", ""))
+                                get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
                             except Exception as e:
                                 logger.error(f"[TradingLoop] Stale position live close error: {e}")
                             
@@ -350,7 +483,24 @@ class TradingLoop:
                 current_price = float(df_1m['close'].iloc[-1])
                 high = float(df_1m['high'].iloc[-1])
                 low = float(df_1m['low'].iloc[-1])
-                
+
+                strat_exit = self._process_strategy_open_exit(pos, high, low, current_price)
+                if strat_exit is not None:
+                    exit_px, exit_reason = strat_exit
+                    sl_dist_ex = abs(entry - original_sl) or (entry * 0.001)
+                    r_mult_ex = (exit_px - entry) / sl_dist_ex if direction in ("buy", "long") else (entry - exit_px) / sl_dist_ex
+                    logger.info(f"[TradingLoop] Strategy EXIT ({exit_reason}) for {symbol} @ {exit_px}")
+                    try:
+                        from brokers.broker_router import get_router
+                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
+                    except Exception as e:
+                        logger.error(f"[TradingLoop] Strategy exit live close error: {e}")
+                    positions.close(
+                        trade_id=trade_id, exit_price=exit_px,
+                        r_multiple=r_mult_ex, outcome=exit_reason,
+                    )
+                    continue
+
                 sl_dist = abs(entry - original_sl)
                 if sl_dist <= 0:
                     sl_dist = entry * 0.001
@@ -380,7 +530,7 @@ class TradingLoop:
                     logger.info(f"[TradingLoop] SL HIT for {symbol} @ {hit_price}")
                     try:
                         from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""))
+                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
                     except Exception as e:
                         logger.error(f"[TradingLoop] SL hit live close error: {e}")
                     positions.close(
@@ -394,7 +544,7 @@ class TradingLoop:
                     logger.info(f"[TradingLoop] TP HIT for {symbol} @ {hit_price}")
                     try:
                         from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""))
+                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
                     except Exception as e:
                         logger.error(f"[TradingLoop] TP hit live close error: {e}")
                     positions.close(
@@ -410,6 +560,23 @@ class TradingLoop:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _run_cycle(self):
+        # Detect host PC sleep gaps (e.g. laptop lid closed while MT5/loop paused)
+        try:
+            from infra.power_guard import detect_sleep_gap
+            gap_s = detect_sleep_gap(self._last_cycle_wall, self.SCAN_INTERVAL_SECS)
+            if gap_s > 0:
+                logger.warning(f"[TradingLoop] Host sleep/pause gap detected ({gap_s:.0f}s) — refreshing MT5 offset & reconciling positions")
+                try:
+                    from brokers.mt5_agent import get_mt5
+                    mt5_ag = get_mt5()
+                    if mt5_ag.is_connected():
+                        mt5_ag.refresh_server_offset()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        self._last_cycle_wall = time.time()
+
         self._process_exit_signals()
 
         # ── v12: Weekend Market Guard ─────────────────────────────────────
@@ -511,16 +678,47 @@ class TradingLoop:
         # (Already handled by get_tradeable_symbols() in config.py -
         #  no code change needed here, just documentation.)
 
+        # Gather symbols from active live_ready strategies FIRST so user-added strategies
+        # are never silently dropped by scanner filtering, then supplement from scanner.
+        scan_symbols: List[tuple[str, dict]] = []
+        seen_syms = set()
+        try:
+            from core.strategy_registry import list_strategies
+            for st in list_strategies():
+                if not st.get("enabled") or not st.get("live_ready"):
+                    continue
+                for sym in (st.get("instruments") or []):
+                    if sym not in seen_syms:
+                        seen_syms.add(sym)
+                        scan_symbols.append((sym, {"symbol": sym, "score": 100}))
+        except Exception:
+            pass
+
         from engines.instrument_scanner import scanner
-        tradeable = scanner.get_tradeable_today()
-        if not tradeable:
+        tradeable = scanner.get_tradeable_today() or []
+        for inst_data in tradeable:
+            sym = inst_data["symbol"]
+            if sym not in seen_syms:
+                seen_syms.add(sym)
+                scan_symbols.append((sym, inst_data))
+
+        if not scan_symbols:
             return
 
         slots_available = self.MAX_INSTRUMENTS_PER_DAY - current_open
-        for inst_data in tradeable[:slots_available * 2]:
-            symbol = inst_data["symbol"]
-            if positions.has_open_position(symbol):
-                continue
+        for symbol, inst_data in scan_symbols[:slots_available * 2]:
+            # Check whether at least one active strategy does not already hold this symbol
+            try:
+                from core.strategy_registry import get_strategies_for_symbol
+                cand_strats = get_strategies_for_symbol(symbol, only_active=True)
+                if cand_strats:
+                    if all(positions.has_open_position(symbol, strategy_id=s["id"]) for s in cand_strats):
+                        continue
+                elif positions.has_open_position(symbol):
+                    continue
+            except Exception:
+                if positions.has_open_position(symbol):
+                    continue
 
             in_kz, kz_name = is_in_kill_zone(symbol)
             if not in_kz:
@@ -710,10 +908,21 @@ class TradingLoop:
             orig_sl = float(pos.get("original_sl", pos.get("current_sl", entry)) or entry)
             sl_dist = abs(entry - orig_sl) if abs(entry - orig_sl) > 0 else (entry * 0.001)
             r_mult = ((exit_px - entry) / sl_dist) if pos.get("direction") in ("buy", "long") else ((entry - exit_px) / sl_dist)
+            # Reconcile net profit (including commission, swap, fee) into outcome metadata
+            net_pnl_usd = None
+            for d in deals:
+                if int(d.get("position_id", 0) or 0) == ticket or int(d.get("ticket", 0) or 0) == ticket:
+                    net_pnl_usd = d.get("net_profit")
+                    if net_pnl_usd is None:
+                        net_pnl_usd = float(d.get("profit", 0) or 0) + float(d.get("commission", 0) or 0) + float(d.get("swap", 0) or 0) + float(d.get("fee", 0) or 0)
+                    risk_usd = float(pos.get("capital_risked", 0) or 0)
+                    if risk_usd > 0 and net_pnl_usd is not None:
+                        r_mult = float(net_pnl_usd) / risk_usd
+                    break
             positions.close(
                 trade_id=pos["trade_id"],
                 exit_price=exit_px,
-                r_multiple=r_mult,
+                r_multiple=round(r_mult, 4),
                 outcome=outcome,
             )
             logger.info(f"[TradingLoop] Reconciled closed MT5 position {pos['symbol']} (#{ticket}) → {outcome} ({r_mult:+.2f}R)")
@@ -727,53 +936,130 @@ class TradingLoop:
                               prop_risk_multiplier: float = 1.0) -> Optional[dict]:
         logger.info(f"[TradingLoop] Analysing {symbol} ({kz_name})...")
 
-        # One position per instrument by default. Repeated five-minute scans
-        # must not stack identical entries while the first trade is open.
+        # Resolve ALL enabled live-ready strategies for this symbol (supports 2+ strategies per account/symbol)
+        from core.strategy_registry import get_strategies_for_symbol, get_strategy_for_symbol, is_live_ready
         try:
-            from core.position_tracker import positions
-            if positions.has_open_position(symbol):
-                logger.info(f"[TradingLoop] {symbol}: existing position open — skipping new entry")
-                return None
-        except Exception as e:
-            logger.error(f"[TradingLoop] Position uniqueness check failed: {e!r}")
-            return None
-
-        # FIX: Fetch 500 candles so SMA_200 is fully warmed (matches backtest)
-        df_15m = _get_ohlcv_with_ws_fallback(symbol, "15m", 500)
-        df_1h = _get_ohlcv_with_ws_fallback(symbol, "1h", 250)
-        df_4h = _get_ohlcv_with_ws_fallback(symbol, "4h", 60)
-
-        if df_15m is None or len(df_15m) < 60 or df_1h is None or len(df_1h) < 60:
-            logger.warning(f"[TradingLoop] Insufficient data for {symbol}")
-            return None
-
-        # ── Dynamic Strategy Resolution (respects enabled & live_ready) ───────
-        from core.strategy_registry import get_strategy_for_symbol, is_live_ready
-        active_strat = get_strategy_for_symbol(symbol, only_active=True)
-        if not active_strat:
+            matching_strats = get_strategies_for_symbol(symbol, only_active=True)
+        except Exception:
+            matching_strats = []
+        if not matching_strats:
+            single = get_strategy_for_symbol(symbol, only_active=True)
+            matching_strats = [single] if single else []
+        if not matching_strats:
             logger.info(f"[TradingLoop] {symbol}: No enabled live-ready strategy — skipping")
             return None
 
+        executed_results = []
+        for active_strat in matching_strats:
+            res = self._evaluate_single_strategy(symbol, active_strat, kz_name, prop_risk_multiplier)
+            if res and res.get("executed"):
+                executed_results.append(res)
+        return executed_results[0] if executed_results else None
+
+    def _evaluate_single_strategy(self, symbol: str, active_strat: dict,
+                                  kz_name: str = "",
+                                  prop_risk_multiplier: float = 1.0) -> Optional[dict]:
+        from core.strategy_registry import is_live_ready
         strategy_id_for_signal = active_strat["id"]
         if not is_live_ready(strategy_id_for_signal):
             logger.info(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' disabled or not live-ready — skipping")
             return None
 
-        # Unified dynamic execution for all live-ready Strategy subclasses (uploaded or registered)
+        # Per-(strategy, symbol) uniqueness + per-strategy max_positions check
+        try:
+            from core.position_tracker import positions
+            if positions.has_open_position(symbol, strategy_id=strategy_id_for_signal):
+                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' already has open position — skipping")
+                return None
+            max_pos = int(active_strat.get("max_positions") or 1)
+            if max_pos > 0 and positions.count(strategy_id=strategy_id_for_signal) >= max_pos:
+                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' reached max_positions={max_pos} — skipping")
+                return None
+        except Exception as e:
+            logger.error(f"[TradingLoop] Position uniqueness check failed: {e!r}")
+            return None
+
+        # Resolve strategy object FIRST so its own timeframe, rules, TP/SL, and gates drive everything
         try:
             from backtesting.pipeline.strategies import resolve as _resolve_strat
             strat_obj, _ = _resolve_strat(strategy_id_for_signal, symbol)
-            sigs = strat_obj.generate(df_15m)
+        except Exception as _re:
+            logger.warning(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' resolve failed: {_re}")
+            return None
+
+        raw_tf = active_strat.get("timeframe") or getattr(strat_obj, "TIMEFRAME", "15m")
+        strat_tf = self._norm_timeframe(raw_tf)
+        df_primary = _get_ohlcv_with_ws_fallback(symbol, strat_tf, 500)
+        if df_primary is None or len(df_primary) < 60:
+            logger.warning(f"[TradingLoop] Insufficient {strat_tf} data for {symbol}")
+            return None
+
+        # Bar-close deduplication watermark: do not re-score the same closed bar repeatedly
+        last_bar_time = df_primary["time"].iloc[-1] if "time" in df_primary.columns else None
+        wm_key = (strategy_id_for_signal, symbol, strat_tf)
+        if last_bar_time is not None and self._last_bar_ts.get(wm_key) == str(last_bar_time):
+            logger.debug(f"[TradingLoop] {symbol} {strat_tf}: bar {last_bar_time} already evaluated — skipping")
+            return None
+        if last_bar_time is not None:
+            self._last_bar_ts[wm_key] = str(last_bar_time)
+
+        gate_policy = getattr(strat_obj, "GATE_POLICY", active_strat.get("gate_policy", "legacy"))
+        is_agnostic = (str(gate_policy).lower() == "agnostic")
+        exec_rules = {
+            **(dict(getattr(strat_obj, "EXECUTION_RULES", {}) or {})),
+            **(dict(active_strat.get("execution_rules") or {})),
+        }
+        strat_partial_stages = active_strat.get("partial_stages")
+        if strat_partial_stages is None:
+            strat_partial_stages = getattr(strat_obj, "PARTIAL_STAGES", None)
+
+        df_1h = df_primary if strat_tf == "1h" else _get_ohlcv_with_ws_fallback(symbol, "1h", 250)
+        df_4h = df_primary if strat_tf == "4h" else _get_ohlcv_with_ws_fallback(symbol, "4h", 60)
+
+        # Unified dynamic execution for all live-ready Strategy subclasses (uploaded or registered)
+        import math
+        try:
+            sigs = strat_obj.generate(df_primary)
             last_dir = int(sigs.direction[-1]) if len(sigs.direction) else 0
             if last_dir == 0:
                 return None
+
+            def _opt_pos(arr):
+                if arr is None or len(arr) == 0:
+                    return None
+                v = float(arr[-1])
+                return v if (math.isfinite(v) and v > 0) else None
+
+            def _opt_float(arr):
+                if arr is None or len(arr) == 0:
+                    return None
+                v = float(arr[-1])
+                return v if math.isfinite(v) else None
+
+            sig_risk_dist = _opt_pos(getattr(sigs, "risk_dist", None))
+            sig_tp_dist = _opt_pos(getattr(sigs, "tp_dist", None))
+            sig_trail_mult = _opt_pos(getattr(sigs, "trail_atr_mult", None))
+            sig_exit_stop_px = _opt_pos(getattr(sigs, "exit_stop_px", None))
+            sig_max_hold = _opt_pos(getattr(sigs, "max_hold_bars", None))
+            sig_eod_arr = getattr(sigs, "eod_flatten", None)
+            sig_eod = bool(int(sig_eod_arr[-1]) != 0) if (sig_eod_arr is not None and len(sig_eod_arr)) else bool(getattr(strat_obj, "EOD_FLATTEN", False))
+            sig_otype_arr = getattr(sigs, "order_type", None)
+            sig_otype_code = int(sig_otype_arr[-1]) if (sig_otype_arr is not None and len(sig_otype_arr)) else 0
+            sig_order_type = {0: "market", 1: "limit", 2: "stop"}.get(sig_otype_code, "market")
+            sig_limit_px = _opt_pos(getattr(sigs, "limit_price", None))
+            sig_size_mult = _opt_pos(getattr(sigs, "size_mult", None)) or 1.0
+
             g_rank = int(sigs.grade[-1]) if len(sigs.grade) else 1
             g_label = {3: "A+", 2: "A", 1: "B+"}.get(g_rank, "B")
+            conf_raw = float(sigs.conf[-1]) if (len(sigs.conf) and float(sigs.conf[-1]) > 0) else (100.0 if is_agnostic else 60.0)
+            bar_close_px = float(df_primary["close"].iloc[-1])
+
             context = {
-                "Confidence_Pct":  float(sigs.conf[-1]) if len(sigs.conf) else 60.0,
+                "Confidence_Pct":  conf_raw,
                 "Structure_Score": f"Grade {g_label}",
                 "Macro_Trend":     "Bullish" if last_dir > 0 else "Bearish",
-                "Current_Price":   float(df_15m["close"].iloc[-1]),
+                "Current_Price":   bar_close_px,
+                "signal_time":     last_bar_time,
                 "Is_Swing_Trade":  False,
                 "Liquidity_Sweep": False,
                 "Order_Blocks":    [],
@@ -785,52 +1071,37 @@ class TradingLoop:
         if "error" in context:
             return None
 
-        confidence   = context.get("Confidence_Pct", 0)
-        grade_str    = context.get("Structure_Score", "C")
-        macro_trend  = context.get("Macro_Trend", "Unknown")
-        current_price = context.get("Current_Price", df_15m['close'].iloc[-1])
+        confidence    = context.get("Confidence_Pct", 0)
+        grade_str     = context.get("Structure_Score", "B+")
+        macro_trend   = context.get("Macro_Trend", "Unknown")
+        current_price = context.get("Current_Price", df_primary['close'].iloc[-1])
+        direction     = "buy" if macro_trend == "Bullish" else "sell"
 
-        # ── Resolve direction from macro_trend + bias engine ──────────────
-        # The SMA-cross macro_trend returns "Unknown" in choppy markets
-        # (SMA50 > SMA200 but price < EMA21, or vice versa).
-        # Instead of blocking ALL trades, fall back to the daily bias engine.
-        from engines.daily_bias_engine import bias_engine
-        bias_data = bias_engine.get_bias(symbol)
-        bias_dir  = bias_data.get("bias", "NO_TRADE") if bias_data else "NO_TRADE"
+        # ── Gate Enforcement Strictly Respects Strategy GATE_POLICY & EXECUTION_RULES ──
+        use_bias = bool(exec_rules.get("use_bias", not is_agnostic))
+        use_mtf = bool(exec_rules.get("use_mtf", not is_agnostic))
+        use_legacy_gates = bool(exec_rules.get("use_legacy_gates", not is_agnostic))
 
-        if macro_trend in ("Bullish", "Bearish"):
-            # Strategy agent has a clear trend — use it
-            direction = "buy" if macro_trend == "Bullish" else "sell"
-        elif bias_dir in ("BUY", "SELL"):
-            # Macro trend unclear but bias engine has a view — use bias
-            direction = "buy" if bias_dir == "BUY" else "sell"
-            logger.info(
-                f"[TradingLoop] {symbol}: macro_trend=Unknown, using bias={bias_dir} as direction"
-            )
-        else:
-            # Both Unknown AND no bias — genuinely no trade
-            self._log_signal(symbol, "skip", "No trend: macro=Unknown, bias=NO_TRADE",
-                             confidence, grade_str, context, df_1h=df_15m)
-            return None
-
-        # Validate direction agrees with bias (if bias has a view)
-        if bias_dir in ("BUY", "SELL"):
-            expected_dir = "buy" if bias_dir == "BUY" else "sell"
-            if direction != expected_dir:
-                if grade_str in ("Grade A+", "A+", "A", "Grade A") and confidence >= 80:
-                    logger.info(f"[TradingLoop] {symbol}: High confidence {grade_str} overrides bias conflict (bias={bias_dir}, signal={direction})")
-                else:
+        if use_bias:
+            from engines.daily_bias_engine import bias_engine
+            bias_data = bias_engine.get_bias(symbol)
+            bias_dir  = bias_data.get("bias", "NO_TRADE") if bias_data else "NO_TRADE"
+            if bias_dir in ("BUY", "SELL"):
+                expected_dir = "buy" if bias_dir == "BUY" else "sell"
+                if direction != expected_dir:
+                    if grade_str in ("Grade A+", "A+", "A", "Grade A") and confidence >= 80:
+                        logger.info(f"[TradingLoop] {symbol}: High confidence {grade_str} overrides bias conflict")
+                    else:
+                        self._log_signal(symbol, "skip",
+                                         f"Bias conflict: bias={bias_dir} signal={direction}",
+                                         confidence, grade_str, context, df_1h=df_primary)
+                        return None
+            elif bias_dir == "NO_TRADE":
+                if not bias_engine.is_tradeable_today(symbol, direction):
                     self._log_signal(symbol, "skip",
-                                     f"Bias conflict: bias={bias_dir} signal={direction}",
-                                     confidence, grade_str, context, df_1h=df_15m)
+                                     f"Bias=NO_TRADE for {symbol} today",
+                                     confidence, grade_str, context, df_1h=df_primary)
                     return None
-        elif bias_dir == "NO_TRADE":
-            # Bias explicitly says don't trade this instrument today
-            if not bias_engine.is_tradeable_today(symbol, direction):
-                self._log_signal(symbol, "skip",
-                                 f"Bias=NO_TRADE for {symbol} today",
-                                 confidence, grade_str, context, df_1h=df_15m)
-                return None
 
         grade = None
         for g in ("A+", "A", "B+", "B"):
@@ -838,43 +1109,39 @@ class TradingLoop:
                 grade = g
                 break
         if grade is None:
-            return None
+            grade = "B+"
 
-        # ── ASSET_PARAMS grade gate (matching backtest exactly) ───────────
-        from config.config import get_asset_params
+        from config.config import get_asset_params, RISK as _RISK_CFG
         asset_p = get_asset_params(symbol)
-        
-        asset_min_grade = asset_p.get("min_grade", "B+")
-        allowed_grades = {"A+": ["A+"], "A": ["A+", "A"], "B+": ["A+", "A", "B+"]}
-        if grade not in allowed_grades.get(asset_min_grade, ["A+", "A", "B+"]):
-            logger.info(f"[TradingLoop] {symbol}: Grade {grade} rejected (min required: {asset_min_grade})")
-            return None
 
-        # ── ASSET_PARAMS confidence gate (matching backtest exactly) ──────
-        asset_min_conf = asset_p.get("min_conf", 50)
-        inst_conf_gate = CONFIDENCE_GATES.get(symbol, CONFIDENCE_GATES.get("default", 0.50)) * 100
-        min_conf = max(asset_min_conf, inst_conf_gate)
-        
-        if confidence < min_conf:
-            logger.info(f"[TradingLoop] {symbol}: SMC confidence {confidence}% below gate {min_conf}%")
-            return None
+        if use_legacy_gates:
+            asset_min_grade = asset_p.get("min_grade", "B+")
+            allowed_grades = {"A+": ["A+"], "A": ["A+", "A"], "B+": ["A+", "A", "B+"]}
+            if grade not in allowed_grades.get(asset_min_grade, ["A+", "A", "B+"]):
+                logger.info(f"[TradingLoop] {symbol}: Grade {grade} rejected (min required: {asset_min_grade})")
+                return None
 
-        mtf_ok, mtf_modifier, mtf_reason = check_mtf_confluence(symbol, direction, df_1h, df_4h)
-        if not mtf_ok:
-            self._log_signal(symbol, "skip", f"MTF conflict: {mtf_reason}",
-                             confidence, grade_str, context, df_1h=df_15m)
-            return None
-            
-        if mtf_modifier and grade in ("A+", "A", "B+"):
-            logger.info(f"[TradingLoop] {symbol}: Downgrading grade from {grade} to {mtf_modifier} due to MTF: {mtf_reason}")
-            grade = mtf_modifier
-            grade_str = f"Grade {grade}"
+            asset_min_conf = asset_p.get("min_conf", 50)
+            inst_conf_gate = CONFIDENCE_GATES.get(symbol, CONFIDENCE_GATES.get("default", 0.50)) * 100
+            min_conf = float(exec_rules.get("min_confidence", max(asset_min_conf, inst_conf_gate)))
+            if confidence < min_conf:
+                logger.info(f"[TradingLoop] {symbol}: Confidence {confidence}% below gate {min_conf}%")
+                return None
+        elif exec_rules.get("min_confidence") is not None:
+            strat_min_conf = float(exec_rules["min_confidence"])
+            if confidence < strat_min_conf:
+                logger.info(f"[TradingLoop] {symbol}: Confidence {confidence}% below strategy min {strat_min_conf}%")
+                return None
 
-
-
-        corr_ok, corr_reason = self._correlation_check(symbol, direction)
-        if not corr_ok:
-            return None
+        if use_mtf and df_1h is not None and df_4h is not None:
+            mtf_ok, mtf_modifier, mtf_reason = check_mtf_confluence(symbol, direction, df_1h, df_4h)
+            if not mtf_ok:
+                self._log_signal(symbol, "skip", f"MTF conflict: {mtf_reason}",
+                                 confidence, grade_str, context, df_1h=df_primary)
+                return None
+            if mtf_modifier and grade in ("A+", "A", "B+"):
+                grade = mtf_modifier
+                grade_str = f"Grade {grade}"
 
         # ── Zone 1: Order Flow Delta Confirmation ─────────────────────────
         # If price is at an OB, check delta confirms the direction.
@@ -932,11 +1199,16 @@ class TradingLoop:
                 logger.debug(f"[TradingLoop] Jarvis check error (non-fatal): {e}")
                 self._jarvis_half_size = False
 
-        # ── Pre-calculate Risk Pct BEFORE the portfolio gate ──────────────
+        # Pre-calculate risk % honoring strategy's stored risk_per_trade + Signals.size_mult
         from core.risk_agent import RiskAgent
         from core.streak_state import streak
 
-        risk_pct = streak.get_current_risk_pct(grade)
+        if active_strat.get("risk_per_trade") is not None:
+            risk_pct = float(active_strat["risk_per_trade"]) * float(sig_size_mult)
+        elif exec_rules.get("risk_per_trade") is not None:
+            risk_pct = float(exec_rules["risk_per_trade"]) * 100.0 * float(sig_size_mult)
+        else:
+            risk_pct = streak.get_current_risk_pct(grade) * float(sig_size_mult)
         
         # If volatile regime → halve size
         if getattr(self, "_volatile_override", False):
@@ -959,7 +1231,7 @@ class TradingLoop:
             risk_pct = round(risk_pct * prop_risk_multiplier, 4)
             logger.info(f"[TradingLoop] {symbol}: Prop Firm guard scaled risk by {prop_risk_multiplier}x to {risk_pct}%")
 
-        # ── Portfolio-level risk gate ─────────────────────────────────────
+        # ── Portfolio-level risk gate (single authoritative correlation/heat check) ─
         try:
             from risk.portfolio_risk_engine import get_portfolio_risk
             pr_ok, pr_reason = get_portfolio_risk().can_add_position(
@@ -968,19 +1240,9 @@ class TradingLoop:
             if not pr_ok:
                 logger.info(f"[TradingLoop] {symbol}: Portfolio gate - {pr_reason}")
                 self._log_signal(symbol, "skip", f"Portfolio: {pr_reason}",
-                                 confidence, grade_str, context, df_1h=df_15m)
+                                 confidence, grade_str, context, df_1h=df_primary)
                 return None
         except Exception as e:
-            # FIX: this used to log at DEBUG (invisible at normal verbosity)
-            # and let the trade through as if the portfolio gate had
-            # approved it -- fail-OPEN on exactly the check meant to bound
-            # aggregate exposure. That was always a gap; it matters more
-            # now that GBPUSD/USDJPY signal volume runs 2-36x higher
-            # post-fix (docs/wfo_phase6_confidence_ab_results.md), since
-            # this heat/currency/correlation gate is the only thing capping
-            # aggregate FX exposure at that frequency. Fail CLOSED instead:
-            # skip the trade and log loudly, matching every other pre-trade
-            # gate in this file.
             logger.error(
                 f"[TradingLoop] {symbol}: Portfolio gate raised "
                 f"{type(e).__name__}: {e!r} — failing closed, skipping trade",
@@ -988,7 +1250,7 @@ class TradingLoop:
             )
             self._log_signal(symbol, "skip",
                              f"Portfolio gate error: {type(e).__name__}: {e}",
-                             confidence, grade_str, context, df_1h=df_15m)
+                             confidence, grade_str, context, df_1h=df_primary)
             return None
 
         risk_agent = RiskAgent()
@@ -996,32 +1258,100 @@ class TradingLoop:
 
         equity = self._get_current_equity()
 
+        # Live quote check for freshness + entry price drift + spread before order sizing
+        exchange_name = self._get_exchange_for(symbol)
+        live_px, live_spread = self._get_live_quote_and_spread(symbol, exchange_name, direction)
+        entry_ref = sig_limit_px if (sig_order_type in ("limit", "stop") and sig_limit_px) else (live_px or current_price)
+
+        # Strategy-exact SL/TP construction (NO hardcoded TP/RR overrides if strategy specifies its own)
+        strat_sl_px = None
+        if sig_risk_dist:
+            strat_sl_px = (entry_ref - sig_risk_dist) if direction == "buy" else (entry_ref + sig_risk_dist)
+
+        strat_tp_px = None
+        if sig_tp_dist:
+            strat_tp_px = (entry_ref + sig_tp_dist) if direction == "buy" else (entry_ref - sig_tp_dist)
+
+        uses_dynamic_exit = bool(
+            sig_trail_mult or sig_exit_stop_px or sig_max_hold or sig_eod
+            or (strat_partial_stages is not None and len(strat_partial_stages) > 0)
+            or exec_rules.get("allow_no_fixed_tp", False)
+        )
+        # If agnostic strategy omits tp_dist (e.g. signal-exit or custom partial ladder), do NOT invent a hardcoded TP/RR!
+        allow_no_fixed_tp = bool(sig_tp_dist is None and (is_agnostic or uses_dynamic_exit))
+        min_rr_override = exec_rules.get("min_rr", 0.0 if (is_agnostic and sig_tp_dist is None) else (None if not is_agnostic else 0.0))
+
         signal_dict = {
-            "action":          direction,
-            "price":           current_price,
-            "symbol":          symbol,
-            "is_swing_trade":  context.get("Is_Swing_Trade", False),
+            "action":                  direction,
+            "price":                   entry_ref,
+            "symbol":                  symbol,
+            "stop_loss":               strat_sl_px,
+            "take_profit":             strat_tp_px,
+            "is_swing_trade":          context.get("Is_Swing_Trade", False),
+            "sl_mult_override":        exec_rules.get("sl_mult"),
+            "rr_override":             exec_rules.get("rr"),
+            "min_rr_override":         min_rr_override,
+            "allow_no_fixed_tp":       allow_no_fixed_tp,
+            "min_confidence_override": exec_rules.get("min_confidence", 0.0 if is_agnostic else None),
         }
 
         validated = risk_agent.validate_trade_signal(
             current_equity = equity,
             signal         = signal_dict,
-            df             = df_15m,
+            df             = df_primary,
             confidence_pct = confidence,
         )
 
         if not validated.get("approved"):
+            self._log_signal(symbol, "skip", f"Risk: {validated.get('reason')}",
+                             confidence, grade_str, context, df_1h=df_primary)
             return None
 
-        validated["grade"]     = grade
-        validated["risk_pct"]  = risk_pct
-        validated["exchange"]  = self._get_exchange_for(symbol)
-        validated["node"]      = self._get_node_name()
-        # BUGFIX: "node" above is the machine hostname, not a strategy id --
-        # broker_router.py's live_ready gate used to (incorrectly) read
-        # "node" as the strategy identifier. This is the real field it
-        # should check. See core/strategy_registry.py's module docstring.
-        validated["strategy_id"] = strategy_id_for_signal
+        # Pre-trade freshness + live price-drift + live-R:R gate (only for market orders)
+        if sig_order_type == "market":
+            max_age_s = int(exec_rules.get("max_bar_age_s") or _RISK_CFG.get("max_bar_age_s") or max(2 * self._tf_seconds(strat_tf), 600))
+            max_drift_r = float(exec_rules.get("max_entry_drift_r", _RISK_CFG.get("max_entry_drift_r", 0.35)))
+            fresh_ok, fresh_reason, _ = risk_agent.check_bar_freshness_and_drift(
+                bar_time=last_bar_time,
+                ref_price=current_price,
+                live_price=live_px,
+                direction=direction,
+                sl_price=validated["stop_loss"],
+                tp_price=validated.get("take_profit_2"),
+                max_bar_age_s=max_age_s,
+                max_entry_drift_r=max_drift_r,
+                min_rr=min_rr_override,
+            )
+            if not fresh_ok:
+                logger.info(f"[TradingLoop] {symbol}: Freshness/Drift gate rejected — {fresh_reason}")
+                self._log_signal(symbol, "skip", f"Drift/Freshness: {fresh_reason}",
+                                 confidence, grade_str, context, df_1h=df_primary)
+                return None
+
+        max_spread = exec_rules.get("max_spread_px") or active_strat.get("max_spread_px")
+        if max_spread and live_spread is not None and live_spread > float(max_spread):
+            logger.info(f"[TradingLoop] {symbol}: Spread {live_spread:.5f} > max {float(max_spread):.5f}")
+            self._log_signal(symbol, "skip", f"Spread {live_spread:.5f} too wide",
+                             confidence, grade_str, context, df_1h=df_primary)
+            return None
+
+        validated["grade"]                = grade
+        validated["risk_pct"]             = risk_pct
+        validated["exchange"]             = exchange_name
+        validated["node"]                 = self._get_node_name()
+        validated["strategy_id"]          = strategy_id_for_signal
+        validated["timeframe"]            = strat_tf
+        validated["partial_stages"]       = strat_partial_stages
+        # Disable generic DynamicTPEngine overrides when strategy explicitly defines TP/partials/trailing/exits or is agnostic
+        validated["manage_dynamic_tp"]    = bool(exec_rules.get("use_dynamic_tp", (not is_agnostic and sig_tp_dist is None and not uses_dynamic_exit)))
+        validated["trail_atr_mult"]       = sig_trail_mult
+        validated["exit_stop_px"]         = sig_exit_stop_px
+        validated["max_hold_bars"]        = int(sig_max_hold) if sig_max_hold else None
+        validated["eod_flatten"]          = sig_eod
+        validated["allow_reversal"]       = bool(getattr(strat_obj, "ALLOW_REVERSAL", False))
+        validated["order_type"]           = sig_order_type
+        validated["limit_price"]          = round(sig_limit_px, 5) if sig_limit_px else None
+        validated["max_minlot_risk_mult"] = float(exec_rules.get("max_minlot_risk_mult", _RISK_CFG.get("max_minlot_risk_multiplier", 1.5)))
 
         # Derived reason for MT5 execution tab
         if context.get("Liquidity_Sweep"):
@@ -1035,28 +1365,24 @@ class TradingLoop:
         else:
             validated["reason"] = "Crave AI"
 
-        # ── Hybrid Execution: OB Limit Order Logic ────────────────────────
-        # Detect the nearest Order Block boundary for precise limit entry.
-        # Node-aware: AWS uses strict postOnly, local uses standard limits.
+        # Respect explicit limit/stop order_type from Signals; only infer OB limit for legacy SMC setups
         obs = context.get("Order_Blocks", [])
         ob_limit_price = None
-        if obs:
+        if obs and validated.get("order_type", "market") == "market":
             nearest_ob = obs[0]
             ob_zone = nearest_ob.get("zone", [0, 0])
             if ob_zone[0] > 0:
-                # BUY: enter at top of OB (demand), SELL: enter at bottom (supply)
-                if direction in ("buy", "long"):
-                    ob_limit_price = float(ob_zone[1])  # top of demand OB
-                else:
-                    ob_limit_price = float(ob_zone[0])  # bottom of supply OB
+                ob_limit_price = float(ob_zone[1]) if direction in ("buy", "long") else float(ob_zone[0])
 
         node_name = self._get_node_name()
         is_cloud = node_name in ("aws", "gcp", "oracle")
 
-        if ob_limit_price and ob_limit_price > 0:
+        if validated.get("order_type") in ("limit", "stop") and validated.get("limit_price"):
+            validated["strict_post_only"] = False
+        elif ob_limit_price and ob_limit_price > 0:
             validated["order_type"]       = "limit"
             validated["limit_price"]      = round(ob_limit_price, 5)
-            validated["strict_post_only"] = is_cloud  # True on AWS, False on laptop/phone
+            validated["strict_post_only"] = is_cloud
             logger.info(
                 f"[TradingLoop] {symbol}: Limit @ {ob_limit_price:.5f} "
                 f"({'postOnly' if is_cloud else 'standard'})"

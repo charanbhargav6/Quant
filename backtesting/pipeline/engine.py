@@ -76,12 +76,15 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_dat
     """
     Determine whether this backtest run uses ONLY execution capabilities mirrored
     in the live trading engine, or must be marked backtest_only (deployable=False).
+
+    TradingLoop + MT5Agent support strategy risk_dist, tp_dist, exit_signal,
+    exit_stop_px, trail_atr_mult, max_hold_bars, eod_flatten, limit/stop orders,
+    and size_mult. Remaining backtest-only features are reverse_on_signal,
+    non-additive sizing modes, and multi_asset_context.
     """
-    reasons = has_custom_execution_fields(sig)
+    reasons: list[str] = []
     if getattr(strategy, "ALLOW_REVERSAL", False) or cfg.reverse_on_signal:
         reasons.append("reverse_on_signal")
-    if getattr(strategy, "EOD_FLATTEN", False) or cfg.eod_flatten:
-        reasons.append("eod_flatten")
     if getattr(cfg, "sizing_mode", "additive_r") != "additive_r":
         reasons.append(f"sizing_mode:{cfg.sizing_mode}")
     if strategy.uses_context() or aux_data:

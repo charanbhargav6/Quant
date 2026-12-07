@@ -112,7 +112,9 @@ class MarketDataRouter:
 
         # ── Step 3: Primary source ────────────────────────────────────────
         df = None
-        if exchange == "binance":
+        if exchange == "mt5":
+            df = self._fetch_mt5(symbol, timeframe, limit)
+        elif exchange == "binance":
             df = self._fetch_binance(symbol, timeframe, limit)
         elif exchange == "zerodha":
             df = self._fetch_zerodha(symbol, timeframe, limit, inst)
@@ -159,6 +161,18 @@ class MarketDataRouter:
     # ─────────────────────────────────────────────────────────────────────────
     # SOURCE-SPECIFIC FETCHERS
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _fetch_mt5(self, symbol: str, timeframe: str,
+                   limit: int) -> Optional[pd.DataFrame]:
+        """Fetch closed OHLCV candles from MT5 with symbol mapping & UTC alignment."""
+        try:
+            from core.data_agent import get_data_agent
+            return get_data_agent().get_ohlcv(
+                symbol, exchange="mt5", timeframe=timeframe, limit=limit
+            )
+        except Exception as e:
+            logger.debug(f"[DataRouter] MT5 failed {symbol}: {e}")
+            return None
 
     def _fetch_binance(self, symbol: str, timeframe: str,
                         limit: int) -> Optional[pd.DataFrame]:

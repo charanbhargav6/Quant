@@ -26,6 +26,15 @@ NEW_COLUMNS = [
     ("last_health_check", "TEXT",    ""),
     ("restart_count",     "INTEGER", "DEFAULT 0"),
     ("last_error",        "TEXT",    ""),
+    # Per-account persistent daily & max drawdown guardrails
+    ("daily_dd_limit_pct", "REAL",    "DEFAULT 5.0"),
+    ("max_dd_limit_pct",   "REAL",    "DEFAULT 10.0"),
+    ("peak_equity",        "REAL",    "DEFAULT 0.0"),
+    ("day_start_equity",   "REAL",    "DEFAULT 0.0"),
+    ("dd_session_day",     "TEXT",    "DEFAULT ''"),
+    ("risk_halted",        "INTEGER", "DEFAULT 0"),
+    ("halt_reason",        "TEXT",    "DEFAULT ''"),
+    ("halted_at",          "TEXT",    "DEFAULT ''"),
 ]
 
 

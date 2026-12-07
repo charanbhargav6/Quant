@@ -46,8 +46,8 @@ def test_conservative_stop_before_target_on_ambiguous_bar():
 
     ctx = BacktestContext(df, "EURUSD=X", _BothHit(), contract_size=1000.0, bar_minutes=60)
     res = ctx.run(apply_costs=False)
-    assert res["live_parity"] is False
-    assert "tp_dist" in res["unsupported_live_features"]
+    assert res["live_parity"] is True
+    assert res["unsupported_live_features"] == []
     assert len(res["trades"]) == 1
     assert res["trades"][0]["o"] == "sl"
     assert res["trades"][0]["rg"] == -1.0
@@ -95,7 +95,7 @@ def test_exit_signal_eod_flatten_limit_reversal_size_mult_and_trailing():
     res = ctx.run(apply_costs=False)
     trs = res["trades"]
     assert res["live_parity"] is False
-    assert set(res["unsupported_live_features"]) >= {"exit_signal", "limit_price", "size_mult", "reverse_on_signal", "eod_flatten"}
+    assert "reverse_on_signal" in res["unsupported_live_features"]
     assert trs[0]["o"] == "signal_exit"
     assert trs[0]["ep"] == 99.5 and trs[0]["xp"] == 101.0
     assert trs[0]["size_mult"] == 2.0

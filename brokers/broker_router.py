@@ -157,14 +157,14 @@ class BrokerRouter:
 
         return False, "OK"
 
-    def close_position(self, symbol: str, exchange: str) -> bool:
-        """Route close request to the correct live broker."""
+    def close_position(self, symbol: str, exchange: str, ticket: Optional[int] = None) -> bool:
+        """Route close request to the correct live broker (by MT5 ticket when available)."""
 
-        logger.info(f"[Router] Sending LIVE close command for {symbol} on {exchange}")
+        logger.info(f"[Router] Sending LIVE close command for {symbol} on {exchange} (ticket={ticket})")
         try:
             if exchange == "mt5":
                 agent = self._get_mt5()
-                return agent.close_position(crave_symbol=symbol)
+                return agent.close_position(ticket=ticket, crave_symbol=symbol)
             elif exchange == "alpaca":
                 agent = self._get_alpaca_stocks()
                 return agent.close_position(symbol)
@@ -564,6 +564,11 @@ class BrokerRouter:
             last_error = "MT5 not connected"
 
             for acc in active_accounts:
+                if acc.get("id") and int(acc.get("risk_halted") or 0) == 1:
+                    last_error = acc.get("halt_reason") or f"Account {acc.get('login')} risk-halted until manual reset"
+                    logger.warning(f"[Router] Skipping halted account {acc.get('login')}: {last_error}")
+                    continue
+
                 # Check if this strategy is enabled for this account
                 import json
                 try:
@@ -615,7 +620,19 @@ class BrokerRouter:
 
                 equity   = agent.get_account_info()
                 eq_value = equity["equity"] if equity else 10000
+                if acc.get("id"):
+                    dd_ok, dd_reason, _ = db.check_and_update_account_dd(acc["id"], eq_value)
+                    if not dd_ok:
+                        last_error = f"Account {acc.get('login')} halted: {dd_reason}"
+                        logger.critical(f"[Router] {last_error}")
+                        try:
+                            from interfaces.telegram_interface import tg
+                            tg.send(f"🚨 <b>ACCOUNT RISK HALT</b>\nAccount: {acc.get('login')}\n{dd_reason}")
+                        except Exception:
+                            pass
+                        continue
                 risk_pct = validated.get("risk_pct", 1.0)
+                max_ml_mult = float(validated.get("max_minlot_risk_mult", 1.5))
 
                 lot_size = agent.calculate_lot_size(
                     crave_symbol=symbol,
@@ -623,18 +640,27 @@ class BrokerRouter:
                     risk_pct=risk_pct,
                     entry=entry,
                     sl=sl,
+                    max_minlot_risk_mult=max_ml_mult,
                 )
+                if lot_size <= 0:
+                    last_error = f"Lot size 0 for {symbol} on account {acc.get('login')} (below broker min or exceeds risk cap)"
+                    logger.info(f"[Router] {last_error}")
+                    continue
 
                 _sid = validated.get("strategy_id") or "CRAVE"
                 _grd = validated.get("grade", "?")
-                _cmt = f"{_sid}|{_grd}"[:31]
+                _cmt = f"{_sid}|{_grd}"[:26]
+                _acc_sig_id = f"{validated.get('signal_id')}:{acc.get('login')}" if validated.get("signal_id") else None
                 result = agent.place_order(
                     crave_symbol=symbol,
                     direction=direction,
                     lot_size=lot_size,
                     sl=sl,
-                    tp=tp,
+                    tp=tp or 0.0,
                     comment=_cmt,
+                    signal_id=_acc_sig_id,
+                    order_type_name=validated.get("order_type", "market"),
+                    limit_price=validated.get("limit_price"),
                 )
 
                 if result.get("status") == "filled":

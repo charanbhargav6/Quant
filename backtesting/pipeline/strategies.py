@@ -89,6 +89,7 @@ class StrategyNotBacktestable(ValueError): ...
 
 class Strategy:
     key = "base"; label = "base"; PARAMS: tuple = ()
+    TIMEFRAME: Optional[str] = None
     # "legacy" keeps MTF/Bias/conf/grade gates; "agnostic" disables legacy gates unless opted in
     GATE_POLICY: str = "legacy"
     ALLOW_REVERSAL: bool = False
@@ -275,16 +276,28 @@ class LegacyAdapterStrategy(Strategy):
 for _k in ("hybrid", "structure", "orderflow"):
     pass
 
-# ── Smoke test strategy (EMA crossover — no edge, pipeline verification only) ─
+# ── Smoke test & causal research candidates (not auto-enabled for live) ───────
 try:
     from backtesting.strategies_custom.ema_cross_smoke import EmaCrossSmoke
     register_strategy(EmaCrossSmoke)
 except Exception:
     pass   # not critical if import fails
 
+try:
+    from backtesting.pipeline.strategies_sweep import LiquiditySweepStrategy
+    register_strategy(LiquiditySweepStrategy)
+except Exception:
+    pass
+
+try:
+    from backtesting.pipeline.strategies_mr import MeanReversionStrategy
+    register_strategy(MeanReversionStrategy)
+except Exception:
+    pass
+
 # ═════════════════════════════════════════════════════════════════════════════
 REGISTRY_MAP = {}
-CANDIDATE_ADAPTERS = {"vol_breakout", "hybrid", "structure", "ema_cross_smoke"}
+CANDIDATE_ADAPTERS = {"vol_breakout", "hybrid", "structure", "ema_cross_smoke", "liquidity_sweep", "mean_reversion"}
 
 def _registry_def(sid):
     try:

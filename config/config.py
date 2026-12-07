@@ -632,6 +632,9 @@ RISK = {
     "weekend_close_time_utc":      "20:00",
     "stale_trade_hours":           48,
     "stale_sl_compress_pct":       25,
+    "max_bar_age_s":               0,      # 0 => auto (max(2 * tf_secs, 600))
+    "max_entry_drift_r":           0.35,   # max price drift from bar close in R before rejecting
+    "max_minlot_risk_multiplier":  1.5,    # reject if broker min lot risks > 1.5x planned risk
 }
 
 # ─────────────────────────────────────────────────────────────────────────────

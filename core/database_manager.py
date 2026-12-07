@@ -179,6 +179,24 @@ CREATE TABLE IF NOT EXISTS accounts (
     UNIQUE(login, server)
 );
 
+-- ── Key-value config/offset/security store ──────────────────────────────────
+CREATE TABLE IF NOT EXISTS kv_store (
+    key             TEXT    PRIMARY KEY,
+    value           TEXT    NOT NULL,
+    updated_at      TEXT    DEFAULT (datetime('now'))
+);
+
+-- ── Persistent MT5 signal execution claims (restart-safe idempotency) ───────
+CREATE TABLE IF NOT EXISTS mt5_order_claims (
+    signal_id       TEXT    PRIMARY KEY,
+    account_login   TEXT    NOT NULL DEFAULT '',
+    status          TEXT    NOT NULL,       -- claimed, filled, failed, rejected
+    ticket          INTEGER DEFAULT 0,
+    reason          TEXT    DEFAULT '',
+    created_at      TEXT    DEFAULT (datetime('now')),
+    updated_at      TEXT    DEFAULT (datetime('now'))
+);
+
 -- ── Indices for common queries ───────────────────────────────────────────────
 CREATE INDEX IF NOT EXISTS idx_trades_symbol    ON trades(symbol);
 CREATE INDEX IF NOT EXISTS idx_trades_open_time ON trades(open_time);
@@ -279,43 +297,180 @@ class DatabaseManager:
     def get_accounts(self) -> List[Dict]:
         return self.query("SELECT * FROM accounts ORDER BY created_at ASC")
 
-    def get_account(self, account_id: int) -> Optional[Dict]:
-        return self.query_one("SELECT * FROM accounts WHERE id=?", (account_id,))
+    def get_account(self, account_id: Any) -> Optional[Dict]:
+        """Look up account by SQLite row id OR broker login string."""
+        ref = str(account_id or "").strip()
+        if not ref:
+            return None
+        return self.query_one("SELECT * FROM accounts WHERE CAST(id AS TEXT)=? OR login=?", (ref, ref))
 
     def add_account(self, acc_type: str, login: str, password: str, server: str, capital: float, status: str = 'disconnected', strategies: str = '[]') -> bool:
         try:
+            cap = float(capital or 0.0)
             self.execute("""
-                INSERT INTO accounts (account_type, login, password, server, capital, status, strategies_enabled)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (acc_type, login, password, server, capital, status, strategies))
+                INSERT INTO accounts (account_type, login, password, server, capital, status, strategies_enabled, peak_equity, day_start_equity)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (acc_type, login, password, server, cap, status, strategies, cap, cap))
             return True
         except Exception as e:
             logger.error(f"[DB] add_account failed: {e}")
             return False
 
-    def update_account_status(self, account_id: int, status: str) -> bool:
+    def update_account_status(self, account_id: Any, status: str) -> bool:
         try:
-            self.execute("UPDATE accounts SET status=? WHERE id=?", (status, account_id))
+            ref = str(account_id)
+            self.execute("UPDATE accounts SET status=? WHERE CAST(id AS TEXT)=? OR login=?", (status, ref, ref))
             return True
         except Exception as e:
             logger.error(f"[DB] update_account_status failed: {e}")
             return False
 
-    def update_account_strategies(self, account_id: int, strategies: str) -> bool:
+    def update_account_strategies(self, account_id: Any, strategies: str) -> bool:
         try:
-            self.execute("UPDATE accounts SET strategies_enabled=? WHERE id=?", (strategies, account_id))
+            ref = str(account_id)
+            self.execute("UPDATE accounts SET strategies_enabled=? WHERE CAST(id AS TEXT)=? OR login=?", (strategies, ref, ref))
             return True
         except Exception as e:
             logger.error(f"[DB] update_account_strategies failed: {e}")
             return False
 
-    def delete_account(self, account_id: int) -> bool:
+    def delete_account(self, account_id: Any) -> bool:
         try:
-            self.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+            ref = str(account_id)
+            self.execute("DELETE FROM accounts WHERE CAST(id AS TEXT)=? OR login=?", (ref, ref))
             return True
         except Exception as e:
             logger.error(f"[DB] delete_account failed: {e}")
             return False
+
+    def update_account_risk_limits(self, account_id: Any,
+                                   daily_dd_limit_pct: Optional[float] = None,
+                                   max_dd_limit_pct: Optional[float] = None) -> Optional[Dict]:
+        acc = self.get_account(account_id)
+        if not acc:
+            return None
+        d_lim = float(daily_dd_limit_pct) if daily_dd_limit_pct is not None else float(acc.get("daily_dd_limit_pct") or 5.0)
+        m_lim = float(max_dd_limit_pct) if max_dd_limit_pct is not None else float(acc.get("max_dd_limit_pct") or 10.0)
+        d_lim = round(max(0.5, min(50.0, d_lim)), 2)
+        m_lim = round(max(1.0, min(80.0, m_lim)), 2)
+        with self._write_lock:
+            self.execute(
+                "UPDATE accounts SET daily_dd_limit_pct=?, max_dd_limit_pct=? WHERE id=?",
+                (d_lim, m_lim, acc["id"]),
+            )
+        return self.get_account(acc["id"])
+
+    def check_and_update_account_dd(self, account_id: Any, current_equity: float,
+                                    session_day: Optional[str] = None) -> tuple[bool, str, Dict]:
+        """Enforce persistent per-account Daily DD and Max DD circuit breakers.
+        Once breached, sets risk_halted=1 and persists until reset_account_halt() is called.
+        """
+        acc = self.get_account(account_id)
+        if not acc:
+            return True, "OK", {}
+        if int(acc.get("risk_halted") or 0) == 1:
+            reason = acc.get("halt_reason") or "Account risk-halted until manual reset"
+            return False, reason, {
+                "risk_halted": True,
+                "halt_reason": reason,
+                "daily_dd_limit_pct": float(acc.get("daily_dd_limit_pct") or 5.0),
+                "max_dd_limit_pct": float(acc.get("max_dd_limit_pct") or 10.0),
+            }
+
+        eq = float(current_equity or 0.0)
+        if eq <= 0:
+            return True, "OK", {}
+
+        if session_day is None:
+            from datetime import timedelta
+            now_utc = datetime.now(timezone.utc)
+            s_date = (now_utc.date() + timedelta(days=1)) if now_utc.hour >= 21 else now_utc.date()
+            session_day = s_date.isoformat()
+
+        d_lim = float(acc.get("daily_dd_limit_pct") or 5.0)
+        m_lim = float(acc.get("max_dd_limit_pct") or 10.0)
+        stored_day = str(acc.get("dd_session_day") or "")
+        day_start = float(acc.get("day_start_equity") or 0.0)
+        peak_eq = float(acc.get("peak_equity") or 0.0)
+        init_cap = float(acc.get("capital") or 0.0)
+
+        if not stored_day:
+            if day_start <= 0:
+                day_start = init_cap if init_cap > 0 else eq
+            if peak_eq <= 0:
+                peak_eq = init_cap if init_cap > 0 else eq
+            if eq > peak_eq:
+                peak_eq = eq
+        elif stored_day != session_day:
+            day_start = eq
+            if peak_eq <= 0 or eq > peak_eq:
+                peak_eq = eq
+        else:
+            if day_start <= 0:
+                day_start = eq
+            if peak_eq <= 0 or eq > peak_eq:
+                peak_eq = eq
+
+        daily_dd_pct = max(0.0, (day_start - eq) / day_start * 100.0) if day_start > 0 else 0.0
+        max_dd_pct = max(0.0, (peak_eq - eq) / peak_eq * 100.0) if peak_eq > 0 else 0.0
+
+        breach_reason = ""
+        if d_lim > 0 and daily_dd_pct >= d_lim:
+            breach_reason = f"Daily drawdown {daily_dd_pct:.2f}% >= {d_lim:.2f}% limit (account halted until manual reset)"
+        elif m_lim > 0 and max_dd_pct >= m_lim:
+            breach_reason = f"Max drawdown {max_dd_pct:.2f}% >= {m_lim:.2f}% limit (account halted until manual reset)"
+
+        with self._write_lock:
+            if breach_reason:
+                halted_at = datetime.now(timezone.utc).isoformat()
+                self.execute(
+                    """
+                    UPDATE accounts
+                    SET peak_equity=?, day_start_equity=?, dd_session_day=?,
+                        risk_halted=1, halt_reason=?, halted_at=?, status='halted'
+                    WHERE id=?
+                    """,
+                    (round(peak_eq, 4), round(day_start, 4), session_day, breach_reason, halted_at, acc["id"]),
+                )
+            else:
+                self.execute(
+                    "UPDATE accounts SET peak_equity=?, day_start_equity=?, dd_session_day=? WHERE id=?",
+                    (round(peak_eq, 4), round(day_start, 4), session_day, acc["id"]),
+                )
+
+        meta = {
+            "risk_halted": bool(breach_reason),
+            "halt_reason": breach_reason,
+            "daily_dd_pct": round(daily_dd_pct, 2),
+            "max_dd_pct": round(max_dd_pct, 2),
+            "daily_dd_limit_pct": d_lim,
+            "max_dd_limit_pct": m_lim,
+            "peak_equity": round(peak_eq, 2),
+            "day_start_equity": round(day_start, 2),
+        }
+        return (not bool(breach_reason)), (breach_reason or "OK"), meta
+
+    def reset_account_halt(self, account_id: Any, current_equity: Optional[float] = None) -> Optional[Dict]:
+        """Manually clear risk_halted lock and reset baselines so account can resume trading."""
+        acc = self.get_account(account_id)
+        if not acc:
+            return None
+        from datetime import timedelta
+        now_utc = datetime.now(timezone.utc)
+        s_date = (now_utc.date() + timedelta(days=1)) if now_utc.hour >= 21 else now_utc.date()
+        eq = float(current_equity) if (current_equity and float(current_equity) > 0) else float(acc.get("capital") or 0.0)
+        new_status = "connected" if acc.get("status") == "halted" else (acc.get("status") or "connected")
+        with self._write_lock:
+            self.execute(
+                """
+                UPDATE accounts
+                SET risk_halted=0, halt_reason='', halted_at='',
+                    peak_equity=?, day_start_equity=?, dd_session_day=?, status=?
+                WHERE id=?
+                """,
+                (round(eq, 4), round(eq, 4), s_date.isoformat(), new_status, acc["id"]),
+            )
+        return self.get_account(acc["id"])
 
     # ─────────────────────────────────────────────────────────────────────────
     # TRADES
@@ -702,8 +857,79 @@ class DatabaseManager:
             DELETE FROM ohlcv
             WHERE time < datetime('now', ?)
         """, (f"-{keep_days} days",)).rowcount
-        logger.info(f"[DB] Pruned {deleted} old OHLCV rows.")
+        logger.info("[DB] Pruned {deleted} old OHLCV rows.".format(deleted=deleted))
         return deleted
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # KV STORE & MT5 SAFETY CLAIMS
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def kv_get(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self.query_one("SELECT value FROM kv_store WHERE key=?", (str(key),))
+        if not row:
+            return default
+        return row.get("value", default)
+
+    def kv_set(self, key: str, value: str) -> None:
+        with self._write_lock:
+            self.execute(
+                """
+                INSERT INTO kv_store (key, value, updated_at)
+                VALUES (?, ?, datetime('now'))
+                ON CONFLICT(key) DO UPDATE SET
+                    value=excluded.value,
+                    updated_at=datetime('now')
+                """,
+                (str(key), str(value)),
+            )
+
+    def claim_signal(self, signal_id: str, account_login: str = "") -> bool:
+        """Atomically claim a signal_id so restarts never double-place an MT5 order."""
+        sid = str(signal_id or "").strip()
+        if not sid:
+            return True
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO mt5_order_claims
+                    (signal_id, account_login, status, ticket, reason)
+                    VALUES (?, ?, 'claimed', 0, '')
+                    """,
+                    (sid, str(account_login or "")),
+                )
+                conn.commit()
+                return cur.rowcount == 1
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"[DB] claim_signal failed for {sid}: {e}")
+                return False
+
+    def finish_signal(self, signal_id: str, status: str,
+                      ticket: int = 0, reason: str = "") -> None:
+        sid = str(signal_id or "").strip()
+        if not sid:
+            return
+        with self._write_lock:
+            self.execute(
+                """
+                INSERT INTO mt5_order_claims (signal_id, account_login, status, ticket, reason, updated_at)
+                VALUES (?, '', ?, ?, ?, datetime('now'))
+                ON CONFLICT(signal_id) DO UPDATE SET
+                    status=excluded.status,
+                    ticket=CASE WHEN excluded.ticket > 0 THEN excluded.ticket ELSE mt5_order_claims.ticket END,
+                    reason=excluded.reason,
+                    updated_at=datetime('now')
+                """,
+                (sid, str(status), int(ticket or 0), str(reason or "")[:300]),
+            )
+
+    def is_live_unlocked(self, account_login: str) -> bool:
+        return self.kv_get(f"live_unlocked:{account_login}") == "1"
+
+    def unlock_live(self, account_login: str) -> None:
+        self.kv_set(f"live_unlocked:{account_login}", "1")
 
     def vacuum(self):
         """Reclaim disk space after deletions. Run weekly."""

@@ -18,6 +18,7 @@ Open: http://127.0.0.1:<PORT> (default 8765)
 import os, sys, re, json, logging, threading, time, subprocess, queue
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+from typing import Optional, Dict, List
 
 from flask import Flask, jsonify, request, send_file, abort, make_response, Response, stream_with_context
 from flask_cors import CORS
@@ -616,6 +617,7 @@ from core.strategy_registry import (
     list_strategies as _list_strategies,
     get_strategy as _get_strategy,
     add_strategy as _add_strategy,
+    update_strategy as _update_strategy,
     set_strategy_enabled as _set_strategy_enabled,
     delete_strategy as _delete_strategy,
 )
@@ -641,10 +643,15 @@ def _enrich_strategy_item(s: dict, db, jobs_by_ref: dict) -> dict:
     job = jobs_by_ref.get(sid) or (jobs_by_ref.get(adapter) if adapter else None) or jobs_by_ref.get(f"custom:{sid}") or jobs_by_ref.get(f"candidate:{sid}")
     if job:
         summ = job.get("summary") or {}
+        prov = job.get("provenance") or {}
         d["last_job_id"] = job.get("id")
         d["last_job_status"] = job.get("status")
         d["last_job_symbol"] = job.get("symbol")
         d["last_verdict"] = job.get("verdict")
+        lp = summ.get("live_parity")
+        if lp is None:
+            lp = prov.get("live_parity")
+        d["last_live_parity"] = lp
         if summ and not d.get("static_backtest"):
             d["static_backtest"] = {
                 "win_rate": summ.get("win_rate"),
@@ -722,6 +729,160 @@ def api_strategy_toggle(sid: str):
     new_enabled = bool(body["enabled"]) if "enabled" in body else (not bool(s.get("enabled", True)))
     updated = _set_strategy_enabled(sid, new_enabled)
     return jsonify({"ok": True, "strategy": updated, "enabled": new_enabled})
+
+@app.route("/api/strategies/<sid>", methods=["PATCH", "PUT"])
+def api_strategy_update(sid: str):
+    """Edit strategy parameters/settings after creation.
+    Safe risk/execution limit edits keep live_ready; changing timeframe,
+    adding untested instruments, or altering signal rules resets live_ready=False.
+    """
+    from core.backtest_endpoints import _guard
+    _guard()
+    s = _get_strategy(sid)
+    if not s:
+        return jsonify({"ok": False, "error": f"Strategy '{sid}' not found"}), 404
+
+    body = request.get_json(silent=True) or {}
+    updates = {}
+    reset_reasons = []
+
+    if "name" in body and str(body["name"]).strip():
+        updates["name"] = str(body["name"]).strip()
+    if "enabled" in body:
+        updates["enabled"] = bool(body["enabled"])
+    if "market" in body and str(body["market"]).strip():
+        updates["market"] = str(body["market"]).strip()
+
+    if "risk_per_trade" in body:
+        v = body["risk_per_trade"]
+        if v is None or v == "":
+            updates["risk_per_trade"] = None
+        else:
+            try:
+                fv = float(v)
+                if fv <= 0 or fv > 5.0:
+                    return jsonify({"ok": False, "error": "risk_per_trade must be between 0.01 and 5.0"}), 400
+                updates["risk_per_trade"] = round(fv, 4)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "risk_per_trade must be numeric"}), 400
+
+    if "max_positions" in body:
+        try:
+            mp = int(body["max_positions"])
+            updates["max_positions"] = max(1, min(20, mp))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "max_positions must be an integer"}), 400
+
+    if "timeframe" in body and str(body["timeframe"]).strip():
+        new_tf = str(body["timeframe"]).strip()
+        old_tf = str(s.get("timeframe") or "").strip()
+        if new_tf.lower() != old_tf.lower():
+            reset_reasons.append(f"timeframe changed ({old_tf} -> {new_tf})")
+        updates["timeframe"] = new_tf
+
+    if "instruments" in body:
+        raw_ins = body["instruments"]
+        if isinstance(raw_ins, str):
+            new_ins = [x.strip() for x in raw_ins.split(",") if x.strip()]
+        elif isinstance(raw_ins, list):
+            new_ins = [str(x).strip() for x in raw_ins if str(x).strip()]
+        else:
+            return jsonify({"ok": False, "error": "instruments must be a list or comma-separated string"}), 400
+        old_ins = set(s.get("instruments") or [])
+        added_ins = [sym for sym in new_ins if sym not in old_ins]
+        if added_ins:
+            reset_reasons.append(f"added untested instrument(s): {', '.join(added_ins)}")
+        updates["instruments"] = new_ins
+
+    if "gate_policy" in body and str(body["gate_policy"]).strip():
+        gp = str(body["gate_policy"]).strip().lower()
+        if gp != str(s.get("gate_policy") or "legacy").lower():
+            reset_reasons.append(f"gate_policy changed ({gp})")
+        updates["gate_policy"] = gp
+
+    if "execution_rules" in body and isinstance(body["execution_rules"], dict):
+        old_rules = dict(s.get("execution_rules") or {})
+        new_rules = {**old_rules, **body["execution_rules"]}
+        for sig_key in ("min_rr", "min_confidence", "sl_mult", "rr", "use_bias", "use_mtf", "use_legacy_gates"):
+            if new_rules.get(sig_key) != old_rules.get(sig_key):
+                reset_reasons.append(f"execution_rules.{sig_key} changed")
+        updates["execution_rules"] = new_rules
+
+    if "partial_stages" in body:
+        updates["partial_stages"] = body["partial_stages"]
+
+    reset_live_ready = False
+    if reset_reasons and s.get("live_ready"):
+        updates["live_ready"] = False
+        updates["status"] = "needs_retest"
+        reset_live_ready = True
+
+    updated = _update_strategy(sid, **updates)
+    return jsonify({
+        "ok": True,
+        "strategy": updated,
+        "reset_live_ready": reset_live_ready,
+        "reset_reasons": reset_reasons,
+    })
+
+@app.route("/api/strategies/<sid>/promote_live", methods=["POST"])
+def api_strategy_promote_live(sid: str):
+    """Approve a validated strategy for live execution (requires ROBUST live_parity backtest)."""
+    from core.backtest_endpoints import _guard
+    _guard()
+    s = _get_strategy(sid)
+    if not s:
+        return jsonify({"ok": False, "error": f"Strategy '{sid}' not found"}), 404
+
+    body = request.get_json(silent=True) or {}
+    if body.get("live_ready") is False:
+        updated = _update_strategy(sid, live_ready=False, status="paper_only")
+        return jsonify({"ok": True, "live_ready": False, "strategy": updated})
+
+    # Verify passing ROBUST + live_parity backtest exists for this strategy
+    adapter = str(s.get("adapter") or "")
+    match_refs = {sid, f"custom:{sid}", f"candidate:{sid}"}
+    if adapter:
+        match_refs.add(adapter)
+
+    robust_jobs = []
+    parity_blocked = []
+    try:
+        from backtesting.pipeline import store as _bt_store
+        for j in _bt_store.list_jobs(150):
+            if str(j.get("strategy_ref") or "") not in match_refs:
+                continue
+            if j.get("verdict") == "ROBUST":
+                summ = j.get("summary") or {}
+                prov = j.get("provenance") or {}
+                if summ.get("backtest_only") or prov.get("backtest_only") or (summ.get("live_parity") is False) or (prov.get("live_parity") is False):
+                    feats = summ.get("unsupported_live_features") or prov.get("unsupported_live_features") or []
+                    parity_blocked.append(f"{j.get('id')} ({', '.join(feats)})")
+                else:
+                    robust_jobs.append(j)
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Backtest store lookup failed: {exc}"}), 500
+
+    if not robust_jobs:
+        if parity_blocked:
+            return jsonify({
+                "ok": False,
+                "error": f"Found ROBUST job(s) {'; '.join(parity_blocked)}, but live_parity is False.",
+            }), 422
+        return jsonify({
+            "ok": False,
+            "error": "Strategy must pass a full ROBUST backtest with live_parity=True before live promotion.",
+        }), 422
+
+    updated = _update_strategy(
+        sid,
+        live_ready=True,
+        enabled=True,
+        status="live_ready",
+        promoted_job_id=robust_jobs[0].get("id"),
+        promoted_at=datetime.now(timezone.utc).isoformat(),
+    )
+    return jsonify({"ok": True, "live_ready": True, "job_id": robust_jobs[0].get("id"), "strategy": updated})
 
 @app.route("/api/strategies/<sid>", methods=["DELETE"])
 def api_strategy_delete(sid: str):
@@ -1024,17 +1185,76 @@ def api_strategies_upload_code():
             "ai_review": ai_review,
         }), 422
 
-    # ── Instrument resolution ─────────────────────────────────────────────────
-    market_raw  = str(data.get("market") or "auto")
+    # Extract declarative class attributes safely via AST BEFORE resolving fallback UI defaults
+    import ast as _ast
+    ast_meta = {}
+    try:
+        tree = _ast.parse(code)
+        for node in tree.body:
+            if isinstance(node, _ast.ClassDef) and node.name == class_name:
+                for stmt in node.body:
+                    if isinstance(stmt, _ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], _ast.Name):
+                        attr = stmt.targets[0].id
+                        if attr in (
+                            "TIMEFRAME", "GATE_POLICY", "EXECUTION_RULES",
+                            "PARTIAL_STAGES", "ALLOW_REVERSAL", "EOD_FLATTEN",
+                            "INSTRUMENTS", "MARKET", "RISK_PER_TRADE", "MAX_POSITIONS",
+                        ):
+                            try:
+                                ast_meta[attr] = _ast.literal_eval(stmt.value)
+                            except Exception:
+                                pass
+    except Exception:
+        pass
+
+    # ── Market & Instrument resolution (code defaults if UI blank, else UI wins) ──
+    market_raw = str(data.get("market") or ast_meta.get("MARKET") or "auto").strip()
     instruments = data.get("instruments") or []
-    if not isinstance(instruments, list):
+    if isinstance(instruments, str):
+        instruments = [x.strip() for x in instruments.split(",") if x.strip()]
+    elif not isinstance(instruments, list):
         instruments = [str(instruments)]
+    if not instruments and isinstance(ast_meta.get("INSTRUMENTS"), (list, tuple)):
+        instruments = [str(x).strip() for x in ast_meta["INSTRUMENTS"] if str(x).strip()]
     if not instruments:
         try:
             from backtesting.pipeline.instrument_resolver import resolve_instruments as _res
             instruments = _res(market_raw, [])
         except Exception:
             instruments = ["EURUSD=X"]
+
+    req_tf = str(data.get("timeframe") or ast_meta.get("TIMEFRAME") or "15m").strip()
+    _tf_map = {
+        "m1": "1m", "1m": "1m", "m5": "5m", "5m": "5m",
+        "m15": "15m", "15m": "15m", "m30": "30m", "30m": "30m",
+        "h1": "1h", "1h": "1h", "h4": "4h", "4h": "4h", "d1": "1d", "1d": "1d",
+    }
+    bt_tf = _tf_map.get(req_tf.lower(), "15m")
+
+    req_risk = data.get("risk_per_trade")
+    if req_risk is None or req_risk == "":
+        req_risk = ast_meta.get("RISK_PER_TRADE")
+    if req_risk is not None and req_risk != "":
+        try:
+            req_risk = round(max(0.05, min(5.0, float(req_risk))), 4)
+        except (TypeError, ValueError):
+            req_risk = None
+    else:
+        req_risk = None
+
+    req_rules = {}
+    if isinstance(ast_meta.get("EXECUTION_RULES"), dict):
+        req_rules.update(ast_meta["EXECUTION_RULES"])
+    if isinstance(data.get("execution_rules"), dict):
+        req_rules.update(data["execution_rules"])
+
+    raw_max_pos = data.get("max_positions")
+    if raw_max_pos is None or raw_max_pos == "":
+        raw_max_pos = ast_meta.get("MAX_POSITIONS") or req_rules.get("max_open") or 1
+    try:
+        req_max_pos = max(1, min(20, int(raw_max_pos)))
+    except (TypeError, ValueError):
+        req_max_pos = 1
 
     # ── Save to strategies_custom/<id>.py ─────────────────────────────────────
     import uuid as _uuid
@@ -1049,22 +1269,28 @@ def api_strategies_upload_code():
 
     # ── Record in unified State/strategies.json ──────────────────────────────
     saved_entry = {
-        "id":           cid,
-        "name":         name,
-        "idea":         f"User-uploaded Python strategy. Class: {class_name}",
-        "description":  f"Uploaded Python Strategy ({class_name})",
-        "adapter":      f"custom:{cid}",
-        "market":       market_raw,
-        "instruments":  instruments,
-        "class_name":   class_name,
-        "py_file":      str(py_path),
-        "enabled":      True,
-        "live_ready":   False,
-        "status":       "pending_backtest",
-        "created_at":   datetime.now(timezone.utc).isoformat(),
-        "source":       "upload",
-        "ast_warnings": vr.warnings,
-        "ai_review":    ai_review,
+        "id":              cid,
+        "name":            name,
+        "idea":            f"User-uploaded Python strategy. Class: {class_name}",
+        "description":     f"Uploaded Python Strategy ({class_name})",
+        "adapter":         f"custom:{cid}",
+        "market":          market_raw,
+        "instruments":     instruments,
+        "timeframe":       bt_tf,
+        "risk_per_trade":  req_risk,
+        "max_positions":   req_max_pos,
+        "gate_policy":     str(data.get("gate_policy") or ast_meta.get("GATE_POLICY") or "legacy"),
+        "execution_rules": req_rules,
+        "partial_stages":  data.get("partial_stages") if "partial_stages" in data else ast_meta.get("PARTIAL_STAGES"),
+        "class_name":      class_name,
+        "py_file":         str(py_path),
+        "enabled":         True,
+        "live_ready":      False,
+        "status":          "pending_backtest",
+        "created_at":      datetime.now(timezone.utc).isoformat(),
+        "source":          "upload",
+        "ast_warnings":    vr.warnings,
+        "ai_review":       ai_review,
     }
     try:
         _add_strategy(saved_entry)
@@ -1085,6 +1311,7 @@ def api_strategies_upload_code():
                     f"custom:{cid}",
                     symbol=sym,
                     days=days,
+                    timeframe=bt_tf,
                     deposit=10000,
                     leverage=100,
                     mt5_trigger=mt5_trig,
@@ -1099,6 +1326,10 @@ def api_strategies_upload_code():
         "class_name":  class_name,
         "py_file":     str(py_path),
         "instruments": instruments,
+        "timeframe":   bt_tf,
+        "market":      market_raw,
+        "risk_per_trade": req_risk,
+        "max_positions":  req_max_pos,
         "warnings":    vr.warnings,
         "ai_review":   ai_review,
         "status":      "saved",
@@ -1809,6 +2040,22 @@ def api_accounts():
             except Exception:
                 strats = ["all"]
 
+            peak_eq = float(acc.get("peak_equity") or 0.0) or float(equity or balance or 0.0)
+            day_eq = float(acc.get("day_start_equity") or 0.0) or float(equity or balance or 0.0)
+            eq_val = float(equity or balance or 0.0)
+            daily_dd_pct = round(max(0.0, (day_eq - eq_val) / day_eq * 100.0), 2) if day_eq > 0 else 0.0
+            max_dd_pct = round(max(0.0, (peak_eq - eq_val) / peak_eq * 100.0), 2) if peak_eq > 0 else 0.0
+            d_lim = float(acc.get("daily_dd_limit_pct") or 5.0)
+            m_lim = float(acc.get("max_dd_limit_pct") or 10.0)
+            halted = bool(int(acc.get("risk_halted") or 0))
+            halt_reason = acc.get("halt_reason") or ""
+            live_unlocked = True
+            if (acc.get("broker") or "mt5") == "mt5" and mt5 and hasattr(mt5, "is_live_unlocked"):
+                try:
+                    live_unlocked = bool(mt5.is_live_unlocked(login))
+                except Exception:
+                    live_unlocked = False
+
             accounts.append({
                 "db_id":         acc_id,
                 "id":            login,
@@ -1824,14 +2071,24 @@ def api_accounts():
                 "leverage":      leverage,
                 "currency":      currency,
                 "open_positions": 0,
-                "connected":     is_connected,
-                "active":        is_connected,
+                "connected":     is_connected and (not halted),
+                "active":        is_connected and (not halted),
                 "server":        acc["server"],
                 "live_trades":   [],
                 "live_win_rate": None,
                 "strategies_enabled": strats,
                 "port":          acc.get("port", 8765),
                 "broker":        acc.get("broker", "mt5"),
+                "daily_dd_limit_pct": d_lim,
+                "max_dd_limit_pct":   m_lim,
+                "daily_dd_pct":       daily_dd_pct,
+                "max_dd_pct":         max_dd_pct,
+                "drawdown_pct":       max_dd_pct,
+                "risk_halted":        halted,
+                "halt_reason":        halt_reason,
+                "halted_at":          acc.get("halted_at") or "",
+                "risk_status":        "Halted" if halted else "Active",
+                "live_unlocked":      live_unlocked,
             })
 
             if is_connected and not active_login:
@@ -1993,37 +2250,95 @@ register_backtest_routes(app, get_db_agent, log)
 
 @app.route("/api/accounts/<acc_id>/strategies", methods=["POST"])
 def api_account_strategies(acc_id):
-    data = request.get_json()
+    from core.backtest_endpoints import _guard
+    _guard()
+    data = request.get_json(silent=True) or {}
     db = get_db_agent()
     if not db:
-        return jsonify({"status": "error"})
-        
+        return jsonify({"status": "error", "reason": "Database not available"}), 500
+
     account = db.get_account(acc_id)
     if not account:
-        return jsonify({"status": "error", "reason": "Account not found"})
-        
+        return jsonify({"status": "error", "reason": "Account not found"}), 404
+
     import json
-    try:
-        enabled = json.loads(account.get("strategies_enabled", '["all"]'))
-    except:
-        enabled = ["all"]
-        
-    strategy_id = data.get("strategy_id")
-    is_enabled = bool(data.get("enabled"))
-    
-    if strategy_id == "all":
-        enabled = ["all"] if is_enabled else []
+    if isinstance(data.get("strategies_enabled"), list):
+        enabled = [str(x).strip() for x in data["strategies_enabled"] if str(x).strip()]
     else:
-        if "all" in enabled:
-            enabled = [s["id"] for s in _list_strategies()]
-            
-        if is_enabled and strategy_id not in enabled:
-            enabled.append(strategy_id)
-        elif not is_enabled and strategy_id in enabled:
-            enabled.remove(strategy_id)
-            
-    db.update_account_strategies(acc_id, json.dumps(enabled))
-    return jsonify({"status": "success"})
+        try:
+            enabled = json.loads(account.get("strategies_enabled", '["all"]'))
+        except Exception:
+            enabled = ["all"]
+
+        strategy_id = data.get("strategy_id")
+        is_enabled = bool(data.get("enabled"))
+
+        if strategy_id == "all":
+            enabled = ["all"] if is_enabled else []
+        elif strategy_id:
+            if "all" in enabled:
+                enabled = [s["id"] for s in _list_strategies()]
+            if is_enabled and strategy_id not in enabled:
+                enabled.append(strategy_id)
+            elif (not is_enabled) and strategy_id in enabled:
+                enabled.remove(strategy_id)
+
+    db.update_account_strategies(account["id"], json.dumps(enabled))
+    return jsonify({"status": "success", "strategies_enabled": enabled})
+
+
+@app.route("/api/accounts/<acc_id>/risk_limits", methods=["POST"])
+def api_account_risk_limits(acc_id):
+    """Set per-account Daily DD % and Max DD % limits."""
+    from core.backtest_endpoints import _guard
+    _guard()
+    db = get_db_agent()
+    if not db:
+        return jsonify({"ok": False, "error": "Database unavailable"}), 500
+    body = request.get_json(silent=True) or {}
+    try:
+        d_lim = float(body["daily_dd_limit_pct"]) if body.get("daily_dd_limit_pct") is not None else None
+        m_lim = float(body["max_dd_limit_pct"]) if body.get("max_dd_limit_pct") is not None else None
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "Limits must be numeric percentages"}), 400
+    updated = db.update_account_risk_limits(acc_id, daily_dd_limit_pct=d_lim, max_dd_limit_pct=m_lim)
+    if not updated:
+        return jsonify({"ok": False, "error": "Account not found"}), 404
+    return jsonify({
+        "ok": True,
+        "daily_dd_limit_pct": updated.get("daily_dd_limit_pct"),
+        "max_dd_limit_pct": updated.get("max_dd_limit_pct"),
+    })
+
+
+@app.route("/api/accounts/<acc_id>/risk_reset", methods=["POST"])
+def api_account_risk_reset(acc_id):
+    """Manually reset a halted account's Daily/Max DD lock so it can trade again."""
+    from core.backtest_endpoints import _guard
+    _guard()
+    db = get_db_agent()
+    mt5 = get_broker_agent()
+    if not db:
+        return jsonify({"ok": False, "error": "Database unavailable"}), 500
+    acc = db.get_account(acc_id)
+    if not acc:
+        return jsonify({"ok": False, "error": "Account not found"}), 404
+    live_eq = None
+    try:
+        if mt5 and mt5.is_connected():
+            info = mt5.get_account_info()
+            if info and str(info.get("login", "")) == str(acc.get("login", "")):
+                live_eq = info.get("equity")
+    except Exception:
+        pass
+    updated = db.reset_account_halt(acc_id, current_equity=live_eq)
+    push_council("Risk", f"Operator manually reset risk lock on account {acc.get('login')}.")
+    return jsonify({"ok": True, "account": {
+        "id": updated.get("login"),
+        "risk_halted": bool(updated.get("risk_halted")),
+        "peak_equity": updated.get("peak_equity"),
+        "day_start_equity": updated.get("day_start_equity"),
+    }})
 
 # ─────────────────────────────────────────────────────────────────────────────
 # /api/terminal
@@ -2289,12 +2604,199 @@ def api_optimizer_run():
 
     return jsonify({"ok": True, "review": review, "queued_backtests": queued_jobs})
 
+def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
+                                          suggestions: list,
+                                          job: Optional[dict] = None,
+                                          force: bool = False) -> tuple[dict, int]:
+    """Clone parent strategy into a new candidate applying structured suggestions, then run backtest."""
+    from backtesting.pipeline import settings as _bt_s, store as _bt_store
+    from backtesting.pipeline.strategies import resolve as _resolve_strat
+    from backtesting.pipeline.code_validator import validate_strategy_code
+    from core.backtest_endpoints import submit_backtest
+    import uuid as _uuid
+
+    if not suggestions:
+        return {"ok": False, "error": "No structured suggestions available to apply"}, 400
+
+    # Locate parent strategy record (by strategy_id or strategy_ref / adapter)
+    if parent_strat is None and job:
+        sref = str(job.get("strategy_ref") or "")
+        for s in _list_strategies():
+            if s.get("id") == sref or s.get("adapter") == sref or f"custom:{s.get('id')}" == sref:
+                parent_strat = s
+                break
+
+    if not parent_strat:
+        return {"ok": False, "error": "Parent strategy not found in State/strategies.json"}, 404
+
+    lineage_id = str(parent_strat.get("lineage_id") or (job or {}).get("lineage_id") or parent_strat["id"])
+    cur_iter = _bt_store.lineage_count(lineage_id)
+    if (not force) and cur_iter >= _bt_s.COUNCIL_MAX_LINEAGE_ITER:
+        return {
+            "ok": False,
+            "error": (
+                f"Lineage iteration cap ({_bt_s.COUNCIL_MAX_LINEAGE_ITER}) reached for {lineage_id}. "
+                "Further tuning on the same history risks overfitting (pass force=true to override)."
+            ),
+        }, 422
+
+    # Build child strategy entry
+    child_id = "child_" + _uuid.uuid4().hex[:8]
+    parent_adapter = str(parent_strat.get("adapter") or "")
+    child_params = dict(parent_strat.get("params") or {})
+    child_rules = dict(parent_strat.get("execution_rules") or {})
+    child_tf = str(parent_strat.get("timeframe") or (job or {}).get("timeframe") or "15m")
+    applied = []
+
+    # Read ParamSpecs if strategy is resolvable
+    specs = {}
+    try:
+        strat_obj, _ = _resolve_strat(parent_strat["id"], (job or {}).get("symbol"))
+        specs = {p.name: p for p in getattr(strat_obj, "PARAMS", ())}
+        if not child_params and hasattr(strat_obj, "params"):
+            child_params = dict(strat_obj.params)
+    except Exception:
+        pass
+
+    for s in suggestions:
+        if not isinstance(s, dict):
+            continue
+        pname = str(s.get("param") or "").strip()
+        val = s.get("value")
+        if not pname:
+            continue
+        if pname in specs:
+            sp = specs[pname]
+            try:
+                fv = float(val)
+                fv = min(sp.hi, max(sp.lo, fv))
+                fv = int(round(fv)) if sp.kind == "int" else round(fv, 6)
+                child_params[pname] = fv
+                applied.append({"param": pname, "value": fv, "rationale": str(s.get("rationale") or "")})
+            except Exception:
+                continue
+        elif pname in ("min_rr", "min_confidence", "max_open", "max_entry_drift_r", "max_spread_px", "sl_mult", "rr"):
+            try:
+                child_rules[pname] = int(val) if pname == "max_open" else float(val)
+                applied.append({"param": pname, "value": child_rules[pname], "rationale": str(s.get("rationale") or "")})
+            except Exception:
+                continue
+        elif pname.upper() == "TIMEFRAME":
+            child_tf = str(val).strip()
+            applied.append({"param": "TIMEFRAME", "value": child_tf, "rationale": str(s.get("rationale") or "")})
+
+    if not applied:
+        return {"ok": False, "error": "None of the suggested changes matched tunable parameters or execution rules"}, 422
+
+    child_adapter = parent_adapter
+    child_py_file = None
+
+    # If custom uploaded .py, clone and patch ParamSpec defaults + validate via AST gate
+    if parent_adapter.startswith("custom:"):
+        parent_cid = parent_adapter.split(":", 1)[1]
+        custom_dir = Path(__file__).parent / "backtesting" / "strategies_custom"
+        src_path = Path(parent_strat.get("py_file") or (custom_dir / f"{parent_cid}.py"))
+        if not src_path.exists():
+            return {"ok": False, "error": f"Parent custom strategy file missing: {src_path}"}, 404
+        code = src_path.read_text(encoding="utf-8")
+        for ch in applied:
+            p, v = ch["param"], ch["value"]
+            if p in specs:
+                pat = re.compile(rf'(ParamSpec\(\s*["\']{re.escape(p)}["\']\s*,\s*)([-+]?\d*\.?\d+)')
+                code = pat.sub(lambda m: f"{m.group(1)}{v}", code, count=1)
+        vr = validate_strategy_code(code)
+        if not vr.ok:
+            return {"ok": False, "error": f"Child code failed AST validation: {'; '.join(vr.errors)}"}, 422
+        child_py_path = custom_dir / f"{child_id}.py"
+        child_py_path.write_text(code, encoding="utf-8")
+        child_adapter = f"custom:{child_id}"
+        child_py_file = str(child_py_path)
+
+    version_num = cur_iter + 1
+    child_entry = {
+        "id":                child_id,
+        "name":              f"{parent_strat.get('name', parent_strat['id'])} (v{version_num} council)",
+        "idea":              f"Cloned from {parent_strat['id']} via AI Council suggestion",
+        "description":       f"Council revision of {parent_strat.get('name', parent_strat['id'])}: " + ", ".join(f"{a['param']}={a['value']}" for a in applied),
+        "adapter":           child_adapter,
+        "market":            parent_strat.get("market", "auto"),
+        "instruments":       list(parent_strat.get("instruments") or ([] if not (job or {}).get("symbol") else [job["symbol"]])),
+        "timeframe":         child_tf,
+        "risk_per_trade":    parent_strat.get("risk_per_trade"),
+        "max_positions":     parent_strat.get("max_positions", 1),
+        "gate_policy":       parent_strat.get("gate_policy", "legacy"),
+        "execution_rules":   child_rules,
+        "partial_stages":    parent_strat.get("partial_stages"),
+        "params":            child_params,
+        "class_name":        parent_strat.get("class_name"),
+        "py_file":           child_py_file,
+        "parent_id":         parent_strat["id"],
+        "lineage_id":        lineage_id,
+        "source_job":        (job or {}).get("id"),
+        "suggested_changes": applied,
+        "enabled":           True,
+        "live_ready":        False,
+        "status":            "pending_backtest",
+        "source":            "council",
+        "created_at":        datetime.now(timezone.utc).isoformat(),
+    }
+    saved = _add_strategy(child_entry)
+
+    # Queue verification backtest on the same symbol / timeframe / days
+    bt_sym = (job or {}).get("symbol") or ((child_entry["instruments"] or [None])[0])
+    bt_days = int((job or {}).get("days") or _bt_s.DEFAULT_DAYS)
+    _tf_map = {"m1": "1m", "1m": "1m", "m5": "5m", "5m": "5m", "m15": "15m", "15m": "15m",
+               "m30": "30m", "30m": "30m", "h1": "1h", "1h": "1h", "h4": "4h", "4h": "4h", "d1": "1d", "1d": "1d"}
+    bt_tf = _tf_map.get(child_tf.lower(), "15m")
+    queued_jid = None
+    try:
+        queued_jid = submit_backtest(
+            child_adapter if child_adapter.startswith("custom:") else child_id,
+            symbol=bt_sym,
+            days=bt_days,
+            timeframe=bt_tf,
+        )
+    except Exception as exc:
+        log.warning(f"[Optimizer] Child backtest queue failed for {child_id}: {exc}")
+
+    push_council("Optimizer", f"Created child strategy '{saved['name']}' ({child_id}) & queued backtest {queued_jid}.")
+    return {"ok": True, "child_strategy": saved, "applied": applied, "job_id": queued_jid}, 201
+
+
+@app.route("/api/backtests/<job_id>/accept_suggestion", methods=["POST"])
+def api_backtest_accept_suggestion(job_id: str):
+    """Accept AI Council suggestions from a backtest job -> clone child strategy + queue backtest."""
+    from core.backtest_endpoints import _guard, _validate_job_id
+    from backtesting.pipeline import store as _bt_store
+    _guard()
+    _validate_job_id(job_id)
+    job = _bt_store.get_job(job_id)
+    if not job:
+        return jsonify({"ok": False, "error": "Backtest job not found"}), 404
+    snap = _bt_store.read_snapshot(job_id) or {}
+    body = request.get_json(silent=True) or {}
+    suggestions = body.get("suggestions") or ((snap.get("council") or {}).get("suggestions")) or []
+    res, code = _clone_and_backtest_from_suggestions(None, suggestions, job=job, force=bool(body.get("force", False)))
+    return jsonify(res), code
+
+
 @app.route("/api/optimizer/approve", methods=["POST"])
 def api_optimizer_approve():
-    d = request.get_json()
-    pid = d.get("proposal_id")
-    push_council("Optimizer", f"User manually approved strategy parameter tweaks (Ref: {pid}).")
-    return jsonify({"ok": True, "message": "Parameters updated securely."})
+    """Approve proposed/council parameter changes -> clone child strategy & run backtest."""
+    from core.backtest_endpoints import _guard
+    from backtesting.pipeline import store as _bt_store
+    _guard()
+    d = request.get_json(silent=True) or {}
+    job_id = d.get("job_id")
+    sid = d.get("strategy_id") or d.get("proposal_id")
+    suggestions = d.get("suggested_changes") or d.get("suggestions") or []
+    job = _bt_store.get_job(job_id) if job_id else None
+    if not suggestions and job:
+        snap = _bt_store.read_snapshot(job_id) or {}
+        suggestions = ((snap.get("council") or {}).get("suggestions")) or []
+    parent = _get_strategy(sid) if sid else None
+    res, code = _clone_and_backtest_from_suggestions(parent, suggestions, job=job, force=bool(d.get("force", False)))
+    return jsonify(res), code
 
 # ─────────────────────────────────────────────────────────────────────────────
 # /api/news  — standalone news endpoint
@@ -2357,6 +2859,19 @@ def api_admin():
     # Real trading mode from env — NOT hardcoded
     trading_mode = os.environ.get("TRADING_MODE", "paper").upper()
 
+    mt5_telemetry = {}
+    try:
+        mt5 = get_broker_agent()
+        if mt5 is not None:
+            mt5_telemetry = {
+                "server_offset_s": getattr(mt5, "_server_offset_s", 0),
+                "account_mismatch": bool(getattr(mt5, "_account_mismatch", False)),
+                "live_unlocked": bool(mt5.is_live_unlocked()),
+                "mapped_symbols": dict(getattr(mt5, "_symbol_overrides", {})),
+            }
+    except Exception:
+        pass
+
     return jsonify({
         "connection":         conn,
         "git_hash":           git_hash,
@@ -2370,7 +2885,26 @@ def api_admin():
         "mt5_login":          os.environ.get("MT5_LOGIN", ""),
         "enforce_live_gate":  os.environ.get("ENFORCE_LIVE_READY_GATE", "true"),
         "server_port":        os.environ.get("SERVER_PORT", "8765"),
+        "mt5_safety":         mt5_telemetry,
     })
+
+@app.route("/api/accounts/mt5/unlock_live", methods=["POST"])
+def api_mt5_unlock_live():
+    _api_token = os.environ.get("CRAVE_API_TOKEN", "")
+    if _api_token:
+        auth_header = request.headers.get("X-CRAVE-Token", "")
+        body_token  = (request.get_json(silent=True) or {}).get("token", "")
+        if auth_header != _api_token and body_token != _api_token:
+            return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    payload = request.get_json(silent=True) or {}
+    phrase = payload.get("phrase", "")
+    login_id = payload.get("login")
+    try:
+        from brokers.mt5_agent import get_mt5
+        ok, msg = get_mt5().unlock_live(phrase, account_login=login_id)
+        return jsonify({"ok": ok, "message": msg}), (200 if ok else 400)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
 
 @app.route("/api/admin/emergency_stop", methods=["POST"])
 def api_emergency_stop():

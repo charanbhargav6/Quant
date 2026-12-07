@@ -13,6 +13,7 @@ import logging
 import pandas as pd
 import numpy as np
 from datetime import datetime, date, timezone, timedelta
+from typing import Optional
 
 logger = logging.getLogger("crave.trading.risk")
 
@@ -192,6 +193,50 @@ class RiskAgent:
     # MAIN VALIDATION GATE
     # ─────────────────────────────────────────────────────────────────────────
 
+    def check_bar_freshness_and_drift(self, bar_time, ref_price: float,
+                                      live_price: Optional[float],
+                                      direction: str, sl_price: float,
+                                      tp_price: Optional[float] = None,
+                                      max_bar_age_s: Optional[int] = 900,
+                                      max_entry_drift_r: Optional[float] = 0.35,
+                                      min_rr: Optional[float] = None) -> tuple[bool, str, float]:
+        """Verify latest closed bar isn't stale and live price hasn't drifted away from setup."""
+        if max_bar_age_s and max_bar_age_s > 0 and bar_time is not None:
+            try:
+                bt = pd.Timestamp(bar_time)
+                if bt.tzinfo is None:
+                    bt = bt.tz_localize("UTC")
+                else:
+                    bt = bt.tz_convert("UTC")
+                age_s = (datetime.now(timezone.utc) - bt.to_pydatetime()).total_seconds()
+                if age_s > max_bar_age_s:
+                    return False, f"Stale bar ({int(age_s)}s > max {int(max_bar_age_s)}s)", 0.0
+            except Exception:
+                pass
+
+        if live_price is None or live_price <= 0:
+            return True, "OK", 0.0
+
+        sl_dist = abs(float(ref_price) - float(sl_price))
+        if sl_dist <= 0:
+            return False, "Zero stop-loss distance", 0.0
+
+        drift = abs(float(live_price) - float(ref_price)) / sl_dist
+        if max_entry_drift_r and max_entry_drift_r > 0 and drift > max_entry_drift_r:
+            return False, f"Entry price drifted {drift:.2f}R > {max_entry_drift_r:.2f}R", drift
+
+        # Re-check R:R using live entry price when trade has an explicit TP
+        eff_min_rr = self.min_rr_ratio if min_rr is None else float(min_rr)
+        if tp_price and tp_price > 0 and eff_min_rr > 0:
+            live_sl_dist = abs(float(live_price) - float(sl_price))
+            is_buy = direction in ("buy", "long")
+            live_tp_dist = (float(tp_price) - float(live_price)) if is_buy else (float(live_price) - float(tp_price))
+            live_rr = (live_tp_dist / live_sl_dist) if live_sl_dist > 0 else 0.0
+            if live_rr < eff_min_rr:
+                return False, f"Live R:R degraded to {live_rr:.2f}:1 < {eff_min_rr:.2f}:1", drift
+
+        return True, "OK", drift
+
     def validate_trade_signal(self, current_equity: float, signal: dict,
                                df: pd.DataFrame, confidence_pct: int = 50) -> dict:
         """
@@ -213,10 +258,12 @@ class RiskAgent:
         if not allowed:
             return {"approved": False, "reason": reason}
 
-        if confidence_pct < 40:
+        min_conf_req = signal.get("min_confidence_override")
+        eff_min_conf = 40 if min_conf_req is None else float(min_conf_req)
+        if confidence_pct < eff_min_conf:
             return {
                 "approved": False,
-                "reason":   f"Setup confidence {confidence_pct}% below 40% threshold.",
+                "reason":   f"Setup confidence {confidence_pct}% below {eff_min_conf:.0f}% threshold.",
             }
 
         direction   = signal.get("action", "").lower()
@@ -226,7 +273,7 @@ class RiskAgent:
 
         atr = self.calculate_atr(df)
 
-        # v10.6: Use asset-specific SL/TP from ASSET_PARAMS (matches backtest)
+        # Asset params fallback (used ONLY if strategy didn't provide SL/TP/rules)
         try:
             from config.config import get_asset_params
             asset_p = get_asset_params(symbol)
@@ -236,47 +283,51 @@ class RiskAgent:
             sl_mult = 2.0
             rr      = 2.0
 
+        if signal.get("sl_mult_override") is not None:
+            sl_mult = float(signal["sl_mult_override"])
+        if signal.get("rr_override") is not None:
+            rr = float(signal["rr_override"])
+
         # Override for swing trades only
         if is_swing:
             sl_mult = 3.5
             rr      = 3.0
 
-        # ── Structural SL/TP priority ──────────────────────────────────────────
-        # If the strategy engine already computed structural levels (swing low,
-        # OB boundary, etc.) those are more accurate than the ATR formula.
-        # Use them for the RR check. ATR formula is the fallback only.
+        allow_no_tp = bool(signal.get("allow_no_fixed_tp", False))
+        min_rr_override = signal.get("min_rr_override", "__UNSET__")
+        eff_min_rr = self.min_rr_ratio if min_rr_override == "__UNSET__" else (0.0 if min_rr_override is None else float(min_rr_override))
+
+        # ── Structural / Strategy-Declared SL/TP priority ───────────────────────
         structural_sl = signal.get("stop_loss")
         structural_tp = signal.get("take_profit") or signal.get("take_profit_2")
 
         if structural_sl and structural_sl > 0:
-            sl_price  = float(structural_sl)
+            sl_price = float(structural_sl)
+            sl_dist = abs(entry_price - sl_price)
             if structural_tp and structural_tp > 0:
                 tp2_price = float(structural_tp)
+                tp1_price = (entry_price + sl_dist) if direction in ("buy", "long") else (entry_price - sl_dist)
+            elif allow_no_tp:
+                # Strategy exits dynamically via exit_signal / trail / channel stop / partial ladder
+                tp2_price = None
+                tp1_price = None
             else:
-                # TP not provided — compute from the structural SL distance
-                sl_dist = abs(entry_price - sl_price)
                 if direction in ("buy", "long"):
                     tp2_price = entry_price + sl_dist * rr
+                    tp1_price = entry_price + sl_dist
                 else:
                     tp2_price = entry_price - sl_dist * rr
-            # TP1 at 1:1 from the structural SL distance
-            sl_dist   = abs(entry_price - sl_price)
-            if direction in ("buy", "long"):
-                tp1_price = entry_price + sl_dist
-            else:
-                tp1_price = entry_price - sl_dist
+                    tp1_price = entry_price - sl_dist
             source = "structural"
         else:
-            # ATR formula fallback (used when no structural levels available,
-            # e.g. OrderFlow-only signals that have no OB/swing level)
             if direction in ("buy", "long"):
-                sl_price  = entry_price - (atr * sl_mult)
-                tp2_price = entry_price + (atr * sl_mult * rr)
-                tp1_price = entry_price + (atr * sl_mult * 1.0)
+                sl_price = entry_price - (atr * sl_mult)
+                tp2_price = None if allow_no_tp else (entry_price + (atr * sl_mult * rr))
+                tp1_price = None if allow_no_tp else (entry_price + (atr * sl_mult * 1.0))
             elif direction in ("sell", "short"):
-                sl_price  = entry_price + (atr * sl_mult)
-                tp2_price = entry_price - (atr * sl_mult * rr)
-                tp1_price = entry_price - (atr * sl_mult * 1.0)
+                sl_price = entry_price + (atr * sl_mult)
+                tp2_price = None if allow_no_tp else (entry_price - (atr * sl_mult * rr))
+                tp1_price = None if allow_no_tp else (entry_price - (atr * sl_mult * 1.0))
             else:
                 return {"approved": False, "reason": f"Invalid direction: '{direction}'"}
             source = "atr_formula"
@@ -284,19 +335,24 @@ class RiskAgent:
         if direction not in ("buy", "long", "sell", "short"):
             return {"approved": False, "reason": f"Invalid direction: '{direction}'"}
 
-        sl_dist   = abs(entry_price - sl_price)
-        tp_dist   = abs(tp2_price - entry_price)
-        actual_rr = tp_dist / sl_dist if sl_dist > 0 else 0.0
+        sl_dist = abs(entry_price - sl_price)
+        if sl_dist <= 0:
+            return {"approved": False, "reason": "Stop loss distance must be positive"}
 
-        if actual_rr < self.min_rr_ratio:
-            return {
-                "approved": False,
-                "reason":   (
-                    f"RR {actual_rr:.2f}:1 below minimum {self.min_rr_ratio}:1 "
-                    f"(entry={entry_price}, sl={sl_price:.5f}, tp={tp2_price:.5f}, "
-                    f"source={source})"
-                ),
-            }
+        if tp2_price is not None:
+            tp_dist = (tp2_price - entry_price) if direction in ("buy", "long") else (entry_price - tp2_price)
+            actual_rr = tp_dist / sl_dist if sl_dist > 0 else 0.0
+            if eff_min_rr > 0 and actual_rr < eff_min_rr:
+                return {
+                    "approved": False,
+                    "reason":   (
+                        f"RR {actual_rr:.2f}:1 below strategy minimum {eff_min_rr:.2f}:1 "
+                        f"(entry={entry_price}, sl={sl_price:.5f}, tp={tp2_price:.5f}, "
+                        f"source={source})"
+                    ),
+                }
+        else:
+            actual_rr = 0.0
 
         lot_size        = self.size_position(current_equity, entry_price, sl_price)
         price_risk      = sl_dist
@@ -309,9 +365,9 @@ class RiskAgent:
             "direction":        direction,
             "entry":            round(entry_price, 5),
             "stop_loss":        round(sl_price, 5),
-            "take_profit_1":    round(tp1_price, 5),
-            "take_profit_2":    round(tp2_price, 5),
-            "take_profit":      round(tp2_price, 5),
+            "take_profit_1":    round(tp1_price, 5) if tp1_price is not None else None,
+            "take_profit_2":    round(tp2_price, 5) if tp2_price is not None else None,
+            "take_profit":      round(tp2_price, 5) if tp2_price is not None else None,
             "lot_size":         lot_size,
             "rr_ratio":         round(actual_rr, 2),
             "sl_distance_pct":  sl_distance_pct,
@@ -320,7 +376,7 @@ class RiskAgent:
             "atr_value":        atr,
             "sl_multiplier":    sl_mult,
             "confidence_pct":   confidence_pct,
-            "sl_source":        source,       # "structural" or "atr_formula" — for logs
+            "sl_source":        source,
         }
 
     # ─────────────────────────────────────────────────────────────────────────

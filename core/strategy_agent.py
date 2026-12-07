@@ -71,21 +71,26 @@ def _is_london_or_ny(ts) -> bool:
 
 def _find_swing_pivots(series: pd.Series, window: int = 5) -> list:
     """
-    NEW v9.1: Returns list of (index, value) for genuine swing highs or lows.
-    Used by RSI divergence to avoid comparing arbitrary midpoints.
-    Window=5 means price is the highest/lowest of the ±5 surrounding bars.
+    Causal swing pivot helper: a pivot at bar p is confirmed only after `window`
+    subsequent bars have closed (so bar p + window <= current bar).
     """
     if len(series) < window * 2 + 1:
         return []
-    
-    # Vectorized pivot detection
-    is_high = series == series.rolling(window=window*2+1, center=True).max()
-    is_low  = series == series.rolling(window=window*2+1, center=True).min()
-    
-    is_pivot = is_high | is_low
-    pivot_idx = np.where(is_pivot)[0]
-    
-    return [(i, float(series.iloc[i])) for i in pivot_idx if window <= i < len(series) - window]
+
+    win_len = window * 2 + 1
+    roll_max = series.rolling(window=win_len).max()
+    roll_min = series.rolling(window=win_len).min()
+    shifted = series.shift(window)
+    is_high = shifted == roll_max
+    is_low = shifted == roll_min
+
+    confirm_idx = np.where(is_high | is_low)[0]
+    out = []
+    for c_idx in confirm_idx:
+        p_idx = int(c_idx - window)
+        if p_idx >= window:
+            out.append((p_idx, float(series.iloc[p_idx])))
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -273,12 +278,13 @@ class StrategyAgent:
         for i in range(pivot_lookback, len(df) - pivot_lookback):
             window_high = df.iloc[i - pivot_lookback : i + pivot_lookback + 1]['high']
             window_low  = df.iloc[i - pivot_lookback : i + pivot_lookback + 1]['low']
+            confirm_candle = i + pivot_lookback  # causal: pivot i is unknown until i + pivot_lookback closes
 
             if df.iloc[i]['high'] == window_high.max():
-                pivot_highs.append({'candle': i, 'price': df.iloc[i]['high']})
+                pivot_highs.append({'pivot_candle': i, 'candle': confirm_candle, 'price': df.iloc[i]['high']})
 
             if df.iloc[i]['low'] == window_low.min():
-                pivot_lows.append({'candle': i, 'price': df.iloc[i]['low']})
+                pivot_lows.append({'pivot_candle': i, 'candle': confirm_candle, 'price': df.iloc[i]['low']})
 
         # Detect BOS (Break of Structure) and CHoCH (Change of Character)
         for j in range(1, len(pivot_highs)):
@@ -464,15 +470,18 @@ class StrategyAgent:
     # No changes.
 
     def _find_liquidity_pivots(self, df: pd.DataFrame, window: int = 5) -> dict:
-        pivot_high = df['high'] == df['high'].rolling(window=window * 2 + 1, center=True).max()
-        pivot_low  = df['low']  == df['low'].rolling(window=window * 2 + 1, center=True).min()
+        if len(df) < window * 2 + 1:
+            return {"recent_resistances": [], "recent_supports": []}
+        win_len = window * 2 + 1
+        high_confirm = df['high'].shift(window) == df['high'].rolling(window=win_len).max()
+        low_confirm  = df['low'].shift(window)  == df['low'].rolling(window=win_len).min()
 
-        highs = df.loc[pivot_high, 'high'].tail(5).tolist()
-        lows  = df.loc[pivot_low, 'low'].tail(5).tolist()
+        highs = df['high'].shift(window).loc[high_confirm].dropna().tail(5).tolist()
+        lows  = df['low'].shift(window).loc[low_confirm].dropna().tail(5).tolist()
 
         return {
-            "recent_resistances": [round(h, 5) for h in highs],
-            "recent_supports":    [round(l, 5) for l in lows],
+            "recent_resistances": [round(float(h), 5) for h in highs],
+            "recent_supports":    [round(float(l), 5) for l in lows],
         }
 
     # ── 9. CONFIDENCE SCORER ─────────────────────────────────────────────────

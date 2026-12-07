@@ -139,13 +139,15 @@ def get_strategy(strategy_id: str) -> dict:
     return {}
 
 
-def get_strategy_for_symbol(symbol: str, only_active: bool = False) -> dict:
-    """Infer strategy definition from a symbol (or broker alias).
+def get_strategies_for_symbol(symbol: str, only_active: bool = False) -> List[dict]:
+    """Return ALL strategies matching a symbol (or broker alias).
 
-    When only_active=True, only returns a strategy that is enabled AND live_ready.
+    When only_active=True, filters to strategies that are enabled AND live_ready.
+    Supports running 2+ independent strategies on the same symbol or account.
     """
     sym_u = str(symbol or "").upper()
     equiv = _SYMBOL_EQUIV.get(sym_u, {symbol, _CRYPTO_ALIASES.get(sym_u, symbol)})
+    matched: List[dict] = []
     for s in _ensure_store():
         if only_active:
             if not s.get("enabled", True):
@@ -154,8 +156,14 @@ def get_strategy_for_symbol(symbol: str, only_active: bool = False) -> dict:
                 continue
         ins = set(s.get("instruments") or [])
         if ins & equiv:
-            return dict(s)
-    return {}
+            matched.append(dict(s))
+    return matched
+
+
+def get_strategy_for_symbol(symbol: str, only_active: bool = False) -> dict:
+    """Infer primary strategy definition from a symbol (or broker alias)."""
+    matches = get_strategies_for_symbol(symbol, only_active=only_active)
+    return matches[0] if matches else {}
 
 
 def add_strategy(spec: dict) -> dict:

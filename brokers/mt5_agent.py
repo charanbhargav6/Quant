@@ -24,11 +24,41 @@ USAGE:
 
 import os
 import logging
+import re
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Optional, Dict, List
 
 logger = logging.getLogger("crave.mt5")
+
+CONFIRM_PHRASE = "I UNDERSTAND THE RISK"
+MAX_COMMENT = 26
+
+RETCODE_TEXT = {
+    10004: "Requote — price moved too quickly",
+    10006: "Request rejected by broker",
+    10007: "Request canceled by trader",
+    10008: "Order placed",
+    10009: "Request completed",
+    10010: "Only part of the request completed",
+    10011: "Request processing error",
+    10012: "Request canceled by timeout",
+    10013: "Invalid request parameters",
+    10014: "Invalid volume",
+    10015: "Invalid price",
+    10016: "Invalid stops (check broker stops_level / freeze_level)",
+    10017: "Trade is disabled",
+    10018: "Market is closed",
+    10019: "Insufficient money / margin",
+    10020: "Prices changed",
+    10021: "No quotes to process request",
+    10024: "Too frequent requests",
+    10027: "AutoTrading disabled by client terminal",
+    10028: "Request locked for processing",
+    10030: "Unsupported order filling mode",
+    10031: "No connection with trade server",
+}
 
 # ── Symbol Mapping ────────────────────────────────────────────────────────────
 # CRAVE uses yfinance-style tickers. MT5 uses broker-specific symbols.
@@ -67,12 +97,17 @@ class MT5Agent:
     """MetaTrader 5 broker agent for live/demo execution."""
 
     def __init__(self):
+        self._lock = threading.RLock()
         self._connected = False
         self._mt5 = None
-        self._login = int(os.environ.get("MT5_LOGIN", "0"))
+        self._login = int(os.environ.get("MT5_LOGIN", "0") or 0)
         self._password = self._decrypt_env_password(os.environ.get("MT5_PASSWORD", ""))
         self._server = os.environ.get("MT5_SERVER", "MetaQuotes-Demo")
         self._last_connect_attempt = 0.0  # cooldown to prevent blocking
+        self._account_mismatch = False
+        self._expected_login = 0
+        self._symbol_overrides: Dict[str, str] = {}
+        self._server_offset_s: int = 0
 
     @staticmethod
     def _decrypt_env_password(raw: str) -> str:
@@ -187,6 +222,8 @@ class MT5Agent:
                 use_login and use_password and          # we have credentials
                 gui_account != int(use_login)           # terminal has wrong/no account
             )
+            self._account_mismatch = False
+            self._expected_login = int(use_login) if use_login else 0
 
             if need_login:
                 logger.info(f"[MT5] GUI account ({gui_account}) differs from config ({use_login}) — attempting login...")
@@ -196,11 +233,17 @@ class MT5Agent:
                     server=str(use_server),
                 )
                 if not authorized:
-                    logger.warning(
-                        f"[MT5] login() failed for {use_login}: {mt5.last_error()}. "
-                        f"Falling back to GUI session account {gui_account}."
+                    err = mt5.last_error()
+                    logger.error(
+                        f"[MT5] login() failed for expected account {use_login}: {err}. "
+                        f"Refusing silent fallback to GUI session {gui_account}."
                     )
-                    # Don't shut down — fall through and use the GUI session if available
+                    self._account_mismatch = True
+                    try:
+                        mt5.shutdown()
+                    except Exception:
+                        pass
+                    return False
             elif gui_account:
                 logger.info(f"[MT5] Using active GUI session: account {gui_account} on {use_server}")
 
@@ -210,11 +253,22 @@ class MT5Agent:
                 mt5.shutdown()
                 return False
 
+            if self._expected_login and int(info.login) != self._expected_login:
+                logger.critical(
+                    f"[MT5] Account mismatch: expected {self._expected_login}, "
+                    f"terminal has {info.login} — blocking orders!"
+                )
+                self._account_mismatch = True
+                mt5.shutdown()
+                return False
+
             self._connected = True
+            self.auto_map_symbols()
+            self.refresh_server_offset(server=getattr(info, "server", use_server))
             logger.info(
                 f"[MT5] Connected ✅ | Account: {info.login} | "
                 f"Balance: ${info.balance:.2f} | Equity: ${info.equity:.2f} | "
-                f"Server: {info.server}"
+                f"Server: {info.server} | Offset: {self._server_offset_s:+d}s"
             )
             return True
 
@@ -259,12 +313,180 @@ class MT5Agent:
         return self.connect()
 
     # ─────────────────────────────────────────────────────────────────────────
-    # SYMBOL MANAGEMENT
+    # SYMBOL MANAGEMENT, CLOCK SYNC & SAFETY GATES
     # ─────────────────────────────────────────────────────────────────────────
 
     def _map_symbol(self, crave_symbol: str) -> str:
-        """Convert CRAVE symbol to MT5 symbol."""
-        return SYMBOL_MAP.get(crave_symbol, crave_symbol)
+        """Convert CRAVE symbol to broker's MT5 symbol (auto-mapped first)."""
+        if crave_symbol in self._symbol_overrides:
+            return self._symbol_overrides[crave_symbol]
+        mapped = SYMBOL_MAP.get(crave_symbol, crave_symbol)
+        if mapped in self._symbol_overrides:
+            return self._symbol_overrides[mapped]
+        return mapped
+
+    def auto_map_symbols(self) -> Dict[str, str]:
+        """Inspect available broker symbols and auto-map canonical instruments."""
+        if not self._mt5:
+            return {}
+        try:
+            all_syms = self._mt5.symbols_get()
+        except Exception:
+            all_syms = None
+        if not all_syms:
+            return {}
+
+        broker_names = [s.name for s in all_syms if getattr(s, "name", None)]
+        upper_lookup = {name.upper(): name for name in broker_names}
+
+        canon_candidates = {
+            "EURUSD=X": ["EURUSD"],
+            "GBPUSD=X": ["GBPUSD"],
+            "USDJPY=X": ["USDJPY"],
+            "AUDUSD=X": ["AUDUSD"],
+            "USDCAD=X": ["USDCAD"],
+            "USDCHF=X": ["USDCHF"],
+            "NZDUSD=X": ["NZDUSD"],
+            "EURJPY=X": ["EURJPY"],
+            "GBPJPY=X": ["GBPJPY"],
+            "XAUUSD=X": ["XAUUSD", "GOLD"],
+            "GC=F":     ["XAUUSD", "GOLD"],
+            "XAGUSD=X": ["XAGUSD", "SILVER"],
+            "SI=F":     ["XAGUSD", "SILVER"],
+            "BTCUSDT":  ["BTCUSD"],
+            "BTC-USD":  ["BTCUSD"],
+            "ETHUSDT":  ["ETHUSD"],
+            "ETH-USD":  ["ETHUSD"],
+            "SOLUSDT":  ["SOLUSD"],
+            "SOL-USD":  ["SOLUSD"],
+        }
+
+        mapped: Dict[str, str] = {}
+        for crave_sym, bases in canon_candidates.items():
+            matched = None
+            for base in bases:
+                if base in upper_lookup:
+                    matched = upper_lookup[base]
+                    break
+            if not matched:
+                for base in bases:
+                    for name in broker_names:
+                        nu = name.upper()
+                        if nu.startswith(base) and len(nu) <= len(base) + 6:
+                            matched = name
+                            break
+                    if matched:
+                        break
+            if matched:
+                self._symbol_overrides[crave_sym] = matched
+                for b in bases:
+                    self._symbol_overrides.setdefault(b, matched)
+                mapped[crave_sym] = matched
+        if mapped:
+            logger.debug(f"[MT5] Auto-mapped symbols: {mapped}")
+        return mapped
+
+    def refresh_server_offset(self, server: str = "") -> int:
+        """Estimate broker-server minus UTC offset (rounded to 15m) from live ticks."""
+        srv = str(server or self._server or "default")
+        try:
+            from core.database_manager import db
+            cached = db.kv_get(f"mt5_offset:{srv}")
+            if cached is not None:
+                self._server_offset_s = int(cached)
+        except Exception:
+            pass
+
+        if not self._mt5:
+            return self._server_offset_s
+
+        now_utc = time.time()
+        probe_list = list(dict.fromkeys([
+            self._map_symbol("EURUSD=X"),
+            self._map_symbol("XAUUSD=X"),
+            self._map_symbol("BTCUSDT"),
+            "EURUSD", "XAUUSD", "GOLD", "BTCUSD",
+        ]))
+        for sym in probe_list:
+            try:
+                tick = self._mt5.symbol_info_tick(sym)
+                t_sec = int(getattr(tick, "time", 0) or 0) if tick else 0
+                if t_sec <= 0:
+                    continue
+                if abs(now_utc - t_sec) > 86400 * 7:
+                    continue
+                diff = t_sec - now_utc
+                offset = int(round(diff / 900.0) * 900)
+                if -43200 <= offset <= 50400:
+                    self._server_offset_s = offset
+                    try:
+                        from core.database_manager import db
+                        db.kv_set(f"mt5_offset:{srv}", str(offset))
+                    except Exception:
+                        pass
+                    return offset
+            except Exception:
+                continue
+        return self._server_offset_s
+
+    def to_utc_ts(self, server_ts: int) -> int:
+        return int(server_ts) - int(self._server_offset_s or 0)
+
+    def unlock_live(self, phrase: str, account_login: Optional[str] = None) -> tuple[bool, str]:
+        """Explicitly unlock live trading for a real MT5 account via safety phrase."""
+        if str(phrase or "").strip() != CONFIRM_PHRASE:
+            return False, f"Confirmation phrase must equal exact '{CONFIRM_PHRASE}'"
+        login_id = str(account_login or self._expected_login or self._login or "")
+        if not login_id and self._mt5:
+            info = self._mt5.account_info()
+            login_id = str(getattr(info, "login", "") or "")
+        if not login_id:
+            return False, "No account login available to unlock"
+        from core.database_manager import db
+        db.unlock_live(login_id)
+        logger.warning(f"[MT5] LIVE TRADING UNLOCKED for account {login_id}")
+        return True, f"Live trading unlocked for account {login_id}"
+
+    def is_live_unlocked(self, account_login: Optional[str] = None) -> bool:
+        login_id = str(account_login or self._expected_login or self._login or "")
+        if not login_id and self._mt5:
+            info = self._mt5.account_info()
+            login_id = str(getattr(info, "login", "") or "")
+        if not login_id:
+            return False
+        from core.database_manager import db
+        return db.is_live_unlocked(login_id)
+
+    def copy_rates_closed(self, crave_symbol: str, timeframe: str = "15m", limit: int = 250):
+        """Fetch only closed OHLCV bars (start=1 excludes active forming bar) in UTC."""
+        import pandas as pd
+        with self._lock:
+            if not self.ensure_connected():
+                return None
+            mt5 = self._mt5
+            mt5_sym = self._map_symbol(crave_symbol)
+            if not self._ensure_symbol(mt5_sym):
+                return None
+            tf_map = {
+                "1m": mt5.TIMEFRAME_M1,
+                "5m": mt5.TIMEFRAME_M5,
+                "15m": mt5.TIMEFRAME_M15,
+                "30m": getattr(mt5, "TIMEFRAME_M30", mt5.TIMEFRAME_M15),
+                "1h": mt5.TIMEFRAME_H1,
+                "4h": mt5.TIMEFRAME_H4,
+                "1d": mt5.TIMEFRAME_D1,
+            }
+            tf = tf_map.get(str(timeframe).lower(), mt5.TIMEFRAME_H1)
+            rates = mt5.copy_rates_from_pos(mt5_sym, tf, 1, int(limit))
+            if rates is None or len(rates) == 0:
+                return None
+            df = pd.DataFrame(rates)
+            offset = int(self._server_offset_s or 0)
+            df["time"] = pd.to_datetime(df["time"].astype("int64") - offset, unit="s", utc=True)
+            vol_col = "tick_volume" if "tick_volume" in df.columns else ("real_volume" if "real_volume" in df.columns else "volume")
+            if vol_col != "volume":
+                df["volume"] = df[vol_col]
+            return df[["time", "open", "high", "low", "close", "volume"]].reset_index(drop=True)
 
     def _ensure_symbol(self, mt5_symbol: str) -> bool:
         """Make sure the symbol is visible in Market Watch."""
@@ -304,126 +526,257 @@ class MT5Agent:
     # ORDER EXECUTION
     # ─────────────────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _sanitize_comment(text: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9_|.\- ]", "", str(text or "CRAVE"))
+        return (cleaned or "CRAVE")[:MAX_COMMENT]
+
+    @staticmethod
+    def _filling_modes(sym_info, mt5) -> List[int]:
+        flags = int(getattr(sym_info, "filling_mode", 0) or 0)
+        modes: List[int] = []
+        if flags & 2:
+            modes.append(mt5.ORDER_FILLING_IOC)
+        if flags & 1:
+            modes.append(mt5.ORDER_FILLING_FOK)
+        if flags & 4:
+            modes.append(mt5.ORDER_FILLING_RETURN)
+        for m in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+            if m not in modes:
+                modes.append(m)
+        return modes
+
+    @staticmethod
+    def _validate_stops(sym_info, side: str, price: float,
+                        sl: Optional[float], tp: Optional[float]) -> Optional[str]:
+        point = float(getattr(sym_info, "point", 0.0) or 0.0)
+        stops_lvl = float(getattr(sym_info, "trade_stops_level", 0) or 0)
+        freeze_lvl = float(getattr(sym_info, "trade_freeze_level", 0) or 0)
+        min_dist = max(stops_lvl, freeze_lvl) * point
+
+        is_buy = side in ("buy", "long")
+        if sl and sl > 0:
+            if is_buy and sl >= price:
+                return f"Invalid BUY SL {sl} >= price {price}"
+            if (not is_buy) and sl <= price:
+                return f"Invalid SELL SL {sl} <= price {price}"
+            if min_dist > 0 and abs(price - sl) < min_dist:
+                return f"SL distance {abs(price - sl):.5f} below broker min {min_dist:.5f}"
+        if tp and tp > 0:
+            if is_buy and tp <= price:
+                return f"Invalid BUY TP {tp} <= price {price}"
+            if (not is_buy) and tp >= price:
+                return f"Invalid SELL TP {tp} >= price {price}"
+            if min_dist > 0 and abs(tp - price) < min_dist:
+                return f"TP distance {abs(tp - price):.5f} below broker min {min_dist:.5f}"
+        return None
+
     def place_order(self, crave_symbol: str, direction: str,
-                    lot_size: float, sl: float, tp: float,
-                    comment: str = "CRAVE") -> Dict:
+                    lot_size: float, sl: float, tp: float = 0.0,
+                    comment: str = "CRAVE", signal_id: Optional[str] = None,
+                    order_type_name: str = "market",
+                    limit_price: Optional[float] = None) -> Dict:
         """
-        Place a market order with SL and TP.
-
-        Args:
-            crave_symbol: CRAVE-format symbol (e.g. "EURUSD=X")
-            direction: "buy" or "sell"
-            lot_size: Volume in lots
-            sl: Stop loss price
-            tp: Take profit price (use TP2 / final target)
-            comment: Order comment
-
-        Returns:
-            {"status": "filled"/"failed", "ticket": int, ...}
+        Place a market or pending order with pre-flight safety, live lock, and DB idempotency.
         """
-        if not self.ensure_connected():
-            return {"status": "failed", "reason": "MT5 not connected"}
+        with self._lock:
+            if self._account_mismatch:
+                return {"status": "failed", "reason": "Account mismatch detected — trading blocked"}
+            if not self.ensure_connected():
+                return {"status": "failed", "reason": "MT5 not connected"}
 
-        mt5_sym = self._map_symbol(crave_symbol)
-        if not self._ensure_symbol(mt5_sym):
-            return {"status": "failed", "reason": f"Symbol {mt5_sym} not available"}
+            mt5 = self._mt5
+            term_info = mt5.terminal_info() if hasattr(mt5, "terminal_info") else None
+            if term_info is not None and not getattr(term_info, "trade_allowed", True):
+                return {"status": "failed", "reason": "AutoTrading disabled in MT5 terminal"}
 
-        mt5 = self._mt5
-        sym_info = mt5.symbol_info(mt5_sym)
-        if sym_info is None:
-            return {"status": "failed", "reason": f"Cannot get info for {mt5_sym}"}
+            acc_info = mt5.account_info()
+            if acc_info is None:
+                return {"status": "failed", "reason": "Cannot read MT5 account_info"}
+            if self._expected_login and int(acc_info.login) != self._expected_login:
+                self._account_mismatch = True
+                return {"status": "failed", "reason": f"Wrong MT5 account active ({acc_info.login} != {self._expected_login})"}
+            if not getattr(acc_info, "trade_allowed", True):
+                return {"status": "failed", "reason": "Trading disabled on MT5 account"}
 
-        # Normalize lot size to broker constraints
-        lot_size = self._normalize_lot(lot_size, sym_info)
-        if lot_size <= 0:
-            return {"status": "failed", "reason": f"Lot size too small after normalization"}
+            # Real / Live account gate (trade_mode == 0 is DEMO in MT5)
+            trade_mode = int(getattr(acc_info, "trade_mode", 0) or 0)
+            if trade_mode != 0 and not self.is_live_unlocked(str(acc_info.login)):
+                return {
+                    "status": "failed",
+                    "reason": f"Real account {acc_info.login} is locked — call unlock_live('{CONFIRM_PHRASE}') first",
+                }
 
-        # Get current price
-        tick = mt5.symbol_info_tick(mt5_sym)
-        if tick is None:
-            return {"status": "failed", "reason": "Cannot get tick data"}
+            mt5_sym = self._map_symbol(crave_symbol)
+            if not self._ensure_symbol(mt5_sym):
+                return {"status": "failed", "reason": f"Symbol {mt5_sym} not available"}
 
-        if direction in ("buy", "long"):
-            order_type = mt5.ORDER_TYPE_BUY
-            price = tick.ask
-        elif direction in ("sell", "short"):
-            order_type = mt5.ORDER_TYPE_SELL
-            price = tick.bid
-        else:
-            return {"status": "failed", "reason": f"Invalid direction: {direction}"}
+            sym_info = mt5.symbol_info(mt5_sym)
+            if sym_info is None:
+                return {"status": "failed", "reason": f"Cannot get info for {mt5_sym}"}
 
-        # Round SL/TP to symbol's digit precision
-        digits = sym_info.digits
-        sl = round(sl, digits)
-        tp = round(tp, digits)
-        price = round(price, digits)
+            # Normalize lot size (floors < lot_min to 0.0 -> refuse risk bloat)
+            lot_size = self._normalize_lot(lot_size, sym_info)
+            if lot_size <= 0:
+                return {"status": "failed", "reason": "Lot size below broker minimum (risk protection rejected)"}
 
-        request = {
-            "action":    mt5.TRADE_ACTION_DEAL,
-            "symbol":    mt5_sym,
-            "volume":    lot_size,
-            "type":      order_type,
-            "price":     price,
-            "sl":        sl,
-            "tp":        tp,
-            "deviation": 20,  # max slippage in points
-            "magic":     999000,   # CRAVE magic — must match quant_server.py classifier
-            "comment":   comment,
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
-        }
+            tick = mt5.symbol_info_tick(mt5_sym)
+            if tick is None:
+                return {"status": "failed", "reason": "Cannot get tick data"}
 
-        logger.info(
-            f"[MT5] Sending order: {direction.upper()} {lot_size} {mt5_sym} "
-            f"@ {price} SL={sl} TP={tp}"
-        )
+            side = str(direction or "").lower()
+            if side not in ("buy", "long", "sell", "short"):
+                return {"status": "failed", "reason": f"Invalid direction: {direction}"}
+            is_buy = side in ("buy", "long")
 
-        result = mt5.order_send(request)
-        if result is None:
-            return {"status": "failed", "reason": f"order_send returned None: {mt5.last_error()}"}
+            digits = int(getattr(sym_info, "digits", 5) or 5)
+            otype_norm = str(order_type_name or "market").lower()
+            action = mt5.TRADE_ACTION_DEAL
+            if otype_norm == "limit" and limit_price and limit_price > 0:
+                action = getattr(mt5, "TRADE_ACTION_PENDING", mt5.TRADE_ACTION_DEAL)
+                order_type = getattr(mt5, "ORDER_TYPE_BUY_LIMIT" if is_buy else "ORDER_TYPE_SELL_LIMIT",
+                                     mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL)
+                price = float(limit_price)
+            elif otype_norm == "stop" and limit_price and limit_price > 0:
+                action = getattr(mt5, "TRADE_ACTION_PENDING", mt5.TRADE_ACTION_DEAL)
+                order_type = getattr(mt5, "ORDER_TYPE_BUY_STOP" if is_buy else "ORDER_TYPE_SELL_STOP",
+                                     mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL)
+                price = float(limit_price)
+            else:
+                order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
+                price = float(tick.ask if is_buy else tick.bid)
 
-        if result.retcode != mt5.TRADE_RETCODE_DONE:
-            # Try ORDER_FILLING_FOK as fallback
-            request["type_filling"] = mt5.ORDER_FILLING_FOK
-            result = mt5.order_send(request)
+            sl_val = round(float(sl), digits) if sl and sl > 0 else 0.0
+            tp_val = round(float(tp), digits) if tp and tp > 0 else 0.0
+            price = round(float(price), digits)
 
-            if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
-                reason = result.comment if result else "Unknown"
-                logger.error(f"[MT5] Order failed: retcode={result.retcode if result else '?'} {reason}")
-                return {"status": "failed", "reason": reason, "retcode": result.retcode if result else -1}
+            stop_err = self._validate_stops(sym_info, side, price, sl_val, tp_val)
+            if stop_err:
+                return {"status": "failed", "reason": stop_err}
 
-        logger.info(
-            f"[MT5] Order FILLED ✅ | Ticket: {result.order} | "
-            f"Price: {result.price} | Volume: {result.volume}"
-        )
+            # Persistent DB idempotency claim when signal_id is provided
+            if signal_id:
+                from core.database_manager import db
+                if not db.claim_signal(signal_id, str(acc_info.login)):
+                    logger.warning(f"[MT5] Duplicate signal_id {signal_id} blocked by DB idempotency lock")
+                    return {"status": "rejected", "reason": f"Duplicate signal_id {signal_id}"}
 
-        return {
-            "status":     "filled",
-            "ticket":     result.order,
-            "fill_price": result.price,
-            "volume":     result.volume,
-            "symbol":     mt5_sym,
-            "direction":  direction,
-            "sl":         sl,
-            "tp":         tp,
-        }
+            modes = self._filling_modes(sym_info, mt5)
+            req_comment = self._sanitize_comment(comment)
+            request = {
+                "action":       action,
+                "symbol":       mt5_sym,
+                "volume":       lot_size,
+                "type":         order_type,
+                "price":        price,
+                "sl":           sl_val,
+                "tp":           tp_val,
+                "deviation":    20,
+                "magic":        999000,   # CRAVE magic — must match quant_server.py classifier
+                "comment":      req_comment,
+                "type_time":    mt5.ORDER_TIME_GTC,
+                "type_filling": modes[0],
+            }
+
+            # Pre-flight validation via order_check across valid filling modes
+            if hasattr(mt5, "order_check"):
+                checked_ok = False
+                check_err = "order_check failed"
+                for m in modes:
+                    request["type_filling"] = m
+                    chk = mt5.order_check(request)
+                    if chk is None:
+                        check_err = f"order_check returned None: {mt5.last_error()}"
+                        continue
+                    rc = int(getattr(chk, "retcode", -1))
+                    if rc in (0, 10008, 10009):
+                        checked_ok = True
+                        break
+                    check_err = f"order_check retcode={rc} ({RETCODE_TEXT.get(rc, getattr(chk, 'comment', ''))})"
+                    if rc != 10030:
+                        break
+                if not checked_ok:
+                    if signal_id:
+                        from core.database_manager import db
+                        db.finish_signal(signal_id, "rejected", 0, check_err)
+                    return {"status": "failed", "reason": check_err}
+
+            logger.info(
+                f"[MT5] Sending order: {side.upper()} {lot_size} {mt5_sym} "
+                f"@ {price} SL={sl_val} TP={tp_val}"
+            )
+
+            result = None
+            last_reason = "Unknown"
+            last_retcode = -1
+            for attempt in range(3):
+                for m in modes:
+                    request["type_filling"] = m
+                    result = mt5.order_send(request)
+                    if result is None:
+                        last_reason = f"order_send returned None: {mt5.last_error()}"
+                        last_retcode = -1
+                        break
+                    last_retcode = int(getattr(result, "retcode", -1))
+                    if last_retcode in (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_PLACED", 10008), 10008, 10009):
+                        break
+                    last_reason = RETCODE_TEXT.get(last_retcode, getattr(result, "comment", "Unknown"))
+                    if last_retcode != 10030:
+                        break
+                if result is not None and last_retcode in (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_PLACED", 10008), 10008, 10009):
+                    break
+                if last_retcode in (10004, 10020) and action == mt5.TRADE_ACTION_DEAL and attempt < 2:
+                    tick2 = mt5.symbol_info_tick(mt5_sym)
+                    if tick2:
+                        request["price"] = round(float(tick2.ask if is_buy else tick2.bid), digits)
+                        continue
+                break
+
+            if result is None or last_retcode not in (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_PLACED", 10008), 10008, 10009):
+                logger.error(f"[MT5] Order failed: retcode={last_retcode} {last_reason}")
+                if signal_id:
+                    from core.database_manager import db
+                    db.finish_signal(signal_id, "failed", 0, last_reason)
+                return {"status": "failed", "reason": last_reason, "retcode": last_retcode}
+
+            ticket = int(getattr(result, "order", 0) or 0)
+            fill_px = float(getattr(result, "price", 0.0) or price)
+            fill_vol = float(getattr(result, "volume", 0.0) or lot_size)
+            if signal_id:
+                from core.database_manager import db
+                db.finish_signal(signal_id, "filled", ticket, "OK")
+
+            logger.info(
+                f"[MT5] Order FILLED ✅ | Ticket: {ticket} | "
+                f"Price: {fill_px} | Volume: {fill_vol}"
+            )
+            return {
+                "status":     "filled",
+                "ticket":     ticket,
+                "fill_price": fill_px,
+                "volume":     fill_vol,
+                "symbol":     mt5_sym,
+                "direction":  direction,
+                "sl":         sl_val,
+                "tp":         tp_val,
+            }
 
     def _normalize_lot(self, lot_size: float, sym_info) -> float:
-        """Round lot size to broker's lot_step and clamp to min/max."""
-        lot_min  = sym_info.volume_min
-        lot_max  = sym_info.volume_max
-        lot_step = sym_info.volume_step
+        """Floor lot size to broker's lot_step; return 0.0 if below volume_min (never round UP)."""
+        lot_min  = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
+        lot_max  = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
+        lot_step = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
 
-        if lot_size < lot_min:
-            lot_size = lot_min
-        elif lot_size > lot_max:
-            lot_size = lot_max
-
-        # Round to nearest lot_step
+        if lot_size is None or lot_size <= 0 or lot_size < lot_min:
+            return 0.0
+        lot = min(float(lot_size), lot_max)
         if lot_step > 0:
-            lot_size = round(round(lot_size / lot_step) * lot_step, 8)
-
-        return lot_size
+            import math
+            steps = math.floor((lot + 1e-12) / lot_step)
+            lot = round(steps * lot_step, 8)
+        if lot < lot_min:
+            return 0.0
+        return lot
 
     # ─────────────────────────────────────────────────────────────────────────
     # POSITION MANAGEMENT
@@ -561,7 +914,7 @@ class MT5Agent:
                 "current_tp":  pos.tp,
                 "profit":      pos.profit,
                 "swap":        pos.swap,
-                "open_time":   datetime.fromtimestamp(pos.time, tz=timezone.utc).isoformat(),
+                "open_time":   datetime.fromtimestamp(self.to_utc_ts(pos.time), tz=timezone.utc).isoformat(),
                 "magic":       pos.magic,
                 "comment":     pos.comment,
             })
@@ -615,6 +968,8 @@ class MT5Agent:
             entry_price     = in_deal.price   if in_deal else 0.0
             opening_magic   = in_deal.magic   if in_deal else d.magic
 
+            fee_val = float(getattr(d, "fee", 0.0) or 0.0)
+            net_profit = round(float(d.profit) + float(d.commission) + float(d.swap) + fee_val, 4)
             result.append({
                 "ticket":           d.ticket,
                 "position_id":      d.position_id,
@@ -626,10 +981,11 @@ class MT5Agent:
                 "exit_price":       d.price,
                 "profit":           d.profit,
                 "commission":       d.commission,
-                "fee":              d.fee,
+                "fee":              fee_val,
                 "swap":             d.swap,
-                "open_time":        datetime.fromtimestamp(in_deal.time, tz=timezone.utc).isoformat() if in_deal else "",
-                "close_time":       datetime.fromtimestamp(d.time, tz=timezone.utc).isoformat(),
+                "net_profit":       net_profit,
+                "open_time":        datetime.fromtimestamp(self.to_utc_ts(in_deal.time), tz=timezone.utc).isoformat() if in_deal else "",
+                "close_time":       datetime.fromtimestamp(self.to_utc_ts(d.time), tz=timezone.utc).isoformat(),
                 "magic":            opening_magic or d.magic,
                 # opening_comment = strategy label set at order placement
                 # close_comment   = MT5 auto text ("[tp 1.09381]", "[sl 61112.59]", "CRAVE close", etc.)
@@ -664,42 +1020,54 @@ class MT5Agent:
         }
 
     def calculate_lot_size(self, crave_symbol: str, equity: float,
-                           risk_pct: float, entry: float, sl: float) -> float:
+                           risk_pct: float, entry: float, sl: float,
+                           max_minlot_risk_mult: float = 1.5) -> float:
         """
         Calculate position size in lots based on risk percentage.
-
-        risk_pct: e.g. 1.0 for 1% risk
+        Returns 0.0 (reject) if symbol info is missing, SL distance <= 0,
+        or even broker volume_min exceeds max_minlot_risk_mult * risk_amount.
         """
         if not self.ensure_connected():
-            return 0.01  # minimum fallback
+            return 0.0
 
         mt5_sym = self._map_symbol(crave_symbol)
         sym_info = self._mt5.symbol_info(mt5_sym)
         if sym_info is None:
-            return 0.01
+            return 0.0
 
-        risk_amount = equity * (risk_pct / 100.0)
-        sl_distance = abs(entry - sl)
+        risk_amount = float(equity) * (float(risk_pct) / 100.0)
+        sl_distance = abs(float(entry) - float(sl))
 
-        if sl_distance <= 0:
-            return sym_info.volume_min
+        if risk_amount <= 0 or sl_distance <= 0:
+            return 0.0
 
-        # Calculate lots: risk_amount / (sl_distance_points * tick_value)
-        # For forex: tick_value is per standard lot per pip
-        tick_value = sym_info.trade_tick_value
-        tick_size = sym_info.trade_tick_size
+        tick_value = float(getattr(sym_info, "trade_tick_value", 0.0) or 0.0)
+        tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
 
         if tick_value <= 0 or tick_size <= 0:
-            return sym_info.volume_min
+            return 0.0
 
         sl_ticks = sl_distance / tick_size
         risk_per_lot = sl_ticks * tick_value
-
         if risk_per_lot <= 0:
-            return sym_info.volume_min
+            return 0.0
 
-        lot_size = risk_amount / risk_per_lot
-        return self._normalize_lot(lot_size, sym_info)
+        raw_lot = risk_amount / risk_per_lot
+        lot_size = self._normalize_lot(raw_lot, sym_info)
+        if lot_size <= 0:
+            logger.info(
+                f"[MT5] {mt5_sym}: raw lot {raw_lot:.4f} < volume_min {getattr(sym_info, 'volume_min', 0.01)} "
+                f"(actual risk would exceed {risk_pct:.2f}% budget) — rejecting trade"
+            )
+            return 0.0
+        actual_risk = lot_size * risk_per_lot
+        if actual_risk > risk_amount * max_minlot_risk_mult:
+            logger.warning(
+                f"[MT5] {mt5_sym}: normalized lot {lot_size} risks ${actual_risk:.2f} "
+                f"> {max_minlot_risk_mult}x budget ${risk_amount:.2f} — rejecting"
+            )
+            return 0.0
+        return lot_size
 
 
 # ── Singleton ─────────────────────────────────────────────────────────────────

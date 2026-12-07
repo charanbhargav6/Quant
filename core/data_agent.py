@@ -306,6 +306,14 @@ class DataAgent:
 
             # ── MT5 ──
             elif exchange == "mt5":
+                try:
+                    from brokers.mt5_agent import get_mt5
+                    df = get_mt5().copy_rates_closed(symbol, timeframe, limit=limit)
+                    if df is not None and not df.empty:
+                        return df
+                except Exception as mt5_err:
+                    logger.debug(f"[DataAgent] MT5Agent closed-bar fetch fallback: {mt5_err}")
+
                 import MetaTrader5 as mt5
                 if not mt5.initialize():
                     logger.error("[DataAgent] MT5 not running.")
@@ -313,11 +321,12 @@ class DataAgent:
 
                 tf_map = {
                     "1m":  mt5.TIMEFRAME_M1,  "5m":  mt5.TIMEFRAME_M5,
-                    "15m": mt5.TIMEFRAME_M15, "1h":  mt5.TIMEFRAME_H1,
-                    "4h":  mt5.TIMEFRAME_H4,  "1d":  mt5.TIMEFRAME_D1,
+                    "15m": mt5.TIMEFRAME_M15, "30m": getattr(mt5, "TIMEFRAME_M30", mt5.TIMEFRAME_M15),
+                    "1h":  mt5.TIMEFRAME_H1,  "4h":  mt5.TIMEFRAME_H4,
+                    "1d":  mt5.TIMEFRAME_D1,
                 }
-                tf    = tf_map.get(timeframe, mt5.TIMEFRAME_H1)
-                rates = mt5.copy_rates_from_pos(symbol, tf, 0, limit)
+                tf    = tf_map.get(str(timeframe).lower(), mt5.TIMEFRAME_H1)
+                rates = mt5.copy_rates_from_pos(symbol, tf, 1, limit)  # start=1 excludes active forming bar
                 if rates is None or len(rates) == 0:
                     return None
 

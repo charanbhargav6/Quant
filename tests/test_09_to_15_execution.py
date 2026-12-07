@@ -31,10 +31,11 @@ class TestExecutionArchitecture:
             "stop_loss": 1990, "take_profit_1": 2010, "take_profit_2": 2020,
             "signal_id": "TEST_09", "approved": True, "lot_size": 1.0, "entry": 2000,
         }
-        with patch("MetaTrader5.order_send") as mock_send, \
-             patch("MetaTrader5.initialize", return_value=True), \
-             patch("MetaTrader5.symbol_info_tick", return_value=MagicMock(ask=2000, bid=1999)):
-            mock_send.return_value = MagicMock(retcode=10009, price=2000, ticket=123, comment="")
+        mock_mt5 = MagicMock(TRADE_ACTION_DEAL=1, ORDER_TYPE_BUY=0, ORDER_TYPE_SELL=1, ORDER_TIME_GTC=0, ORDER_FILLING_IOC=1, TRADE_RETCODE_DONE=10009)
+        mock_mt5.initialize.return_value = True
+        mock_mt5.symbol_info_tick.return_value = MagicMock(ask=2000, bid=1999)
+        mock_mt5.order_send.return_value = MagicMock(retcode=10009, price=2000, ticket=123, comment="")
+        with patch.dict(sys.modules, {"MetaTrader5": mock_mt5}):
             res = self.agent.execute_trade(signal, 2000, exchange="mt5")
             assert res is not None
             assert res.get("status") in ["filled", "failed", "rejected", "cancelled"]
@@ -46,13 +47,14 @@ class TestExecutionArchitecture:
             "stop_loss": 61000, "take_profit_1": 59000, "take_profit_2": 58000,
             "signal_id": "TEST_10", "approved": True, "lot_size": 1.0, "entry": 60000,
         }
-        with patch("MetaTrader5.order_send") as mock_send, \
-             patch("MetaTrader5.initialize", return_value=True), \
-             patch("MetaTrader5.symbol_info_tick", return_value=MagicMock(ask=60000, bid=59999)):
-            mock_send.return_value = MagicMock(retcode=10009, price=60000, ticket=124, comment="")
+        mock_mt5 = MagicMock(TRADE_ACTION_DEAL=1, ORDER_TYPE_BUY=0, ORDER_TYPE_SELL=1, ORDER_TIME_GTC=0, ORDER_FILLING_IOC=1, TRADE_RETCODE_DONE=10009)
+        mock_mt5.initialize.return_value = True
+        mock_mt5.symbol_info_tick.return_value = MagicMock(ask=60000, bid=59999)
+        mock_mt5.order_send.return_value = MagicMock(retcode=10009, price=60000, ticket=124, comment="")
+        with patch.dict(sys.modules, {"MetaTrader5": mock_mt5}):
             res1 = self.agent.execute_trade(signal, 60000, exchange="mt5")
             self.agent.execute_trade(signal, 60000, exchange="mt5")
-            assert mock_send.call_count == 1
+            assert mock_mt5.order_send.call_count == 1
             assert res1.get("status") == "filled"
 
     def test_11_partial_fill(self):
@@ -77,10 +79,11 @@ class TestExecutionArchitecture:
             "stop_loss": 1.09, "take_profit_1": 1.11, "take_profit_2": 1.12,
             "signal_id": "TEST_12", "approved": True, "lot_size": 1.0, "entry": 1.10,
         }
-        with patch("MetaTrader5.order_send") as mock_send, \
-             patch("MetaTrader5.initialize", return_value=True), \
-             patch("MetaTrader5.symbol_info_tick", return_value=MagicMock(ask=1.10, bid=1.09)):
-            mock_send.side_effect = ConnectionError("Broker timeout")
+        mock_mt5 = MagicMock(TRADE_ACTION_DEAL=1, ORDER_TYPE_BUY=0, ORDER_TYPE_SELL=1, ORDER_TIME_GTC=0, ORDER_FILLING_IOC=1, TRADE_RETCODE_DONE=10009)
+        mock_mt5.initialize.return_value = True
+        mock_mt5.symbol_info_tick.return_value = MagicMock(ask=1.10, bid=1.09)
+        mock_mt5.order_send.side_effect = ConnectionError("Broker timeout")
+        with patch.dict(sys.modules, {"MetaTrader5": mock_mt5}):
             try:
                 res = self.agent.execute_trade(signal, 1.10, exchange="mt5")
                 assert res.get("status") == "failed"

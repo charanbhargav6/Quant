@@ -422,11 +422,27 @@
         <div class="bt-note">${esc(cap.sizing_note)}</div>
       </div>` : '';
 
+      const councilCard = (j.council && (j.council.summary || (j.council.suggestions && j.council.suggestions.length))) ? `<div class="bt-card" style="margin-top:14px">
+        <div class="bt-card-head">
+          <span class="bt-card-title">AI Council Verdict &amp; Suggestions</span>
+          <span class="bt-pill ${j.council.status === 'received' ? 'pass' : 'inconclusive'}">${esc(j.council.status || 'reviewed')}</span>
+        </div>
+        ${j.council.summary ? `<div class="bt-note" style="margin-bottom:10px">${esc(j.council.summary)}</div>` : ''}
+        ${(j.council.suggestions && j.council.suggestions.length) ? `
+          <div class="bt-scroll"><table class="bt-t"><thead><tr><th>Parameter</th><th>Suggested Value</th><th>Rationale</th></tr></thead><tbody>
+            ${j.council.suggestions.map(s => `<tr><td><code>${esc(s.param)}</code></td><td><b>${esc(s.value)}</b></td><td>${esc(s.rationale || '')}</td></tr>`).join('')}
+          </tbody></table></div>
+          <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="button" class="bt-btn" id="bt-accept-council">✨ Accept Suggestions → Clone Child &amp; Backtest</button>
+            <span class="bt-note">Creates a new unapproved child version without touching the original strategy.</span>
+          </div>` : ''}
+      </div>` : '';
+
       return `<div class="bt-tiles">${tiles}</div>
         <div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Equity Curve</span></div>
           <div class="bt-chart">${equitySVG((rep && rep.equity_curve && rep.equity_curve.length > 1) ? rep.equity_curve : (live.equity || m.equity))}</div>
         </div>
-        ${sideTbl}${capCard}`;
+        ${councilCard}${sideTbl}${capCard}`;
     }
 
     if (tab === 'is_oos') {
@@ -545,6 +561,7 @@
     wrap.querySelectorAll('.bt-tab').forEach(b => b.onclick = () => { st.tab = b.dataset.tab; renderDetailPage(); });
     const cBtn = wrap.querySelector('#bt-cancel'); if (cBtn) cBtn.onclick = cancel;
     const pBtn = wrap.querySelector('#bt-promote'); if (pBtn) pBtn.onclick = promoteSymbol;
+    const aBtn = wrap.querySelector('#bt-accept-council'); if (aBtn) aBtn.onclick = acceptCouncilSuggestions;
     const dBtn = wrap.querySelector('#bt-delete-detail'); if (dBtn) dBtn.onclick = () => deleteJob(j.job_id, true);
   }
 
@@ -740,12 +757,29 @@
       render();
     }
   }
+  async function acceptCouncilSuggestions() {
+    if (!st.job) return;
+    try {
+      const r = await api('/api/backtests/' + encodeURIComponent(st.job.job_id) + '/accept_suggestion', { method: 'POST', body: '{}' });
+      st.err = null;
+      if (r.job_id) {
+        alert(`Created child strategy "${r.child_strategy.name}" and queued comparison backtest ${r.job_id}.`);
+        await loadHistory();
+        await open(r.job_id);
+      } else {
+        alert(`Created child strategy "${r.child_strategy.name}".`);
+      }
+    } catch (e) { st.err = 'Accept suggestion failed: ' + e.message; render(); }
+  }
   async function promoteSymbol() {
     if (!st.job) return;
     try {
-      const r = await api('/api/backtests/' + encodeURIComponent(st.job.job_id) + '/promote_symbol', { method: 'POST' });
+      const r = await api('/api/backtests/' + encodeURIComponent(st.job.job_id) + '/promote_symbol', {
+        method: 'POST',
+        body: JSON.stringify({ approve_live: true }),
+      });
       st.err = null;
-      alert(r.note || (r.already_present ? 'Symbol already in strategy instruments.' : 'Promotion suggestion saved.'));
+      alert(r.note || (r.already_present ? 'Symbol already in strategy instruments.' : 'Promoted to Live Ready.'));
       render();
     } catch (e) { st.err = 'Promote failed: ' + e.message; render(); }
   }

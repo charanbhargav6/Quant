@@ -351,22 +351,45 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         sym = j.get("symbol", "")
         ref = j.get("strategy_ref", "")
         if not sym or not ref: return jsonify({"error": "missing symbol or strategy_ref"}), 400
-        from core.strategy_registry import get_strategy
+        from core.strategy_registry import get_strategy, list_strategies, update_strategy
         s = get_strategy(ref)
-        if not s: return jsonify({"error": f"Strategy {ref} not found in registry"}), 404
-        already = sym in (s.get("instruments") or [])
-        if already: return jsonify({"ok": True, "already_present": True, "instruments": s.get("instruments")}), 200
-        # Persist suggestion to candidates file (safe, non-destructive — human reviews)
+        if not s:
+            for item in list_strategies():
+                if item.get("adapter") == ref or f"custom:{item.get('id')}" == ref:
+                    s = item
+                    break
+        if not s:
+            return jsonify({"error": f"Strategy {ref} not found in registry"}), 404
+        sid = s["id"]
+        ins = list(s.get("instruments") or [])
+        already = sym in ins
+        if not already:
+            ins.append(sym)
+            update_strategy(sid, instruments=ins)
+        body = request.get_json(silent=True) or {}
+        approve_live = bool(body.get("approve_live", True))
+        if approve_live:
+            import datetime as _dt
+            update_strategy(
+                sid,
+                live_ready=True,
+                enabled=True,
+                status="live_ready",
+                promoted_job_id=job_id,
+                promoted_at=_dt.datetime.utcnow().isoformat(),
+            )
         note_path = S.ROOT / "State" / "promotion_suggestions.json"
         try:
             notes = json.loads(note_path.read_text(encoding="utf-8")) if note_path.exists() else []
         except Exception:
             notes = []
         import datetime as _dt
-        notes.append({"job_id": job_id, "strategy_ref": ref, "symbol": sym,
-                      "verdict": "ROBUST", "suggested_at": _dt.datetime.utcnow().isoformat()})
+        notes.append({"job_id": job_id, "strategy_ref": ref, "strategy_id": sid, "symbol": sym,
+                      "verdict": "ROBUST", "live_ready": approve_live, "suggested_at": _dt.datetime.utcnow().isoformat()})
         tmp = note_path.with_suffix(".tmp"); tmp.write_text(json.dumps(notes, indent=2), encoding="utf-8"); tmp.replace(note_path)
-        return jsonify({"ok": True, "already_present": False, "note": f"Promotion suggestion recorded. Set live_ready=True in strategy_registry.py to activate {sym} for {ref}.", "instruments": s.get("instruments")}), 200
+        msg = (f"Strategy '{s.get('name', sid)}' promoted to LIVE READY for {sym}." if approve_live
+               else f"Symbol {sym} added to {sid} (paper only until promoted).")
+        return jsonify({"ok": True, "already_present": already, "live_ready": approve_live, "note": msg, "instruments": ins}), 200
 
     @app.route("/api/backtests/mt5_trigger", methods=["POST"])
     def bt_mt5_trigger():

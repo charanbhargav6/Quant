@@ -144,8 +144,14 @@ class DynamicTPEngine:
             current_r = (entry - live_price) / sl_distance
 
         # ── 1. Partial booking check ──────────────────────────────────────
+        # Respect strategy-declared PARTIAL_STAGES ([] disables partials completely)
         self._check_partial_booking(pos, current_r, live_price,
                                      entry, sl_distance, trade_id)
+
+        # If this strategy manages its own TP/exits (manage_dynamic_tp=False),
+        # do NOT override its rules with generic CHoCH / VP / breakeven ladder logic.
+        if pos.get("manage_dynamic_tp") is False:
+            return
 
         # ── 2. Exit override checks ───────────────────────────────────────
         should_exit, exit_reason = self._check_exit_overrides(
@@ -187,11 +193,27 @@ class DynamicTPEngine:
         from core.position_tracker import positions
         from config.config import PARTIAL_BOOKING
 
+        sched = pos.get("partial_stages")
+        if sched is not None:
+            if not sched:
+                return  # Strategy explicitly disabled partial closes (PARTIAL_STAGES = [])
+            effective_sched = []
+            for s in sched:
+                if isinstance(s, dict):
+                    effective_sched.append(s)
+                else:
+                    # Tuple (r_level, frac_0_1, sl_move_r_float_or_None)
+                    r_lvl, pct_frac, sl_r = float(s[0]), float(s[1]), s[2]
+                    sl_txt = "none" if sl_r is None else ("breakeven" if abs(float(sl_r)) < 1e-9 else f"{float(sl_r):+g}R")
+                    effective_sched.append({"r_level": r_lvl, "close_pct": pct_frac * 100.0, "sl_move_to": sl_txt})
+        else:
+            effective_sched = PARTIAL_BOOKING
+
         remaining = pos.get("remaining_pct", 100)
         bookings  = pos.get("bookings", [])
         booked_r_levels = {b.get("r_level") for b in bookings}
 
-        for level in PARTIAL_BOOKING:
+        for level in effective_sched:
             r_target  = level["r_level"]
             close_pct = level["close_pct"]
             sl_move   = level["sl_move_to"]
@@ -241,6 +263,9 @@ class DynamicTPEngine:
         '-0.3R'     → entry - 0.3×sl_distance (long) = partial protection
                        (SL is still below entry, giving the trade room to breathe)
         """
+        if not sl_move or sl_move == "none":
+            return None
+
         if sl_move == "breakeven":
             return entry
 

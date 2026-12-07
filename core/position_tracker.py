@@ -156,6 +156,14 @@ class PositionTracker:
             "is_paper":             trade.get("is_paper", True),
             "node":                 trade.get("node", "unknown"),
             "strategy_id":          trade.get("strategy_id", "unknown"),
+            "timeframe":            trade.get("timeframe", "15m"),
+            "partial_stages":       trade.get("partial_stages"),
+            "manage_dynamic_tp":    trade.get("manage_dynamic_tp", True),
+            "trail_atr_mult":       trade.get("trail_atr_mult"),
+            "exit_stop_px":         trade.get("exit_stop_px"),
+            "max_hold_bars":        trade.get("max_hold_bars"),
+            "eod_flatten":          bool(trade.get("eod_flatten", False)),
+            "allow_reversal":       bool(trade.get("allow_reversal", False)),
             "open_time":            datetime.now(timezone.utc).isoformat(),
             "last_updated":         datetime.now(timezone.utc).isoformat(),
             "risk_pct":             trade.get("risk_pct", 1.0),
@@ -529,14 +537,21 @@ class PositionTracker:
                     return p
             return None
 
-    def has_open_position(self, symbol: str) -> bool:
+    def has_open_position(self, symbol: str, strategy_id: Optional[str] = None) -> bool:
         with self._lock:
+            if strategy_id is not None:
+                return any(
+                    p["symbol"] == symbol and p.get("strategy_id") == strategy_id
+                    for p in self._positions.values()
+                )
             return any(
                 p["symbol"] == symbol for p in self._positions.values()
             )
 
-    def count(self) -> int:
+    def count(self, strategy_id: Optional[str] = None) -> int:
         with self._lock:
+            if strategy_id is not None:
+                return sum(1 for p in self._positions.values() if p.get("strategy_id") == strategy_id)
             return len(self._positions)
 
     def count_by_strategy(self, strategy_id: str) -> int:
