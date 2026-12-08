@@ -499,6 +499,7 @@ def run_job(jid):
                     trades=res["trades"], symbol=symbol,
                     deposit=_deposit, leverage=_leverage, meta=meta, ctx=ctx,
                     job_id=jid, strategy_name=info.get("name", ""),
+                    bar_minutes=bar_minutes,
                 )
                 if replay_export_result.get("ok"):
                     st.log(f"crave_replay.csv exported: {replay_export_result['trade_count']} trades")
@@ -697,7 +698,7 @@ def _council_flow(st, job, info, strat, summary, diag, m, notified=False):
         notify.send_telegram(f"🛑 {notify.e(info['name'])}: {S.COUNCIL_MAX_LINEAGE_ITER} council iterations already used on this strategy line. "
                              "Further tuning on the same data is curve-fitting; needs new data or a new idea."); return
     st.snap["council"] = {"status": "pending"}; store.update_job(jid, council_status="pending"); st.flush(True)
-    out = notify.forward_to_council(job, summary, diag)
+    out = notify.forward_to_council(job, summary, diag, strat=strat)
     council = {"status": out["status"], "endpoint": out.get("endpoint"), "error": out.get("error")}
     if out["status"] == "received":
         txt = notify.summarize_council(out["response"]); sugg = notify.extract_suggestions(out["response"])
@@ -709,7 +710,7 @@ def _council_flow(st, job, info, strat, summary, diag, m, notified=False):
         notify.send_telegram(tg_msg)
     else:
         notify.send_telegram(f"🧠 Council review for {notify.e(info['name'])} is {notify.e(out['status'])}: {notify.e(out.get('error',''))}")
-    (store.job_dir(jid) / "council_inbox.json").write_text(json.dumps({"job": jid, "payload": notify.council_payload(job, summary, diag), "result": out}, default=str, indent=1), encoding="utf-8")
+    (store.job_dir(jid) / "council_inbox.json").write_text(json.dumps({"job": jid, "payload": notify.council_payload(job, summary, diag, strat=strat), "result": out}, default=str, indent=1), encoding="utf-8")
     st.snap["council"] = council; store.update_job(jid, council_status=out["status"]); st.emit("council", **council); st.flush(True)
 
 def main(argv=None):

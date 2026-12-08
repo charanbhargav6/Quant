@@ -191,3 +191,101 @@ def test_quant_server_heals_mt5_after_delayed_terminal_boot(monkeypatch):
         assert qs.check_conn()["mt5"] is False  # expired ts -> checks is_connected() == False
         qs._conn["ts"] = 0
         assert qs.check_conn()["mt5"] is True   # once connected, check_conn() reports True immediately
+
+
+def test_mt5_replay_export_exports_tp_and_bar_close_exit_time_and_ea_retries(tmp_path, monkeypatch):
+    """export_crave_replay sets real tp_price + shifts exit_time to bar close; CraveReplayEA retries failed closes."""
+    import csv
+    import numpy as np
+    import pandas as pd
+    import backtesting.mt5_replay_export as exp
+
+    monkeypatch.setattr(exp, "_common_files_dir", lambda: tmp_path)
+    # Neutralize server DST offset to isolate exact bar-duration shift math
+    monkeypatch.setattr("backtesting.pipeline.mt5_downloader.ServerClock.utc_to_server_dt", lambda self, dt: dt)
+
+    sig = SimpleNamespace(
+        risk_dist=np.array([10.0, 10.0, 10.0]),
+        tp_dist=np.array([25.0, 25.0, 25.0]),
+    )
+    ctx = SimpleNamespace(
+        n=10,
+        bar_minutes=5,
+        O=np.full(10, 4000.0),
+        ATR=np.full(10, 10.0),
+        stages=[],
+        base_cfg=SimpleNamespace(risk_per_trade=0.01, sl_mult=1.5),
+        signals=lambda: sig,
+    )
+    t0 = int(pd.Timestamp("2026-01-05T10:00:00Z").value)
+    t1 = int(pd.Timestamp("2026-01-05T10:15:00Z").value)
+    trades = [
+        {"i": 0, "t": t0, "x": t1, "d": 1, "ep": 4000.0, "sl": 3990.0, "o": "sl"},
+        {"i": 1, "t": t0, "x": t1, "d": -1, "ep": 4000.0, "sl": 4010.0, "o": "timeout"},
+        {"i": 2, "t": t0, "x": t1, "d": 1, "ep": 4000.0, "sl": 3990.0, "o": "signal_exit"},
+    ]
+    res = exp.export_crave_replay(trades, "XAUUSD=X", meta={"contract_size": 100.0}, ctx=ctx, bar_minutes=5)
+    assert res["ok"] and res["trade_count"] == 3
+
+    rows = list(csv.DictReader((tmp_path / "crave_replay.csv").open("r", encoding="utf-8")))
+    assert float(rows[0]["tp_price"]) == 4025.0
+    assert float(rows[1]["tp_price"]) == 3975.0
+    assert rows[0]["exit_time"] == "2026.01.05 10:20:00"   # SL/TP -> bar close (+5m) so intrabar ticks fire SL/TP
+    assert rows[1]["exit_time"] == "2026.01.05 10:19:59"   # timeout -> 1s before bar close
+    assert rows[2]["exit_time"] == "2026.01.05 10:15:00"   # signal_exit -> bar open
+
+    mq5 = (ROOT / "mt5" / "CraveReplayEA.mq5").read_text(encoding="utf-8")
+    assert "retry_after" in mq5
+    # Failed close must NOT set closed = true and orphan the trade for months
+    close_fail_block = mq5.split("Close FAILED trade")[1].split("return false;")[0]
+    assert "closed = true" not in close_fail_block
+
+
+def test_council_payload_includes_strategy_schema_and_alias_normalization(tmp_path, monkeypatch):
+    """council_payload passes tunable PARAMS/EXECUTION_RULES; clone helper maps aliases like risk_reward_ratio."""
+    from backtesting.pipeline.notify import council_payload
+    from backtesting.pipeline.strategies import ParamSpec, Strategy
+
+    class _SchemaStrat(Strategy):
+        key = "schema_s"
+        TIMEFRAME = "5m"
+        GATE_POLICY = "agnostic"
+        EXECUTION_RULES = {"max_open": 3, "rr": 3.0}
+        PARAMS = (ParamSpec("rr", 3.0, 1.5, 5.0, 0.5), ParamSpec("buf_atr", 1.5, 0.5, 3.0, 0.25))
+        def generate(self, df):
+            raise NotImplementedError
+
+    st = _SchemaStrat()
+    payload = council_payload(
+        {"strategy_name": "SchemaStrat", "strategy_ref": "schema_s", "symbol": "XAUUSD=X", "days": 90},
+        {"trades": 40, "expectancy_r": -0.05}, {}, strat=st,
+    )
+    assert payload["strategy_schema"]["tunable_params"][0]["name"] == "rr"
+    assert payload["strategy_schema"]["execution_rules"]["max_open"] == 3
+
+    stubs = {}
+    if "flask_cors" not in sys.modules:
+        stubs["flask_cors"] = SimpleNamespace(CORS=lambda *a, **k: None)
+    if "dotenv" not in sys.modules:
+        stubs["dotenv"] = SimpleNamespace(load_dotenv=lambda *a, **k: None)
+
+    with patch.dict(sys.modules, stubs):
+        import quant_server as qs
+        import core.strategy_registry as reg
+        monkeypatch.setattr(reg, "STRATEGIES_FILE", tmp_path / "strategies.json")
+        monkeypatch.setattr(reg, "LEGACY_CANDIDATES_FILE", tmp_path / "cands.json")
+        monkeypatch.setattr("core.backtest_endpoints.submit_backtest", lambda *a, **kw: "bt_alias_1")
+        monkeypatch.setattr(qs, "push_council", lambda *a, **k: None)
+
+        parent = reg.add_strategy({
+            "id": "parent_rr", "name": "ParentRR", "adapter": "liquidity_sweep",
+            "timeframe": "5m", "instruments": ["XAUUSD=X"], "execution_rules": {"rr": 2.0},
+        })
+        res, code = qs._clone_and_backtest_from_suggestions(
+            parent,
+            [{"param": "risk_reward_ratio", "value": "1:1.5_or_wider_targets", "rationale": "better hit rate"}],
+        )
+        assert code == 201 and res["ok"] is True
+        assert res["applied"][0]["param"] == "rr_target" and res["applied"][0]["value"] == 1.5
+        reg.delete_strategy(res["child_strategy"]["id"])
+        reg.delete_strategy("parent_rr")

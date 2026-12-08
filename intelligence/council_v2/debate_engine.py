@@ -254,6 +254,24 @@ class DebateEngine:
         symbol = str(payload.get("symbol") or ", ".join(payload.get("instruments") or []) or "multi")
 
         compact_payload = _json.dumps(payload, default=str)[:4500]
+        schema = payload.get("strategy_schema") or {}
+        schema_lines = []
+        if schema.get("tunable_params"):
+            schema_lines.append("TUNABLE PARAMS (use exact 'param' name and value within [lo, hi]):")
+            for tp in schema["tunable_params"]:
+                schema_lines.append(
+                    f"  - {tp.get('name')}: current={tp.get('current')} range=[{tp.get('lo')}, {tp.get('hi')}] kind={tp.get('kind', 'float')}"
+                )
+        if schema.get("execution_rules") is not None or schema.get("editable_execution_keys"):
+            schema_lines.append(
+                f"EDITABLE EXECUTION KEYS: {schema.get('editable_execution_keys') or list((schema.get('execution_rules') or {}).keys())}"
+            )
+            schema_lines.append(f"CURRENT EXECUTION_RULES: {_json.dumps(schema.get('execution_rules') or {})}")
+        schema_block = ("\n".join(schema_lines) + "\n\n") if schema_lines else ""
+        schema_rule = (
+            "IMPORTANT: In 'suggested_changes', prefer exact param names from TUNABLE PARAMS or EDITABLE EXECUTION KEYS with concrete numeric/boolean values."
+            if schema_block else ""
+        )
         role_prompts = {
             "QuantAnalyst": (
                 "You are a senior quantitative researcher reviewing a trading strategy or backtest. "
@@ -279,8 +297,9 @@ class DebateEngine:
             f"REVIEW TYPE: {review_type}\n"
             f"STRATEGY: {strat_name}\n"
             f"SYMBOL(S): {symbol}\n\n"
+            f"{schema_block}"
             f"DATA / DIAGNOSTICS:\n{compact_payload}\n\n"
-            "Analyze the exact numbers/rules given. Do NOT invent metrics. Propose concrete, testable changes."
+            f"Analyze the exact numbers/rules given. Do NOT invent metrics. Propose concrete, testable changes. {schema_rule}"
         )
 
         round1: dict = {}
@@ -326,7 +345,12 @@ class DebateEngine:
             '{"recommendation": "proceed|revise|avoid", "confidence": 0-100, "summary": "...", '
             '"dissent": "...", "suggested_changes": [{"param": "name", "value": "val", "rationale": "why"}]}'
         )
-        dir_user = f"Strategy: {strat_name} ({symbol}) | Type: {review_type}\n\nSpecialist Reviews:\n{r1_text}\n\nPayload snippet:\n{compact_payload[:1500]}"
+        dir_user = (
+            f"Strategy: {strat_name} ({symbol}) | Type: {review_type}\n\n"
+            f"{schema_block}"
+            f"Specialist Reviews:\n{r1_text}\n\n"
+            f"Payload snippet:\n{compact_payload[:1500]}\n\n{schema_rule}"
+        )
         try:
             raw_d, prov_d = self._director._call(dir_sys, dir_user, max_tokens=800)
             dd = _safe_json(raw_d)

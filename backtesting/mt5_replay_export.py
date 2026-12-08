@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import pathlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 log = logging.getLogger("crave.mt5_replay_export")
 
@@ -24,7 +24,7 @@ def _common_files_dir() -> pathlib.Path:
     return pathlib.Path(appdata) / "MetaQuotes" / "Terminal" / "Common" / "Files"
 
 
-def _to_server_dt(ts) -> datetime | None:
+def _to_server_dt(ts, add_seconds: int = 0) -> datetime | None:
     """Convert UTC ns-epoch / Timestamp / datetime / ISO str -> MT5 broker server datetime."""
     utc_dt = None
     if isinstance(ts, (int, float)) and ts > 1e15:
@@ -45,6 +45,8 @@ def _to_server_dt(ts) -> datetime | None:
             return None
     if utc_dt is None:
         return None
+    if add_seconds:
+        utc_dt = utc_dt + timedelta(seconds=int(add_seconds))
     try:
         from backtesting.pipeline.mt5_downloader import ServerClock
         return ServerClock().utc_to_server_dt(utc_dt)
@@ -52,8 +54,8 @@ def _to_server_dt(ts) -> datetime | None:
         return utc_dt
 
 
-def _fmt_dt(ts) -> str:
-    dt = _to_server_dt(ts)
+def _fmt_dt(ts, add_seconds: int = 0) -> str:
+    dt = _to_server_dt(ts, add_seconds=add_seconds)
     if dt is not None:
         return dt.strftime("%Y.%m.%d %H:%M:%S")
     return str(ts)
@@ -100,6 +102,7 @@ def export_crave_replay(
     ctx=None,
     job_id: str = "",
     strategy_name: str = "",
+    bar_minutes: int = 0,
 ) -> dict:
     """
     Write crave_replay.csv + crave_replay_meta.json to MT5 Common Files.
@@ -129,6 +132,7 @@ def export_crave_replay(
         except Exception:
             sig = None
 
+    eff_bar_min = int(bar_minutes or (getattr(ctx, "bar_minutes", 0) if ctx is not None else 0) or 15)
     rows = []
     for t in trades or []:
         entry_raw = t.get("entry_time") or t.get("entry_ts") or t.get("t")
@@ -142,9 +146,9 @@ def export_crave_replay(
         entry_price = float(t.get("entry_price") or t.get("ep") or 0.0)
         sl_price    = float(t.get("sl") or t.get("sl_price") or 0.0)
         tp_price    = float(t.get("tp") or t.get("tp_price") or 0.0)
-        sl_dist     = abs(entry_price - sl_price) if (entry_price > 0 and sl_price > 0) else 0.0
+        sl_dist     = abs(entry_price - sl_price) if (entry_price > 0 and sl_price > 0) else float(t.get("sl_dist") or 0.0)
 
-        # Derive exact entry price & 1R SL distance from BacktestContext when engine trade dict is passed
+        # Derive exact entry price, SL, and TP from BacktestContext/Signals when engine trade dict is passed
         if ctx is not None and "i" in t:
             j = int(t["i"])
             e = min(j + 1, ctx.n - 1)
@@ -158,21 +162,44 @@ def export_crave_replay(
                     sl_dist = float(ctx.ATR[j] * ctx.base_cfg.sl_mult)
                 if sl_dist > 0 and sl_price <= 0:
                     sl_price = max(0.0, entry_price - d * sl_dist)
+            if tp_price <= 0 and entry_price > 0:
+                tp_d = None
+                if sig is not None and getattr(sig, "tp_dist", None) is not None and j < len(sig.tp_dist):
+                    cand = float(sig.tp_dist[j])
+                    if cand == cand and cand > 0:
+                        tp_d = cand
+                if tp_d is None and sl_dist > 0:
+                    stgs = getattr(ctx, "stages", None) or []
+                    if len(stgs) == 1:
+                        tp_d = float(stgs[0][0]) * sl_dist
+                if tp_d is not None and tp_d > 0:
+                    tp_price = max(0.0, entry_price + d * tp_d)
 
         if t.get("volume"):
             volume = round(max(0.01, min(100.0, float(t["volume"]))), 2)
         else:
             volume = _safe_volume(deposit, leverage, risk_frac, sl_dist, contract_size, entry_price)
 
+        outcome = str(t.get("o") or t.get("exit_reason") or "timeout")
+        # BacktestContext records "x" as the exit bar's OPEN time.
+        # Shift SL/TP exits to bar close so MT5 native SL/TP ticks trigger intrabar before CloseTrade() fallback runs.
+        # Shift close-priced exits (timeout/eod/end_of_data) to 1s before bar close; keep open-priced exits at bar open.
+        if outcome in ("signal_exit", "reversal"):
+            exit_shift_s = 0
+        elif outcome in ("timeout", "eod_flatten", "end_of_data"):
+            exit_shift_s = max(0, eff_bar_min * 60 - 1)
+        else:
+            exit_shift_s = max(0, eff_bar_min * 60)
+
         rows.append({
             "entry_time":  _fmt_dt(entry_raw),
-            "exit_time":   _fmt_dt(exit_raw),
+            "exit_time":   _fmt_dt(exit_raw, add_seconds=exit_shift_s),
             "direction":   direction,
             "volume":      volume,
             "sl_price":    round(sl_price, 5),
             "tp_price":    round(tp_price, 5),
             "symbol":      mt5_sym,
-            "exit_reason": str(t.get("o") or t.get("exit_reason") or "timeout"),
+            "exit_reason": outcome,
         })
 
     if not rows:
@@ -195,6 +222,7 @@ def export_crave_replay(
             "symbol":        symbol,
             "mt5_symbol":    mt5_sym,
             "job_id":        job_id,
+            "bar_minutes":   eff_bar_min,
             "trade_count":   len(rows),
             "exported_at":   datetime.now(timezone.utc).isoformat(),
         }

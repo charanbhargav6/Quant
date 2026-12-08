@@ -29,12 +29,43 @@ def fmt_result(name, symbol, m, head):
             f"(gross {m.get('expectancy_gross_r', 0):+.3f}R, costs {m.get('avg_cost_r', 0):.3f}R)\n"
             f"PF {m.get('profit_factor', 0)} · maxDD {m.get('max_dd_pct', 0)}% · WR {m.get('win_rate', 0)}%")
 
-def council_payload(job, summary, diagnostics):
+def extract_strategy_schema(strat) -> dict:
+    """Return tunable PARAMS + EXECUTION_RULES schema from a Strategy instance for AI Council grounding."""
+    if strat is None:
+        return {}
+    t_params = []
+    cur_p = dict(getattr(strat, "params", {}) or {})
+    for sp in getattr(strat, "PARAMS", ()) or ():
+        t_params.append({
+            "name": getattr(sp, "name", ""),
+            "current": cur_p.get(getattr(sp, "name", ""), getattr(sp, "default", None)),
+            "lo": getattr(sp, "lo", None),
+            "hi": getattr(sp, "hi", None),
+            "step": getattr(sp, "step", None),
+            "kind": getattr(sp, "kind", "float"),
+        })
+    return {
+        "timeframe": getattr(strat, "TIMEFRAME", None),
+        "gate_policy": getattr(strat, "GATE_POLICY", "legacy"),
+        "tunable_params": t_params,
+        "execution_rules": dict(getattr(strat, "EXECUTION_RULES", {}) or {}),
+        "editable_execution_keys": ["min_rr", "rr", "min_confidence", "max_open", "max_entry_drift_r", "sl_mult", "use_bias", "use_mtf"],
+    }
+
+
+def council_payload(job, summary, diagnostics, strat=None):
+    schema = extract_strategy_schema(strat) if strat is not None else {}
+    param_names = [p["name"] for p in schema.get("tunable_params", []) if p.get("name")]
+    schema_hint = (
+        f" Prefer choosing 'param' from {param_names + schema.get('editable_execution_keys', [])} with concrete numeric/boolean values."
+        if param_names else ""
+    )
     review = {"type": "strategy_backtest_review", "strategy": job["strategy_name"], "strategy_ref": job["strategy_ref"],
               "symbol": job["symbol"], "period_days": job["days"], "metrics": summary, "diagnostics": diagnostics,
+              "strategy_schema": schema,
               "task": ("This is a BACKTEST REVIEW, not a live trade. Net of real MT5 spread the strategy lost money. "
                        "Explain the most likely structural reasons and propose at most 3 concrete, testable changes "
-                       "(parameter or logic). Advisory only; do not assume data beyond what is given."),
+                       "(parameter or logic). Advisory only; do not assume data beyond what is given." + schema_hint),
               "return_format": {"suggested_changes": [{"param": "name", "value": "new value", "rationale": "why"}]}}
     return review
 
@@ -43,9 +74,9 @@ def _hdr():
     if S.COUNCIL_SECRET: h["X-Council-Secret"] = S.COUNCIL_SECRET
     return h
 
-def forward_to_council(job, summary, diagnostics, wait_s=240):
+def forward_to_council(job, summary, diagnostics, wait_s=240, strat=None):
     """Returns {"status": received|unavailable|rate_limited, "response": ..., "endpoint": ...}."""
-    review = council_payload(job, summary, diagnostics)
+    review = council_payload(job, summary, diagnostics, strat=strat)
     base = S.COUNCIL_URL.rstrip("/")
     deadline = time.time() + wait_s
     server_up = True

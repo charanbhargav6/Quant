@@ -33,6 +33,8 @@ struct CraveTrade
    bool     closed;
    ulong    ticket;
    ulong    magic;
+   datetime retry_after;
+   int      retries;
 };
 
 CraveTrade g_trades[];
@@ -134,6 +136,8 @@ bool LoadCSV(string filename)
       g_trades[g_count].closed      = false;
       g_trades[g_count].ticket      = 0;
       g_trades[g_count].magic       = (ulong)(20250101 + g_count);
+      g_trades[g_count].retry_after = 0;
+      g_trades[g_count].retries     = 0;
       g_count++;
    }
 
@@ -234,6 +238,14 @@ bool EnterTrade(int i)
 
    Print("CraveReplayEA: Order FAILED trade ", i,
          " retcode=", res.retcode, " comment=", res.comment);
+   // Retry transient market-closed / requote / timeout rejections instead of silently dropping
+   if((res.retcode == 10018 || res.retcode == 10004 || res.retcode == 10021 || res.retcode == 10012)
+      && g_trades[i].retries < 20)
+   {
+      g_trades[i].retries++;
+      g_trades[i].retry_after = TimeCurrent() + 5;
+      return false;
+   }
    g_trades[i].entered = true;
    g_trades[i].closed  = true;
    g_pending--;
@@ -299,8 +311,9 @@ bool CloseTrade(int i)
    }
 
    Print("CraveReplayEA: Close FAILED trade ", i,
-         " retcode=", res.retcode, " comment=", res.comment);
-   g_trades[i].closed = true;
+         " retcode=", res.retcode, " comment=", res.comment, " — retrying");
+   // Keep g_trades[i].closed = false so next open market tick closes it (never hold unclosed trades for months)
+   g_trades[i].retry_after = TimeCurrent() + 5;
    return false;
 }
 
@@ -317,11 +330,11 @@ void OnTick()
 
    for(int i = 0; i < g_count; i++)
    {
-      if(!g_trades[i].entered && now >= g_trades[i].entry_time)
+      if(!g_trades[i].entered && now >= g_trades[i].entry_time && now >= g_trades[i].retry_after)
       {
          EnterTrade(i);
       }
-      if(g_trades[i].entered && !g_trades[i].closed && now >= g_trades[i].exit_time)
+      if(g_trades[i].entered && !g_trades[i].closed && now >= g_trades[i].exit_time && now >= g_trades[i].retry_after)
       {
          CloseTrade(i);
       }

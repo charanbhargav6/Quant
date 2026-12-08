@@ -2680,6 +2680,27 @@ def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
     except Exception:
         pass
 
+    def _parse_num_like(v):
+        if isinstance(v, (int, float)):
+            return float(v)
+        st_v = str(v or "").strip()
+        m_ratio = re.search(r"1\s*:\s*([+-]?\d*\.?\d+)", st_v)
+        if m_ratio:
+            return float(m_ratio.group(1))
+        m_num = re.search(r"([+-]?\d*\.?\d+)", st_v)
+        if m_num:
+            return float(m_num.group(1))
+        raise ValueError(f"Non-numeric value: {v}")
+
+    _EXEC_KEYS = {"min_rr", "min_confidence", "max_open", "max_entry_drift_r", "max_spread_px", "sl_mult", "rr", "use_bias", "use_mtf", "use_legacy_gates", "enforce_kill_zones"}
+    _ALIAS_MAP = {
+        "max_open_trades": "max_open",
+        "max_positions": "max_open",
+        "use_bias_gate": "use_bias",
+        "use_mtf_gate": "use_mtf",
+        "kill_zones": "enforce_kill_zones",
+    }
+
     for s in suggestions:
         if not isinstance(s, dict):
             continue
@@ -2687,19 +2708,36 @@ def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
         val = s.get("value")
         if not pname:
             continue
+
+        # Normalize common AI Council aliases onto real ParamSpecs / EXECUTION_RULES
+        if pname not in specs and pname not in _EXEC_KEYS:
+            low_p = pname.lower()
+            if low_p in ("risk_reward_ratio", "rr_ratio", "reward_risk_ratio", "tp_rr", "target_rr"):
+                pname = next((cand for cand in ("rr", "rr_target") if cand in specs), "rr")
+            elif low_p in _ALIAS_MAP:
+                pname = _ALIAS_MAP[low_p]
+
         if pname in specs:
             sp = specs[pname]
             try:
-                fv = float(val)
+                fv = _parse_num_like(val)
                 fv = min(sp.hi, max(sp.lo, fv))
                 fv = int(round(fv)) if sp.kind == "int" else round(fv, 6)
                 child_params[pname] = fv
                 applied.append({"param": pname, "value": fv, "rationale": str(s.get("rationale") or "")})
             except Exception:
                 continue
-        elif pname in ("min_rr", "min_confidence", "max_open", "max_entry_drift_r", "max_spread_px", "sl_mult", "rr"):
+        elif pname in _EXEC_KEYS:
             try:
-                child_rules[pname] = int(val) if pname == "max_open" else float(val)
+                if pname in ("use_bias", "use_mtf", "use_legacy_gates", "enforce_kill_zones"):
+                    if isinstance(val, bool):
+                        child_rules[pname] = val
+                    else:
+                        child_rules[pname] = str(val).strip().lower() in ("true", "1", "yes", "on", "enable", "enabled")
+                elif pname == "max_open":
+                    child_rules[pname] = int(round(_parse_num_like(val)))
+                else:
+                    child_rules[pname] = round(_parse_num_like(val), 6)
                 applied.append({"param": pname, "value": child_rules[pname], "rationale": str(s.get("rationale") or "")})
             except Exception:
                 continue
@@ -2708,7 +2746,8 @@ def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
             applied.append({"param": "TIMEFRAME", "value": child_tf, "rationale": str(s.get("rationale") or "")})
 
     if not applied:
-        return {"ok": False, "error": "None of the suggested changes matched tunable parameters or execution rules"}, 422
+        avail_msg = f"Valid PARAMS: {sorted(specs.keys())}; EXECUTION_RULES: {sorted(_EXEC_KEYS)}"
+        return {"ok": False, "error": f"None of the suggested changes matched tunable parameters or execution rules. {avail_msg}"}, 422
 
     child_adapter = parent_adapter
     child_py_file = None
