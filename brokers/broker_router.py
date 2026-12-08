@@ -157,8 +157,21 @@ class BrokerRouter:
                 agent = self._get_zerodha()
                 return agent.close_position(symbol)
             elif exchange == "binance":
-                logger.warning(f"[Router] Binance live close not implemented yet for {symbol}")
-                return False
+                from core.database_manager import DatabaseManager
+                from core.multi_tenant_broker_manager import get_multi_tenant_manager
+                db = DatabaseManager()
+                mgr = get_multi_tenant_manager(db)
+                closed_any = False
+                for acc in db.get_accounts():
+                    if (acc.get("broker") or "").lower() == "binance" and acc.get("status") == "connected":
+                        ag = mgr.get_agent(acc["id"])
+                        if ag and ag.close_position(ticket=ticket, crave_symbol=symbol):
+                            closed_any = True
+                if closed_any:
+                    return True
+                from brokers.binance_agent import BinanceAgent
+                ag_fb = BinanceAgent()
+                return ag_fb.close_position(ticket=ticket, crave_symbol=symbol)
             else:
                 logger.warning(f"[Router] Unknown exchange {exchange} for close_position")
                 return False

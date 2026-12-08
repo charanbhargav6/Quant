@@ -51,6 +51,9 @@ class PortfolioRiskEngine:
         from config.config import PORTFOLIO_RISK, MARKETS
         self._cfg     = PORTFOLIO_RISK
         self._markets = MARKETS
+        self._corr_cache: dict = {}
+        self._corr_ts: dict = {}
+        self._corr_ttl_secs: int = 3600
 
     # ─────────────────────────────────────────────────────────────────────────
     # MAIN GATE — called before every new entry
@@ -194,27 +197,102 @@ class PortfolioRiskEngine:
                 )
         return True, "OK"
 
+    def _empirical_corr(self, sym_a: str, sym_b: str, window_bars: int = 96) -> Optional[float]:
+        """Compute rolling 1H return correlation using MarketDataRouter (1h cache)."""
+        if sym_a == sym_b:
+            return 1.0
+        import time as _time
+        import numpy as np
+        import pandas as pd
+
+        key = tuple(sorted((sym_a, sym_b)))
+        now_s = _time.time()
+        if key in self._corr_cache and (now_s - self._corr_ts.get(key, 0.0)) < self._corr_ttl_secs:
+            return self._corr_cache[key]
+
+        try:
+            from data.market_data_router import get_data_router
+            router = get_data_router()
+            df_a = router.get_ohlcv(sym_a, "1h", limit=window_bars + 10)
+            df_b = router.get_ohlcv(sym_b, "1h", limit=window_bars + 10)
+            if df_a is not None and df_b is not None and len(df_a) >= 20 and len(df_b) >= 20:
+                if "time" in df_a.columns and "time" in df_b.columns:
+                    sa = pd.Series(
+                        df_a["close"].to_numpy(dtype=float),
+                        index=pd.to_datetime(df_a["time"], utc=True),
+                    ).pct_change().dropna()
+                    sb = pd.Series(
+                        df_b["close"].to_numpy(dtype=float),
+                        index=pd.to_datetime(df_b["time"], utc=True),
+                    ).pct_change().dropna()
+                    joined = pd.concat([sa, sb], axis=1, join="inner").dropna().tail(window_bars)
+                    if len(joined) >= 15:
+                        xa = joined.iloc[:, 0].to_numpy(dtype=float)
+                        xb = joined.iloc[:, 1].to_numpy(dtype=float)
+                        if np.std(xa, ddof=1) > 1e-12 and np.std(xb, ddof=1) > 1e-12:
+                            v = float(np.corrcoef(xa, xb)[0, 1])
+                            if np.isfinite(v):
+                                self._corr_cache[key] = v
+                                self._corr_ts[key] = now_s
+                                return v
+        except Exception as e:
+            logger.debug(f"[PortfolioRisk] Empirical corr failed {sym_a}/{sym_b}: {e}")
+
+        try:
+            from engines.correlation_engine import KNOWN_PAIRS
+            if (sym_a, sym_b) in KNOWN_PAIRS:
+                return float(KNOWN_PAIRS[(sym_a, sym_b)])
+            if (sym_b, sym_a) in KNOWN_PAIRS:
+                return float(KNOWN_PAIRS[(sym_b, sym_a)])
+        except Exception:
+            pass
+        return None
+
+    def get_size_adjustment(self, symbol: str, direction: str) -> tuple[float, str]:
+        """Return (size_multiplier, reason) based on empirical correlation with open positions."""
+        from core.position_tracker import positions
+        open_pos = positions.get_all()
+        if not open_pos:
+            return 1.0, "OK"
+
+        dir_sign = 1.0 if direction in ("buy", "long") else -1.0
+        max_corr_blk = float(self._cfg.get("max_empirical_corr", 0.85))
+        reduce_thr = float(self._cfg.get("reduce_empirical_corr", 0.60))
+
+        worst_mult = 1.0
+        reason = "OK"
+        for pos in open_pos:
+            psym = pos["symbol"]
+            p_sign = 1.0 if pos.get("direction") in ("buy", "long") else -1.0
+            corr = self._empirical_corr(symbol, psym)
+            if corr is None:
+                continue
+            eff_corr = corr * dir_sign * p_sign
+            if eff_corr > max_corr_blk:
+                return 0.0, f"Empirical corr {eff_corr:.2f} with {psym} > {max_corr_blk:.2f}"
+            if eff_corr > reduce_thr and worst_mult > 0.5:
+                worst_mult = 0.5
+                reason = f"Moderate corr {eff_corr:.2f} with {psym} (0.5x size)"
+        return worst_mult, reason
+
     def _check_correlation(self, symbol: str,
                             risk_pct: float,
                             direction: str) -> tuple:
         """
-        Enforce max 2% in correlated instruments.
-        Groups by asset class + direction (not just ticker).
-
-        Correlation groups:
-          crypto_long:  BTC + ETH + SOL all going up together
-          crypto_short: same assets going down
-          usd_long:     EUR/USD + GBP/USD + Gold long (all USD weakness)
-          risk_on:      US stocks + India + crypto longs together
+        Enforce max correlated exposure using BOTH empirical rolling 1H return
+        correlation (blocking effective correlation > 0.85) AND static currency/
+        asset-class exposure buckets.
         """
         from core.position_tracker import positions
         from config.config import RISK, get_asset_class
 
-        max_corr  = RISK.get("max_correlated_exposure_pct", 2.0)
+        max_corr_pct = RISK.get("max_correlated_exposure_pct", 2.0)
+        max_emp_corr = float(self._cfg.get("max_empirical_corr", 0.85))
         asset     = get_asset_class(symbol)
         dir_norm  = "long" if direction in ("buy", "long") else "short"
+        dir_sign  = 1.0 if dir_norm == "long" else -1.0
 
-        # Build correlation groups
+        # Static fallback correlation groups
         CORR_GROUPS = {
             ("crypto",       "long"):  {"BTCUSDT", "ETHUSDT", "SOLUSDT"},
             ("crypto",       "short"): {"BTCUSDT", "ETHUSDT", "SOLUSDT"},
@@ -231,21 +309,34 @@ class PortfolioRiskEngine:
         if symbol not in my_group:
             my_group = my_group | {symbol}
 
-        # Sum risk in same corr group
         total_corr = 0.0
         for pos in positions.get_all():
-            pos_dir  = "long" if pos["direction"] in ("buy","long") else "short"
-            pos_asset = get_asset_class(pos["symbol"])
+            psym     = pos["symbol"]
+            pos_dir  = "long" if pos["direction"] in ("buy", "long") else "short"
+            pos_sign = 1.0 if pos_dir == "long" else -1.0
+            pos_asset = get_asset_class(psym)
             pos_group = CORR_GROUPS.get((pos_asset, pos_dir), set())
 
-            if pos["symbol"] in my_group or symbol in pos_group:
+            emp_c = self._empirical_corr(symbol, psym)
+            if emp_c is not None:
+                eff_c = emp_c * dir_sign * pos_sign
+                if eff_c > max_emp_corr:
+                    return (
+                        False,
+                        f"Empirical correlation {eff_c:.2f} with {psym} exceeds {max_emp_corr:.2f}"
+                    )
+                if eff_c >= 0.60:
+                    total_corr += pos.get("risk_pct", 1.0)
+                    continue
+
+            if psym in my_group or symbol in pos_group:
                 total_corr += pos.get("risk_pct", 1.0)
 
-        if total_corr + risk_pct > max_corr:
+        if total_corr + risk_pct > max_corr_pct:
             return (
                 False,
                 f"Correlated {asset} {dir_norm} exposure "
-                f"{total_corr:.2f}% + {risk_pct:.2f}% exceeds {max_corr}%"
+                f"{total_corr:.2f}% + {risk_pct:.2f}% exceeds {max_corr_pct}%"
             )
 
         return True, "OK"

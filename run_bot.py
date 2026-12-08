@@ -215,13 +215,14 @@ def run_full_bot(node: str, mode: str):
     except Exception as e:
         logger.warning(f"[Main] News Trader failed: {e}")
 
-    # Universal Scanner — dynamic asset universe
-    try:
-        from engines.universal_scanner import get_universal_scanner
-        get_universal_scanner().start()
-        logger.info("[Main] 🔭 Universal Scanner started (80+ assets)")
-    except Exception as e:
-        logger.warning(f"[Main] Universal Scanner failed: {e}")
+    # Universal Scanner — opt-in dynamic asset universe (disabled by default to avoid unused fetches)
+    if os.environ.get("ENABLE_UNIVERSAL_SCANNER", "false").lower() == "true":
+        try:
+            from engines.universal_scanner import get_universal_scanner
+            get_universal_scanner().start()
+            logger.info("[Main] 🔭 Universal Scanner started (80+ assets)")
+        except Exception as e:
+            logger.warning(f"[Main] Universal Scanner failed: {e}")
 
     # Wealth Manager — profit allocation
     try:

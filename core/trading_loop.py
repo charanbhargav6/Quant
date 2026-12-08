@@ -227,6 +227,7 @@ class TradingLoop:
         self._volatile_override = False
         self._last_bar_ts:    dict = {}   # (strategy_id, symbol, tf) -> pd.Timestamp
         self._last_cycle_wall: float = 0.0
+        self._last_health_check_wall: float = 0.0
 
         guard_account_size = ACCOUNT_SIZE
         self.prop_firm_guard = PropFirmGuard(firm=PROP_FIRM, account_size=guard_account_size)
@@ -285,13 +286,22 @@ class TradingLoop:
             pass
         logger.info("[TradingLoop] Stopped.")
 
+    def _next_wakeup_delay(self) -> float:
+        """Sleep until the next 1m bar-close boundary (+2s buffer), capped by SCAN_INTERVAL_SECS."""
+        if os.environ.get("EVENT_DRIVEN_LOOP", "true").lower() != "true":
+            return float(self.SCAN_INTERVAL_SECS)
+        now_s = time.time()
+        # Wake at 60s bar boundary + 2s settle delay, max SCAN_INTERVAL_SECS
+        rem = 60.0 - (now_s % 60.0) + 2.0
+        return float(max(5.0, min(float(self.SCAN_INTERVAL_SECS), rem)))
+
     def _loop(self):
         while self._running:
             try:
                 self._run_cycle()
             except Exception as e:
                 logger.error(f"[TradingLoop] Cycle error: {e}")
-            time.sleep(self.SCAN_INTERVAL_SECS)
+            time.sleep(self._next_wakeup_delay())
 
     @staticmethod
     def _norm_timeframe(tf: str) -> str:
@@ -339,6 +349,42 @@ class TradingLoop:
             pass
         return None, None
 
+    def _generate_strategy_signals(self, strat_obj, df_primary: pd.DataFrame, symbol: str,
+                                 strat_tf: str, df_1h=None, df_4h=None):
+        """Run generate() or generate_with_context() with causally aligned AUX_SYMBOLS."""
+        if not hasattr(strat_obj, "uses_context") or not strat_obj.uses_context():
+            return strat_obj.generate(df_primary)
+
+        aux_dict = {}
+        aux_syms = tuple(getattr(strat_obj, "AUX_SYMBOLS", ()) or ())
+        cutoff_ts = None
+        if "time" in df_primary.columns and len(df_primary):
+            try:
+                cutoff_ts = pd.to_datetime(df_primary["time"].iloc[-1], utc=True)
+            except Exception:
+                cutoff_ts = None
+
+        for asym in aux_syms:
+            if not asym or asym == symbol:
+                continue
+            df_aux = _get_ohlcv_with_ws_fallback(asym, strat_tf, len(df_primary))
+            if df_aux is not None and not df_aux.empty:
+                if cutoff_ts is not None and "time" in df_aux.columns:
+                    try:
+                        t_aux = pd.to_datetime(df_aux["time"], utc=True)
+                        df_aux = df_aux[t_aux <= cutoff_ts].reset_index(drop=True)
+                    except Exception:
+                        pass
+                aux_dict[asym] = df_aux
+
+        htf = {}
+        if df_1h is not None:
+            htf["1h"] = df_1h
+        if df_4h is not None:
+            htf["4h"] = df_4h
+        data_ctx = {"aux": aux_dict, "htf": htf, "symbol": symbol}
+        return strat_obj.generate_with_context(df_primary, data_ctx)
+
     def _process_strategy_open_exit(self, pos: dict, high: float, low: float, current_price: float) -> Optional[tuple[float, str]]:
         """Check strategy-defined open-position exit rules (exit_signal, exit_stop_px, trail, max_hold, eod)."""
         direction = pos.get("direction", "buy")
@@ -371,7 +417,7 @@ class TradingLoop:
                 df_tf = _get_ohlcv_with_ws_fallback(pos["symbol"], tf, 500)
                 if df_tf is not None and len(df_tf) >= 20:
                     strat_obj, _ = _resolve_strat(sid, pos["symbol"])
-                    sigs = strat_obj.generate(df_tf)
+                    sigs = self._generate_strategy_signals(strat_obj, df_tf, pos["symbol"], tf)
                     ex_arr = getattr(sigs, "exit_signal", None)
                     if ex_arr is not None and len(ex_arr):
                         ex = int(ex_arr[-1])
@@ -704,9 +750,24 @@ class TradingLoop:
         if not scan_symbols:
             return
 
+        # Periodic strategy live health check & auto-demotion (hourly)
+        now_w = time.time()
+        if now_w - self._last_health_check_wall >= 3600.0:
+            self._last_health_check_wall = now_w
+            try:
+                from core.strategy_health import check_all_strategy_health
+                check_all_strategy_health(auto_demote=True)
+            except Exception as _he:
+                logger.debug(f"[TradingLoop] Strategy health check skip: {_he}")
+
         slots_available = self.MAX_INSTRUMENTS_PER_DAY - current_open
-        for symbol, inst_data in scan_symbols[:slots_available * 2]:
-            # Check whether at least one active strategy does not already hold this symbol
+        if slots_available <= 0:
+            self._run_options_cycle()
+            return
+
+        # ── Ranked Batch Evaluation (replaces FIFO slot filling) ──────────
+        prepared_candidates: List[dict] = []
+        for symbol, inst_data in scan_symbols:
             try:
                 from core.strategy_registry import get_strategies_for_symbol
                 cand_strats = get_strategies_for_symbol(symbol, only_active=True)
@@ -722,15 +783,20 @@ class TradingLoop:
             in_kz, kz_name = is_in_kill_zone(symbol)
             if not in_kz:
                 kz_name = _get_session_name(datetime.now(timezone.utc).hour)
-                logger.info(f"[TradingLoop] {symbol}: Outside kill zone — running analysis with reduced confidence ({kz_name})")
-            
-            # FIX 6: Regime check is now a first-class method call,
-            # not a monkey-patch in run_bot_final.py.
-            result = self._regime_checked_analyse(symbol, kz_name)
-            if result and result.get("executed"):
+                logger.info(f"[TradingLoop] {symbol}: Outside kill zone — running analysis ({kz_name})")
+
+            cands = self._regime_checked_collect(symbol, kz_name, scanner_score=float(inst_data.get("score", 50)))
+            if cands:
+                prepared_candidates.extend(cands)
+
+        # Rank all ready candidates globally by composite quality score descending
+        prepared_candidates.sort(key=lambda c: c.get("rank_score", 0.0), reverse=True)
+        for cand in prepared_candidates:
+            if slots_available <= 0:
+                break
+            res = self._execute_prepared_candidate(cand)
+            if res and res.get("executed"):
                 slots_available -= 1
-                if slots_available <= 0:
-                    break
 
         self._run_options_cycle()
 
@@ -812,31 +878,22 @@ class TradingLoop:
     # FIX 6 - Regime check integrated directly
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _regime_checked_analyse(self, symbol: str,
-                                  kz_name: str = "") -> Optional[dict]:
-        """
-        New Gate Stack (v10.5):
-        1. Calendar Gate (News blackout)
-        2. Prop Firm Guard
-        3. Regime Gate & Routing
-        """
-        # ── 1. Calendar Gate ──────────────────────────────────────────────
+    def _regime_checked_collect(self, symbol: str,
+                                kz_name: str = "",
+                                scanner_score: float = 50.0) -> List[dict]:
+        """Run Calendar, PropFirm, and Regime gates and return ranked trade candidates."""
         blackout_status = self.calendar.is_blackout_now(symbol)
         if blackout_status.get("blackout"):
             logger.info(f"[TradingLoop] {symbol}: Blocked by Economic Calendar - {blackout_status.get('reason')}")
-            return None
+            return []
 
-        # ── 2. Prop Firm Guard ────────────────────────────────────────────
-        # Run with dummy 1.0% risk to get the scaling ratio
         guard_result = self.prop_firm_guard.check_trade(risk_pct=1.0, symbol=symbol)
         if not guard_result["allowed"]:
             logger.info(f"[TradingLoop] {symbol}: Prop Firm Guard blocked: {guard_result['reason']}")
-            return None
-            
-        # If guard scaled it down (e.g., 0.5%), the multiplier is 0.5
+            return []
+
         prop_risk_multiplier = guard_result["scaled_risk_pct"]
 
-        # ── 3. Regime Gate ────────────────────────────────────────────────
         regime = "UNKNOWN"
         try:
             from ml.regime_classifier import regime_model
@@ -853,21 +910,37 @@ class TradingLoop:
         if self._volatile_override:
             prop_risk_multiplier *= 0.5
 
-        # ── 4. Routing ────────────────────────────────────────────────────
-        from config.config import get_asset_params
-        is_gold = get_asset_params(symbol).get("label") == "Gold"
+        from core.strategy_registry import get_strategies_for_symbol, get_strategy_for_symbol
+        try:
+            matching_strats = get_strategies_for_symbol(symbol, only_active=True)
+        except Exception:
+            matching_strats = []
+        if not matching_strats:
+            single = get_strategy_for_symbol(symbol, only_active=True)
+            matching_strats = [single] if single else []
 
-        # Always check for SMC (Smart Money Concepts) or Gold setups first.
-        # SMC works well in ranges too (sweeps of range highs/lows).
-        smc_result = self._analyse_and_execute(symbol, kz_name, prop_risk_multiplier)
-        if smc_result:
-            return smc_result
-            
-        # If no SMC setup was found, and the market is RANGING, fallback to Mean Reversion
-        if regime == "RANGING":
-            return None  # mean_reversion_ranging removed (not live-ready)
-            
-        logger.info(f"[TradingLoop] {symbol}: No live setup found. Skipping.")
+        cands: List[dict] = []
+        for active_strat in matching_strats:
+            cand = self._prepare_trade_candidate(
+                symbol, active_strat, kz_name, prop_risk_multiplier,
+                regime=regime, scanner_score=scanner_score,
+            )
+            if cand is not None:
+                cands.append(cand)
+        return cands
+
+    def _regime_checked_analyse(self, symbol: str,
+                                  kz_name: str = "") -> Optional[dict]:
+        """Single-symbol gate + immediate execution wrapper (used by watchlist/tests)."""
+        cands = self._regime_checked_collect(symbol, kz_name)
+        if not cands:
+            logger.info(f"[TradingLoop] {symbol}: No live setup found. Skipping.")
+            return None
+        cands.sort(key=lambda c: c.get("rank_score", 0.0), reverse=True)
+        for cand in cands:
+            res = self._execute_prepared_candidate(cand)
+            if res and res.get("executed"):
+                return res
         return None
 
     def _reconcile_mt5_closed(self, pos: dict) -> bool:
@@ -924,6 +997,22 @@ class TradingLoop:
                 r_multiple=round(r_mult, 4),
                 outcome=outcome,
             )
+            try:
+                from core.database_manager import db
+                db.record_tca(
+                    symbol=pos["symbol"],
+                    direction=pos.get("direction", "buy"),
+                    expected_price=float(pos.get("current_tp") if outcome == "take_profit" and pos.get("current_tp") else (pos.get("current_sl") if outcome == "stop_loss" and pos.get("current_sl") else exit_px)),
+                    fill_price=float(exit_px),
+                    side="exit",
+                    trade_id=pos["trade_id"],
+                    signal_id=pos.get("signal_id"),
+                    strategy_id=pos.get("strategy_id"),
+                    risk_dist=sl_dist,
+                    exchange=pos.get("exchange"),
+                )
+            except Exception:
+                pass
             logger.info(f"[TradingLoop] Reconciled closed MT5 position {pos['symbol']} (#{ticket}) → {outcome} ({r_mult:+.2f}R)")
             return True
         except Exception as e:
@@ -958,6 +1047,16 @@ class TradingLoop:
     def _evaluate_single_strategy(self, symbol: str, active_strat: dict,
                                   kz_name: str = "",
                                   prop_risk_multiplier: float = 1.0) -> Optional[dict]:
+        cand = self._prepare_trade_candidate(symbol, active_strat, kz_name, prop_risk_multiplier)
+        if cand is None:
+            return None
+        return self._execute_prepared_candidate(cand)
+
+    def _prepare_trade_candidate(self, symbol: str, active_strat: dict,
+                                 kz_name: str = "",
+                                 prop_risk_multiplier: float = 1.0,
+                                 regime: str = "UNKNOWN",
+                                 scanner_score: float = 50.0) -> Optional[dict]:
         from core.strategy_registry import is_live_ready
         strategy_id_for_signal = active_strat["id"]
         if not is_live_ready(strategy_id_for_signal):
@@ -1018,7 +1117,9 @@ class TradingLoop:
         # Unified dynamic execution for all live-ready Strategy subclasses (uploaded or registered)
         import math
         try:
-            sigs = strat_obj.generate(df_primary)
+            sigs = self._generate_strategy_signals(
+                strat_obj, df_primary, symbol, strat_tf, df_1h=df_1h, df_4h=df_4h
+            )
             last_dir = int(sigs.direction[-1]) if len(sigs.direction) else 0
             if last_dir == 0:
                 return None
@@ -1230,12 +1331,17 @@ class TradingLoop:
             risk_pct = round(risk_pct * prop_risk_multiplier, 4)
             logger.info(f"[TradingLoop] {symbol}: Prop Firm guard scaled risk by {prop_risk_multiplier}x to {risk_pct}%")
 
-        # ── Portfolio-level risk gate (single authoritative correlation/heat check) ─
+        # Apply empirical correlation size adjustment (0.5x on moderate corr)
+        corr_scale = 1.0
         try:
             from risk.portfolio_risk_engine import get_portfolio_risk
-            pr_ok, pr_reason = get_portfolio_risk().can_add_position(
-                symbol, risk_pct, direction
-            )
+            pr = get_portfolio_risk()
+            if hasattr(pr, "get_size_adjustment"):
+                corr_scale, corr_msg = pr.get_size_adjustment(symbol, direction)
+                if 0.0 < corr_scale < 1.0:
+                    risk_pct = round(risk_pct * corr_scale, 4)
+                    logger.info(f"[TradingLoop] {symbol}: {corr_msg} -> risk={risk_pct:.2f}%")
+            pr_ok, pr_reason = pr.can_add_position(symbol, risk_pct, direction)
             if not pr_ok:
                 logger.info(f"[TradingLoop] {symbol}: Portfolio gate - {pr_reason}")
                 self._log_signal(symbol, "skip", f"Portfolio: {pr_reason}",
@@ -1400,6 +1506,63 @@ class TradingLoop:
         signal_id = str(uuid.uuid4())[:8].upper()
         validated["signal_id"] = signal_id
 
+        # Composite batch ranking score: confidence * grade_weight * expected_rr * regime_fit * corr_scale
+        grade_w = {"A+": 1.3, "A": 1.15, "B+": 1.0, "B": 0.85}.get(grade, 1.0)
+        sl_d_rank = abs(float(entry_ref) - float(validated["stop_loss"]))
+        tp_ref_rank = validated.get("take_profit_2") or validated.get("take_profit")
+        rr_rank = (abs(float(tp_ref_rank) - float(entry_ref)) / sl_d_rank) if (tp_ref_rank and sl_d_rank > 0) else 2.0
+        regime_fit = 0.85 if regime == "RANGING" else (0.90 if regime == "VOLATILE" else 1.05)
+        rank_score = float(confidence) * grade_w * min(4.0, max(1.0, rr_rank)) * regime_fit * float(corr_scale) * (0.8 + 0.004 * float(scanner_score))
+
+        return {
+            "rank_score": round(rank_score, 4),
+            "symbol": symbol,
+            "direction": direction,
+            "risk_pct": risk_pct,
+            "validated": validated,
+            "current_price": current_price,
+            "entry_ref": entry_ref,
+            "live_spread": live_spread,
+            "exchange_name": exchange_name,
+            "strategy_id": strategy_id_for_signal,
+            "confidence": confidence,
+            "grade_str": grade_str,
+            "context": context,
+            "df_primary": df_primary,
+            "df_1h": df_1h,
+            "signal_id": signal_id,
+        }
+
+    def _execute_prepared_candidate(self, cand: dict) -> Optional[dict]:
+        symbol = cand["symbol"]
+        direction = cand["direction"]
+        risk_pct = cand["risk_pct"]
+        validated = cand["validated"]
+        current_price = cand["current_price"]
+        entry_ref = cand["entry_ref"]
+        live_spread = cand["live_spread"]
+        exchange_name = cand["exchange_name"]
+        strategy_id_for_signal = cand["strategy_id"]
+        confidence = cand["confidence"]
+        grade_str = cand["grade_str"]
+        context = cand["context"]
+        df_1h = cand["df_1h"]
+        signal_id = cand["signal_id"]
+
+        # Re-check portfolio heat & correlation immediately before execution
+        # (earlier candidates in the same ranked batch may have opened positions)
+        try:
+            from risk.portfolio_risk_engine import get_portfolio_risk
+            pr_ok, pr_reason = get_portfolio_risk().can_add_position(symbol, risk_pct, direction)
+            if not pr_ok:
+                logger.info(f"[TradingLoop] {symbol}: Batch re-check blocked - {pr_reason}")
+                self._log_signal(symbol, "skip", f"Portfolio(batch): {pr_reason}",
+                                 confidence, grade_str, context, df_1h=cand["df_primary"])
+                return None
+        except Exception as e:
+            logger.error(f"[TradingLoop] {symbol}: Batch portfolio check failed: {e!r}")
+            return None
+
         # ── v12: Multi-Agent Council Gate (opt-in via ENABLE_PRETRADE_COUNCIL) ─
         # When disabled (default), deterministic Quant strategies trade normally with 0 LLM tokens.
         if os.environ.get("ENABLE_PRETRADE_COUNCIL", "false").lower() == "true":
@@ -1498,10 +1661,35 @@ class TradingLoop:
         else:
             logger.debug(f"[TradingLoop] {symbol}: Pre-trade AI council bypassed (ENABLE_PRETRADE_COUNCIL=false)")
 
+        validated["expected_price"]       = entry_ref
+        validated["expected_spread"]      = live_spread
+        exec_t0 = time.perf_counter()
         result = self._execute(validated, current_price)
+        exec_latency_ms = (time.perf_counter() - exec_t0) * 1000.0
 
         if result and result.get("status") in ("filled", "paper_filled"):
             self._trades_today += 1
+            try:
+                from core.database_manager import db
+                fill_px = float(result.get("fill_price") or entry_ref or current_price)
+                sl_px = float(validated.get("stop_loss") or 0.0)
+                rd_val = abs(float(entry_ref) - sl_px) if sl_px > 0 else None
+                db.record_tca(
+                    symbol=symbol,
+                    direction=direction,
+                    expected_price=float(entry_ref),
+                    fill_price=fill_px,
+                    side="entry",
+                    trade_id=result.get("trade_id"),
+                    signal_id=signal_id,
+                    strategy_id=strategy_id_for_signal,
+                    expected_spread=live_spread,
+                    risk_dist=rd_val,
+                    latency_ms=exec_latency_ms,
+                    exchange=exchange_name,
+                )
+            except Exception:
+                pass
             self._log_signal(symbol, "traded", "Executed",
                              confidence, grade_str, context,
                              validated=validated, df_1h=df_1h,
@@ -1731,35 +1919,6 @@ class TradingLoop:
                     still_pending.append(item)
 
         self._watchlist = still_pending
-
-    # ─────────────────────────────────────────────────────────────────────────
-    # CORRELATION GUARD - unchanged
-    # ─────────────────────────────────────────────────────────────────────────
-
-    def _correlation_check(self, symbol: str, direction: str) -> tuple:
-        try:
-            from core.position_tracker import positions
-            from config.config import RISK
-
-            max_corr    = RISK.get("max_correlated_exposure_pct", 2.0)
-            usd_long    = {"EURUSD=X", "GBPUSD=X", "AUDUSD=X", "XAUUSD=X", "BTCUSDT", "ETHUSDT"}
-            usd_short   = {"USDJPY=X", "USDCAD=X", "USDCHF=X"}
-            total_risk  = 0.0
-
-            for pos in positions.get_all():
-                same_dir = (
-                    pos["direction"] in ("buy","long") and direction in ("buy","long")
-                ) or (
-                    pos["direction"] in ("sell","short") and direction in ("sell","short")
-                )
-                if same_dir and pos["symbol"] in (usd_long | usd_short):
-                    total_risk += pos.get("risk_pct", 1.0)
-
-            if total_risk >= max_corr:
-                return False, f"Correlated {total_risk:.1f}% >= limit {max_corr}%"
-            return True, "OK"
-        except Exception:
-            return True, "OK"
 
     # ─────────────────────────────────────────────────────────────────────────
     # HELPERS

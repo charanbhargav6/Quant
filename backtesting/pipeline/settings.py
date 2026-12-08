@@ -52,7 +52,7 @@ USE_EXIT_SPREAD    = _b("USE_EXIT_SPREAD", True)       # evaluate spread at exit
 SWAP_LONG_R_DAY    = _f("SWAP_LONG_R_DAY", 0.0)        # overnight swap cost in R per calendar day (long)
 SWAP_SHORT_R_DAY   = _f("SWAP_SHORT_R_DAY", 0.0)       # overnight swap cost in R per calendar day (short)
 TRIPLE_WED_SWAP    = _b("TRIPLE_WED_SWAP", True)       # 3x rollover swap on Wednesday night FX rollovers
-DEFAULT_FRICTION_PROFILE = _s("FRICTION_PROFILE", "zero")  # "zero" | "ecn" | "conservative"
+DEFAULT_FRICTION_PROFILE = _s("FRICTION_PROFILE", "ecn")  # "zero" | "ecn" | "conservative"
 
 FRICTION_PROFILES = {
     "zero": {

@@ -72,6 +72,22 @@ class SimConfig:
     volume_max: float = 100.0
     enforce_lookahead_with_strategy_exit: bool = False
 
+def _is_live_resolvable_aux_symbol(sym: str) -> bool:
+    try:
+        from config.config import INSTRUMENTS
+        if sym in INSTRUMENTS:
+            return True
+    except Exception:
+        pass
+    try:
+        from brokers.mt5_agent import SYMBOL_MAP
+        if sym in SYMBOL_MAP:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_data: dict = None) -> tuple[bool, list[str]]:
     """
     Determine whether this backtest run uses ONLY execution capabilities mirrored
@@ -79,8 +95,9 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_dat
 
     TradingLoop + MT5Agent support strategy risk_dist, tp_dist, exit_signal,
     exit_stop_px, trail_atr_mult, max_hold_bars, eod_flatten, limit/stop orders,
-    and size_mult. Remaining backtest-only features are reverse_on_signal,
-    non-additive sizing modes, and multi_asset_context.
+    size_mult, and live AUX_SYMBOLS via generate_with_context(). Remaining
+    backtest-only features are reverse_on_signal, non-additive sizing modes,
+    and undeclared/non-live multi_asset_context.
     """
     reasons: list[str] = []
     if getattr(strategy, "ALLOW_REVERSAL", False) or cfg.reverse_on_signal:
@@ -88,7 +105,12 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_dat
     if getattr(cfg, "sizing_mode", "additive_r") != "additive_r":
         reasons.append(f"sizing_mode:{cfg.sizing_mode}")
     if strategy.uses_context() or aux_data:
-        reasons.append("multi_asset_context")
+        declared_aux = tuple(getattr(strategy, "AUX_SYMBOLS", ()) or ())
+        aux_keys = tuple((aux_data or {}).keys())
+        has_declared_live_aux = bool(declared_aux) and all(_is_live_resolvable_aux_symbol(s) for s in declared_aux)
+        keys_match_live = (not aux_keys) or all(_is_live_resolvable_aux_symbol(k) for k in aux_keys)
+        if not (has_declared_live_aux and keys_match_live):
+            reasons.append("multi_asset_context")
     return (len(reasons) == 0), sorted(set(reasons))
 
 def _count_rollover_days(entry_ns: int, exit_ns: int, triple_wed: bool = True) -> float:

@@ -415,34 +415,45 @@ class NewsTrader:
                              risk_pct: float, rr: float,
                              reason: str, trade_type: str):
         """
-        Fire a live trade through the broker router with news-specific params.
+        Fire a news trade through RiskAgent + PortfolioRiskEngine + PropFirmGuard + PositionTracker
+        so news trades obey all portfolio heat, correlation, and DD limits.
         """
         try:
-            from brokers.broker_router import get_router
+            from risk.portfolio_risk_engine import get_portfolio_risk
+            from core.prop_firm_guard import PropFirmGuard
+            from config.config import PROP_FIRM, ACCOUNT_SIZE
             from brokers.mt5_agent import get_mt5
-            import MetaTrader5 as mt5
 
+            pr_ok, pr_reason = get_portfolio_risk().can_add_position(symbol, risk_pct, direction)
+            if not pr_ok:
+                logger.info(f"[NewsTrader] Portfolio gate blocked {symbol}: {pr_reason}")
+                return
+
+            guard = PropFirmGuard(firm=PROP_FIRM, account_size=ACCOUNT_SIZE)
             agent = get_mt5()
             if not agent.ensure_connected():
                 logger.warning("[NewsTrader] MT5 not connected — skipping news trade")
                 return
 
-            # Get live price
+            account_info = agent.get_account_info()
+            equity = float(account_info["equity"]) if account_info else float(ACCOUNT_SIZE)
+            guard.update_equity(equity)
+            g_res = guard.check_trade(risk_pct=risk_pct, symbol=symbol)
+            if not g_res.get("allowed"):
+                logger.info(f"[NewsTrader] PropFirmGuard blocked {symbol}: {g_res.get('reason')}")
+                return
+            eff_risk_pct = float(g_res.get("scaled_risk_pct", 1.0)) * float(risk_pct)
+
             price = self._get_current_price(symbol)
             if not price:
                 return
 
-            account_info = agent.get_account_info()
-            equity = account_info["equity"] if account_info else 10000
-
-            # Calculate SL/TP based on ATR
             atr_sl_pips = {
                 "EURUSD=X": 0.0020,  "GBPUSD=X": 0.0025,
                 "USDJPY=X": 0.20,    "XAUUSD=X": 3.00,
                 "BTCUSDT":  200.0,
             }.get(symbol, 0.0020)
 
-            pip = PIP_SIZE.get(symbol, 0.0001)
             if direction == "buy":
                 sl = round(price - atr_sl_pips, 5)
                 tp = round(price + atr_sl_pips * rr, 5)
@@ -453,10 +464,13 @@ class NewsTrader:
             lot_size = agent.calculate_lot_size(
                 crave_symbol=symbol,
                 equity=equity,
-                risk_pct=risk_pct,
+                risk_pct=eff_risk_pct,
                 entry=price,
                 sl=sl,
             )
+            if lot_size <= 0:
+                logger.info(f"[NewsTrader] Lot size 0 for {symbol} — skipped")
+                return
 
             result = agent.place_order(
                 crave_symbol=symbol,
@@ -468,12 +482,34 @@ class NewsTrader:
             )
 
             if result.get("status") == "filled":
+                try:
+                    import uuid
+                    from core.position_tracker import positions
+                    positions.open({
+                        "trade_id": str(uuid.uuid4())[:8].upper(),
+                        "symbol": symbol,
+                        "direction": direction,
+                        "entry": result.get("fill_price", price),
+                        "entry_price": result.get("fill_price", price),
+                        "stop_loss": sl,
+                        "take_profit": tp,
+                        "take_profit_2": tp,
+                        "lot_size": result.get("volume", lot_size),
+                        "risk_pct": eff_risk_pct,
+                        "grade": "A",
+                        "exchange": "mt5",
+                        "is_paper": False,
+                        "strategy_id": f"news_{trade_type}",
+                        "mt5_ticket": result.get("ticket"),
+                    })
+                except Exception as pe:
+                    logger.warning(f"[NewsTrader] PositionTracker mirror failed: {pe}")
+
                 logger.info(
                     f"[NewsTrader] ✅ {trade_type.upper()} FILLED: "
                     f"{symbol} {direction.upper()} @ {result['fill_price']} "
                     f"| {reason}"
                 )
-                # Notify Telegram
                 try:
                     from interfaces.telegram_interface import tg
                     tg.send(

@@ -387,10 +387,25 @@ def run_job(jid):
             _fric = _resolve_friction(symbol, opts, eff_csize is not None and float(eff_csize) > 0)
             _commission_lot = _fric["commission_per_lot"]
             _slippage_frac = _fric["slippage_frac"]
+            aux_data = {}
+            aux_syms = list(opts.get("aux_symbols") or getattr(strat, "AUX_SYMBOLS", ()) or ())
+            for asym in aux_syms:
+                if not asym or asym == symbol:
+                    continue
+                try:
+                    a_dp = (opts.get("data_paths") or {}).get(asym) if isinstance(opts.get("data_paths"), dict) else None
+                    abars, aq, _, _ = _load_symbol_data(
+                        asym, days, opts, a_dp, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel
+                    )
+                    if abars is not None and not abars.empty:
+                        aux_data[asym] = abars
+                except Exception as _ax:
+                    st.log(f"aux symbol {asym} load failed: {_ax}", "warn")
             ctx = BacktestContext(bars, symbol, strat, contract_size=eff_csize,
                                  deposit=_deposit, leverage=_leverage,
                                  commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
-                                 bar_minutes=bar_minutes, d1_mode=_d1_mode)
+                                 bar_minutes=bar_minutes, d1_mode=_d1_mode,
+                                 aux_data=aux_data or None)
             ctx.base_cfg = ctx.config(
                 swap_long_per_day_r=_fric["swap_long_r_day"],
                 swap_short_per_day_r=_fric["swap_short_r_day"],
@@ -405,7 +420,8 @@ def run_job(jid):
             st.log("contract_size missing in symbol meta; commission=0 assumed unverified for USD/lot sizing", "warn")
         st.phase_progress("data", 0.96, "look-ahead guard (signals must not change with future data)")
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
-        cz = causality_check(strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes)
+        cz = causality_check(strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes,
+                             aux_data=aux_data or None)
         dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars sampled"},
                    {"name": "data coverage", "value": q["coverage"], "op": ">=", "threshold": S.MIN_COVERAGE, "ok": True, "note": f"volume = {q['volume_kind']}"}]
         if ctx.contract_size_missing:
@@ -435,6 +451,7 @@ def run_job(jid):
                 deposit=_deposit, leverage=_leverage,
                 commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                 bar_minutes=bar_minutes, d1_mode=_d1_mode,
+                aux_data=aux_data or None,
             )
             _is_ctx.base_cfg = _is_ctx.config(
                 swap_long_per_day_r=_fric["swap_long_r_day"],

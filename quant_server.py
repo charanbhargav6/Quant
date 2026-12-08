@@ -4884,6 +4884,20 @@ def api_candidates():
     """Alias: candidate strategies (redirects to strategies/candidates)."""
     return api_strategy_candidates()
 
+@app.route("/api/tca/summary")
+def api_tca_summary():
+    """Realized live execution slippage & latency telemetry."""
+    db = get_db_agent()
+    if not db:
+        return jsonify({"ok": False, "error": "Database unavailable"}), 503
+    sym = request.args.get("symbol") or None
+    sid = request.args.get("strategy_id") or None
+    try:
+        days = int(request.args.get("days", 30))
+    except Exception:
+        days = 30
+    return jsonify({"ok": True, **db.get_tca_summary(symbol=sym, strategy_id=sid, days=days)})
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ENTRYPOINT

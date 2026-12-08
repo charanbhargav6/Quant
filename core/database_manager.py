@@ -197,6 +197,26 @@ CREATE TABLE IF NOT EXISTS mt5_order_claims (
     updated_at      TEXT    DEFAULT (datetime('now'))
 );
 
+-- ── Transaction Cost Analysis (TCA) telemetry ───────────────────────────────
+CREATE TABLE IF NOT EXISTS tca_records (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trade_id        TEXT,
+    signal_id       TEXT,
+    symbol          TEXT    NOT NULL,
+    strategy_id     TEXT,
+    direction       TEXT    NOT NULL,
+    side            TEXT    NOT NULL DEFAULT 'entry', -- entry | exit
+    expected_price  REAL    NOT NULL,
+    fill_price      REAL    NOT NULL,
+    expected_spread REAL,
+    slippage_px     REAL    NOT NULL,
+    slippage_r      REAL,
+    risk_dist       REAL,
+    latency_ms      REAL,
+    exchange        TEXT,
+    created_at      TEXT    DEFAULT (datetime('now'))
+);
+
 -- ── Indices for common queries ───────────────────────────────────────────────
 CREATE INDEX IF NOT EXISTS idx_trades_symbol    ON trades(symbol);
 CREATE INDEX IF NOT EXISTS idx_trades_open_time ON trades(open_time);
@@ -204,6 +224,7 @@ CREATE INDEX IF NOT EXISTS idx_signals_symbol   ON signals(symbol);
 CREATE INDEX IF NOT EXISTS idx_signals_time     ON signals(signal_time);
 CREATE INDEX IF NOT EXISTS idx_ohlcv_lookup     ON ohlcv(symbol, timeframe, time);
 CREATE INDEX IF NOT EXISTS idx_positions_symbol ON positions(symbol);
+CREATE INDEX IF NOT EXISTS idx_tca_symbol_time  ON tca_records(symbol, created_at);
 """
 
 
@@ -256,6 +277,14 @@ class DatabaseManager:
             except Exception as e:
                 logger.error(f"[DB] Account schema migration failed: {e}")
                 raise
+            # Ensure strategy_id column exists on trades table (idempotent)
+            try:
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(trades)").fetchall()}
+                if "strategy_id" not in cols:
+                    conn.execute("ALTER TABLE trades ADD COLUMN strategy_id TEXT")
+                    conn.commit()
+            except Exception:
+                pass
             logger.info("[DB] Schema verified.")
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -482,13 +511,17 @@ class DatabaseManager:
         # User requested zero dummy data to be stored.
         trade_id = trade.get("trade_id", str(uuid.uuid4())[:8])
         try:
+            notes_blob = dict(trade.get("notes") or {}) if isinstance(trade.get("notes"), dict) else {"raw": trade.get("notes")}
+            if trade.get("strategy_id") and "strategy_id" not in notes_blob:
+                notes_blob["strategy_id"] = trade.get("strategy_id")
             self.execute("""
                 INSERT OR REPLACE INTO trades (
                     trade_id, symbol, direction, entry_price, exit_price,
                     stop_loss, tp1_price, tp2_price, lot_size, r_multiple,
                     outcome, grade, confidence, exchange, is_paper,
-                    open_time, close_time, hold_duration_h, pnl_pct, node, notes
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    open_time, close_time, hold_duration_h, pnl_pct, node,
+                    strategy_id, notes
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (
                 trade.get("trade_id"),
                 trade.get("symbol"),
@@ -510,7 +543,8 @@ class DatabaseManager:
                 trade.get("hold_duration_h"),
                 trade.get("pnl_pct"),
                 trade.get("node"),
-                json.dumps(trade.get("notes", {})),
+                trade.get("strategy_id"),
+                json.dumps(notes_blob),
             ))
             return True
         except Exception as e:
@@ -930,6 +964,121 @@ class DatabaseManager:
 
     def unlock_live(self, account_login: str) -> None:
         self.kv_set(f"live_unlocked:{account_login}", "1")
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # TRANSACTION COST ANALYSIS (TCA)
+    # ─────────────────────────────────────────────────────────────────────────
+
+    def record_tca(
+        self,
+        *,
+        symbol: str,
+        direction: str,
+        expected_price: float,
+        fill_price: float,
+        side: str = "entry",
+        trade_id: Optional[str] = None,
+        signal_id: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        expected_spread: Optional[float] = None,
+        risk_dist: Optional[float] = None,
+        latency_ms: Optional[float] = None,
+        exchange: Optional[str] = None,
+    ) -> bool:
+        """Persist realized fill slippage vs expected price for live TCA calibration."""
+        try:
+            exp_px = float(expected_price)
+            f_px = float(fill_price)
+            if exp_px <= 0 or f_px <= 0:
+                return False
+            is_buy = str(direction or "").lower() in ("buy", "long")
+            if side == "entry":
+                # Positive slippage_px means worse fill than expected
+                slip_px = (f_px - exp_px) if is_buy else (exp_px - f_px)
+            else:
+                # For exit: selling at lower price than expected is adverse for buys
+                slip_px = (exp_px - f_px) if is_buy else (f_px - exp_px)
+            rd = float(risk_dist) if (risk_dist is not None and float(risk_dist) > 0) else None
+            slip_r = round(slip_px / rd, 6) if rd else None
+            with self._write_lock:
+                self.execute(
+                    """
+                    INSERT INTO tca_records
+                    (trade_id, signal_id, symbol, strategy_id, direction, side,
+                     expected_price, fill_price, expected_spread, slippage_px,
+                     slippage_r, risk_dist, latency_ms, exchange)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        trade_id, signal_id, symbol, strategy_id, direction, side,
+                        round(exp_px, 6), round(f_px, 6),
+                        round(float(expected_spread), 6) if expected_spread is not None else None,
+                        round(slip_px, 6), slip_r,
+                        round(rd, 6) if rd else None,
+                        round(float(latency_ms), 2) if latency_ms is not None else None,
+                        exchange,
+                    ),
+                )
+            return True
+        except Exception as e:
+            logger.debug(f"[DB] record_tca failed (non-fatal): {e}")
+            return False
+
+    def get_tca_summary(
+        self,
+        symbol: Optional[str] = None,
+        strategy_id: Optional[str] = None,
+        days: int = 30,
+    ) -> Dict[str, Any]:
+        """Return aggregate live slippage & latency telemetry over the last N days."""
+        clauses = ["created_at >= datetime('now', ?)"]
+        params: list = [f"-{max(1, int(days))} days"]
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol)
+        if strategy_id:
+            clauses.append("strategy_id = ?")
+            params.append(strategy_id)
+        where_sql = " AND ".join(clauses)
+        rows = self.query(
+            f"SELECT symbol, strategy_id, side, slippage_px, slippage_r, expected_spread, latency_ms, created_at "
+            f"FROM tca_records WHERE {where_sql} ORDER BY id DESC LIMIT 500",
+            tuple(params),
+        )
+        if not rows:
+            return {"count": 0, "days": days, "avg_slippage_r": 0.0, "avg_slippage_px": 0.0,
+                    "avg_latency_ms": 0.0, "by_symbol": {}, "recent": []}
+        slip_r_vals = [float(r["slippage_r"]) for r in rows if r.get("slippage_r") is not None]
+        slip_px_vals = [float(r["slippage_px"]) for r in rows if r.get("slippage_px") is not None]
+        lat_vals = [float(r["latency_ms"]) for r in rows if r.get("latency_ms") is not None]
+        by_sym: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            s = r["symbol"]
+            b = by_sym.setdefault(s, {"count": 0, "_sr": [], "_spx": [], "_lat": []})
+            b["count"] += 1
+            if r.get("slippage_r") is not None:
+                b["_sr"].append(float(r["slippage_r"]))
+            if r.get("slippage_px") is not None:
+                b["_spx"].append(float(r["slippage_px"]))
+            if r.get("latency_ms") is not None:
+                b["_lat"].append(float(r["latency_ms"]))
+        by_symbol_out = {}
+        for s, b in by_sym.items():
+            by_symbol_out[s] = {
+                "count": b["count"],
+                "avg_slippage_r": round(sum(b["_sr"]) / len(b["_sr"]), 5) if b["_sr"] else None,
+                "avg_slippage_px": round(sum(b["_spx"]) / len(b["_spx"]), 6) if b["_spx"] else 0.0,
+                "avg_latency_ms": round(sum(b["_lat"]) / len(b["_lat"]), 1) if b["_lat"] else None,
+            }
+        return {
+            "count": len(rows),
+            "days": int(days),
+            "avg_slippage_r": round(sum(slip_r_vals) / len(slip_r_vals), 5) if slip_r_vals else 0.0,
+            "avg_slippage_px": round(sum(slip_px_vals) / len(slip_px_vals), 6) if slip_px_vals else 0.0,
+            "avg_latency_ms": round(sum(lat_vals) / len(lat_vals), 1) if lat_vals else 0.0,
+            "by_symbol": by_symbol_out,
+            "recent": rows[:20],
+        }
 
     def vacuum(self):
         """Reclaim disk space after deletions. Run weekly."""
