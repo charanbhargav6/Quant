@@ -114,4 +114,9 @@ backtests.zip
 
 # Runtime autopsy/diagnostic snapshots
 State/autopsies/
+State/postmortems/
+State/recaps/
+State/closed_trade_ids.json
+State/ai_benchmark_report.json
+*.pid
 State/crave_paper_state.json

@@ -30,3 +30,30 @@
      - Timestamp precision (`pd.DatetimeIndex(...).as_unit("ns")`) for Pandas 2/3/4 safety.
      - Causal HTF pivot confirmation (`avail = ht_ns[i + L] + step_ns`).
      - Live parity requirements for `TradingLoop` execution.
+
+## 2. High-Impact Event Calendar & Multi-Source News / X (Twitter) Intelligence
+
+**Goal:** Build a reliable, production-grade high-impact event calendar and real-time breaking-news detector pulling from X/Twitter, economic calendars, central banks, and financial newswires — feeding unified blackout gates, event-volatility regimes, and risk-checked event strategies (plus historical event timestamps for backtest parity).
+
+### Why Upgrade Existing Prototypes
+- Currently, calendar/news logic is fragmented across `engines/economic_calendar.py` (TradingView + hardcoded 2025–2026 FOMC/RBI dates), `intelligence/news_sentinel.py` (ForexFactory JSON + RSS + NewsAPI/GDELT/GNews with keyword sentiment), `intelligence/x_scraper.py` (public Nitter RSS rotation, which is frequently rate-limited/dead, + naive keyword matching), and `intelligence/news_trader.py` (executes directly via `mt5_agent` bypassing `TradingLoop` / `PortfolioRiskEngine` / `PositionTracker`).
+- Backtests (`backtesting/pipeline/engine.py`) currently have no historical economic-calendar or news-blackout feed (`aux_data`), creating live-vs-backtest divergence around FOMC/CPI/NFP windows.
+
+### Planned Design
+1. **Reliable Multi-Source Ingestion Layer**
+   - **Scheduled Economic Calendar:** Primary + fallback structured feeds (ForexFactory / Investing / TradingView / official central bank ICS/JSON schedules for Fed, ECB, BOE, BOJ, RBI) with Surprise Z-Score tracking (`(Actual - Consensus) / Historical StdDev`), revision tracking, and automatic currency/asset impact mapping.
+   - **X (Twitter) & Social Stream:** Official X API v2 filtered stream (or resilient paid aggregator/relay such as SocialData/Apify/official wire accounts) tracking verified market-moving handles (Fed officials, Treasury, policymakers, macro desks, breaking news wires like `@DeItaone`, `@FirstSquawk`, `@WatcherGuru`) with sub-minute polling/streaming and deduplication.
+   - **Institutional Wire & Official RSS:** SEC/Fed/ECB/BOE/RBI press releases, BLS/BEA release endpoints, exchange status feeds, and GDELT/NewsAPI/Finnhub/Polygon news webhooks.
+
+2. **High-Impact Classification & Surprise Scoring (NLP + LLM Router)**
+   - Replace static keyword matching with a two-stage classifier:
+     - **Stage 1 (Fast Rule/Embedding Filter):** Deduplicate breaking items across X + wires, score source credibility, extract ticker/currency entities (`USD`, `XAU`, `BTC`, `EUR`, `US_EQUITIES`, `IN_EQUITIES`), and detect high-impact event categories (`rate_decision`, `inflation_print`, `labor_report`, `tariff_geopolitics`, `exchange_outage`, `earnings`).
+     - **Stage 2 (LLM/FinBERT Semantic Classifier via `intelligence/llm_router.py`):** Classify `impact_tier` (`critical` / `high` / `medium` / `low`), `directional_bias` + confidence, `horizon` (`spike_minutes` vs `macro_shift`), and generate a structured event card.
+
+3. **Unified Event Calendar Store & Dashboard Integration**
+   - Persist scheduled + unscheduled (breaking X/news) events into SQLite (`Database/crave.db` or a dedicated calendar table) with exact UTC timestamps (`published_utc`, `ingested_utc`, `event_utc`) to preserve point-in-time causality.
+   - Expose `/api/events/calendar` and a live **Event Calendar & Breaking Impact Feed** panel in `dashboard/index.html` showing countdowns, consensus vs actual, X breaking alerts, and active blackout/hedge states.
+
+4. **Risk-Gated Execution & Backtest Parity**
+   - Route all calendar blackouts, volatility size-scaling, and post-news/event trades through `core/trading_loop.py`, `core/risk_agent.py`, and `risk/portfolio_risk_engine.py` (eliminating direct untracked order placement in `news_trader.py`).
+   - Export historical point-in-time event windows into `backtesting/pipeline/data_store.py` (`aux_data["econ_events"]`) so strategies and `BacktestContext` can simulate the exact same pre/post-news blackout and volatility rules offline.

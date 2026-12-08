@@ -1,1 +1,325 @@
-[]
+[
+  {
+    "id": "custom_672cd5db",
+    "name": "Liquidt sweep",
+    "idea": "User-uploaded Python strategy. Class: LiquiditySweepStrategy",
+    "description": "Uploaded Python Strategy (LiquiditySweepStrategy)",
+    "adapter": "custom:custom_672cd5db",
+    "market": "gold",
+    "instruments": [
+      "XAUUSD=X"
+    ],
+    "timeframe": "5m",
+    "risk_per_trade": null,
+    "max_positions": 1,
+    "gate_policy": "agnostic",
+    "execution_rules": {
+      "use_bias": false,
+      "use_mtf": false,
+      "use_legacy_gates": false,
+      "enforce_kill_zones": true,
+      "min_rr": 1.5,
+      "max_open": 1
+    },
+    "partial_stages": [],
+    "class_name": "LiquiditySweepStrategy",
+    "py_file": "D:\\Desktop\\engine\\backtesting\\strategies_custom\\custom_672cd5db.py",
+    "enabled": true,
+    "live_ready": false,
+    "status": "pending_backtest",
+    "created_at": "2026-12-07T04:53:05.186457+00:00",
+    "source": "upload",
+    "ast_warnings": [],
+    "ai_review": {
+      "reviewed": true,
+      "safe": true,
+      "lookahead_risk": false,
+      "summary": "The strategy code contains no hidden unsafe constructs, infinite loops, or obfuscation, and its swing detection logic is causal. No obvious look\u2011ahead leakage is present in the shown helpers.",
+      "concerns": [
+        "The `generate` method is incomplete in the snippet (truncated at `fl`), so full validation of look\u2011ahead bias cannot be performed.",
+        "`PARTIAL_STAGES` is defined as an empty list; downstream code that expects stage definitions may raise errors.",
+        "The early\u2011exit condition `if n < 120` silently returns empty signals, which may hide issues on short datasets."
+      ]
+    },
+    "style": "Intraday",
+    "static_backtest": {},
+    "council_review": {
+      "advisory_only": true,
+      "confidence": 85,
+      "dissent": "No material dissent; all reviewers agree the concept is sound but the implementation is incomplete and untestable without defined parameters and risk controls.",
+      "providers_used": {
+        "DevilsAdvocate": "groq",
+        "Director": "openrouter",
+        "QuantAnalyst": "groq",
+        "RiskManager": "groq"
+      },
+      "reasoning": "The Liquidity Sweep strategy presents a sophisticated multi-level liquidity pool detection framework (PDH/PDL, Asia session, 4H swings, M15 EQH/EQL) with causal mapping and displacement confirmation logic. However, all three specialists flag the same critical gap: the implementation lacks concrete, testable numeric parameters and any enforceable risk management. Key variables (min_sweep_atr, max_sweep_atr, body_mult, sweep confirmation rules) are undefined; no stop-loss, take-profit, risk-per-trade, position sizing, daily loss caps, or regime filters exist. The strategy cannot be backtested or deployed safely in its current state.",
+      "recommendation": "revise",
+      "strategy": "Liquidt sweep",
+      "suggested_changes": [
+        {
+          "param": "min_sweep_atr",
+          "rationale": "Define minimum sweep penetration as 0.2\u00d7ATR to filter noise; aligns with typical liquidity sweep depth on XAUUSD 5m.",
+          "value": "0.2"
+        },
+        {
+          "param": "max_sweep_atr",
+          "rationale": "Cap maximum sweep penetration at 1.5\u00d7ATR to avoid false signals from volatile spikes; provides testable boundary.",
+          "value": "1.5"
+        },
+        {
+          "param": "risk_per_trade",
+          "rationale": "Implement explicit 1% risk-per-trade with ATR-based stop-loss (e.g., 1.5\u00d7ATR from entry) and 2:1 reward:risk take-profit; add daily loss cap of 3% and position sizing by account equity.",
+          "value": "0.01"
+        }
+      ],
+      "summary": "The Liquidity Sweep strategy presents a sophisticated multi-level liquidity pool detection framework (PDH/PDL, Asia session, 4H swings, M15 EQH/EQL) with causal mapping and displacement confirmation logic. However, all three specialists flag the same critical gap: the implementation lacks concrete, testable numeric parameters and any enforceable risk management. Key variables (min_sweep_atr, max_sweep_atr, body_mult, sweep confirmation rules) are undefined; no stop-loss, take-profit, risk-per-trade, position sizing, daily loss caps, or regime filters exist. The strategy cannot be backtested or deployed safely in its current state.",
+      "symbol": "XAUUSD=X",
+      "timestamp": "2026-12-07T04:53:23.784122+00:00",
+      "timing": {
+        "total_s": 18.6
+      },
+      "transcript": {
+        "round1": {
+          "DevilsAdvocate": {
+            "agent": "DevilsAdvocate",
+            "analysis": "{\n  \"stance\": \"caution\",\n  \"confidence\": 82,\n  \"analysis\": \"The uploaded Liquidity Sweep strategy contains a sophisticated conceptual framework (multi\u2011level liquidity pools, ATR\u2011scaled sweep windows, swing\u2011high/low clustering) but it lacks concrete numeric parameters, risk controls, and execution safeguards that are essential for a defensible back\u2011test. The code defines helper functions (ATR, clus",
+            "confidence": 50,
+            "key_points": [],
+            "provider": "groq",
+            "stance": "caution",
+            "suggested_changes": []
+          },
+          "QuantAnalyst": {
+            "agent": "QuantAnalyst",
+            "analysis": "The submitted Liquidity Sweep strategy outlines a sophisticated multi\u2011level liquidity\u2011pool detection and sweep\u2011confirmation logic, but the implementation lacks concrete, testable risk\u2011management parameters and explicit entry/exit rules. Critical variables such as `min_sweep_atr`, `max_sweep_atr`, `body_mult`, `risk_dist`, `tp_dist`, and `sl_atr_buf` are referenced in the docstring but never defined or exposed via `ParamSpec`. Consequently, the back\u2011test will run with default (likely NaN) values, making any reported expectancy unreliable and masking potential cost drag from spreads/slippage. The causal swing detection appears technically causal, yet the use of the future index `c` to label the swing may unintentionally introduce a look\u2011ahead bias if the confirmation candle is assumed to be known at the time of signal generation. Moreover, the strategy does not enforce any stop\u2011loss, take\u2011profit, or position\u2011sizing logic, which are essential for evaluating edge quality and for realistic transaction\u2011cost modeling. Without these, the back\u2011test may overstate gross expectancy and hide decay when moving to out\u2011of\u2011sample data. The code also contains an incomplete `EXECUTION_RULES` dictionary, indicating unfinished implementation. Overall, the concept is promising, but the current state is insufficient for a reliable edge assessment.",
+            "confidence": 78,
+            "key_points": [
+              "Risk\u2011management parameters are referenced but not defined or exposed.",
+              "No explicit stop\u2011loss, take\u2011profit, or position\u2011size logic; risk_per_trade is null.",
+              "Potential look\u2011ahead bias in swing detection due to use of future index for labeling.",
+              "Incomplete execution rules and missing entry/exit condition strings."
+            ],
+            "provider": "groq",
+            "stance": "caution",
+            "suggested_changes": [
+              {
+                "param": "min_sweep_atr",
+                "rationale": "Set a minimum ATR multiplier for wick penetration to filter out noise; expose via ParamSpec with bounds (0.1, 3.0).",
+                "value": "0.5"
+              },
+              {
+                "param": "max_sweep_atr",
+                "rationale": "Cap the sweep size to avoid extreme wicks that may be price spikes; expose with bounds (0.5, 5.0).",
+                "value": "2.0"
+              },
+              {
+                "param": "body_mult",
+                "rationale": "Require confirmation candle body to be at least 1.2\u00d7 the 20\u2011period average body; prevents weak reversals.",
+                "value": "1.2"
+              }
+            ]
+          },
+          "RiskManager": {
+            "agent": "RiskManager",
+            "analysis": "The Liquidity Sweep strategy is conceptually sound but the implementation lacks any concrete risk\u2011management parameters. No explicit stop\u2011loss, take\u2011profit, or risk\u2011per\u2011trade values are defined, and the code does not enforce position sizing, daily loss caps, or regime filters. Without these safeguards the strategy could generate uncontrolled drawdowns, especially on XAUUSD where volatility spikes are common. Additionally, the exit logic is absent, meaning trades may remain open indefinitely or be closed only by the implicit sweep\u2011candle rule, which is insufficient for robust exit mix and profit\u2011taking. The absence of a defined R:R ratio, partial\u2011exit scheme, and regime\u2011stability checks makes the strategy high\u2011risk in its current form.",
+            "confidence": 78,
+            "key_points": [
+              "No explicit stop\u2011loss (SL) or take\u2011profit (TP) distances are coded; risk_per_trade is null.",
+              "Entry trigger relies on ATR multipliers but the actual ATR period and multiplier values are not exposed as parameters.",
+              "Exit conditions are missing; the strategy only mentions a \"sweep candle\" closure without concrete profit\u2011target or time\u2011based exits.",
+              "No position\u2011sizing logic \u2013 the strategy does not limit exposure per trade or per day."
+            ],
+            "provider": "groq",
+            "stance": "caution",
+            "suggested_changes": [
+              {
+                "param": "risk_per_trade",
+                "rationale": "Set a fixed risk of 1% of equity per trade to cap potential loss and standardize position sizing.",
+                "value": "0.01"
+              },
+              {
+                "param": "stop_loss_atr_multiplier",
+                "rationale": "Define SL as 2 * ATR to provide a clear distance based on recent volatility and align with the sweep\u2011wick logic.",
+                "value": "2.0"
+              },
+              {
+                "param": "take_profit_atr_multiplier",
+                "rationale": "Set TP at 2.5 * ATR, yielding an approximate R:R of 1.25, which balances reward against the 2 * ATR SL.",
+                "value": "2.5"
+              }
+            ]
+          }
+        },
+        "round2": {},
+        "round3": {}
+      },
+      "type": "new_strategy_review"
+    }
+  },
+  {
+    "id": "custom_2f14f92f",
+    "name": "Trap Strategy",
+    "idea": "User-uploaded Python strategy. Class: TrapV2Strategy",
+    "description": "Uploaded Python Strategy (TrapV2Strategy)",
+    "adapter": "custom:custom_2f14f92f",
+    "market": "gold",
+    "instruments": [
+      "XAUUSD=X"
+    ],
+    "timeframe": "5m",
+    "risk_per_trade": 1.0,
+    "max_positions": 3,
+    "gate_policy": "agnostic",
+    "execution_rules": {
+      "max_open": 3,
+      "rr": 3.0,
+      "min_rr": 3.0,
+      "use_bias": false,
+      "use_mtf": false,
+      "use_legacy_gates": false,
+      "enforce_kill_zones": false
+    },
+    "partial_stages": [],
+    "class_name": "TrapV2Strategy",
+    "py_file": "D:\\Desktop\\engine\\backtesting\\strategies_custom\\custom_2f14f92f.py",
+    "enabled": true,
+    "live_ready": false,
+    "status": "pending_backtest",
+    "created_at": "2026-12-08T04:41:43.565472+00:00",
+    "source": "upload",
+    "ast_warnings": [],
+    "ai_review": {
+      "reviewed": true,
+      "safe": true,
+      "lookahead_risk": true,
+      "summary": "The class appears free of hidden unsafe constructs, but the causal HTF zone logic may still leak future information if later code uses the returned timestamps incorrectly.",
+      "concerns": [
+        "Potential look\u2011ahead bias: the method returns timestamps (avail) that are later than the current M5 bar; downstream code must ensure it only uses zones after they become available.",
+        "Off\u2011by\u2011one / slicing errors: the sell\u2011zone condition is truncated and may raise a syntax error or miss the intended comparison range.",
+        "No explicit handling of NaNs or zero ATR values could cause division\u2011by\u2011zero or invalid risk calculations.",
+        "Linear loops over resampled data are safe but could become heavy on very long histories; consider vectorizing if performance becomes an issue."
+      ]
+    },
+    "style": "Intraday",
+    "static_backtest": {},
+    "council_review": {
+      "advisory_only": true,
+      "confidence": 78,
+      "dissent": "No specialist endorses proceeding; all converge on CAUTION with high confidence (71-78%).",
+      "providers_used": {
+        "DevilsAdvocate": "groq",
+        "Director": "openrouter",
+        "QuantAnalyst": "groq",
+        "RiskManager": "groq"
+      },
+      "reasoning": "All three specialists flag significant implementation gaps in the TrapV2Strategy: persistent look-ahead leakage in HTF zone construction despite claimed fixes, absent explicit entry/exit/stop-loss/take-profit logic in metadata, and an ATR-based stop-loss without a hard floor. The 5-minute XAUUSD liquidity-sweep concept has merit but the current codebase does not meet production readiness for risk-controlled deployment.",
+      "recommendation": "revise",
+      "strategy": "Trap Strategy",
+      "suggested_changes": [
+        {
+          "param": "htf_zone_construction",
+          "rationale": "Eliminates look-ahead leakage flagged by DevilsAdvocate and QuantAnalyst; ensures zones are built from confirmed data only.",
+          "value": "enforce strict causal indexing using only closed HTF bars (i+L) with verified timestamp alignment"
+        },
+        {
+          "param": "stop_loss_logic",
+          "rationale": "Addresses RiskManager's concern about ATR buffer without floor and QuantAnalyst's missing risk definitions; makes risk per trade auditable.",
+          "value": "add hard floor (e.g., min_atr_mult=0.5) and explicit SL/TP distance parameters with 3:1 R:R enforcement"
+        },
+        {
+          "param": "exit_conditions",
+          "rationale": "Resolves QuantAnalyst and RiskManager flags on missing exit logic; enables realistic backtest and live risk management.",
+          "value": "implement explicit exit_mix (time-based max_hold_bars, trailing stop, partial TP) and publish in metadata"
+        }
+      ],
+      "summary": "All three specialists flag significant implementation gaps in the TrapV2Strategy: persistent look-ahead leakage in HTF zone construction despite claimed fixes, absent explicit entry/exit/stop-loss/take-profit logic in metadata, and an ATR-based stop-loss without a hard floor. The 5-minute XAUUSD liquidity-sweep concept has merit but the current codebase does not meet production readiness for risk-controlled deployment.",
+      "symbol": "XAUUSD=X",
+      "timestamp": "2026-12-08T04:42:23.861876+00:00",
+      "timing": {
+        "total_s": 40.3
+      },
+      "transcript": {
+        "round1": {
+          "DevilsAdvocate": {
+            "agent": "DevilsAdvocate",
+            "analysis": "The TrapV2Strategy relies on high\u2011frequency (5\u2011minute) price action of XAUUSD and a complex multi\u2011time\u2011frame (HTF) liquidity\u2011sweep reversal signal. Several red flags emerge:\n1. **Look\u2011ahead leakage in zone construction** \u2013 the code comments claim a fix, but the implementation still uses future HTF bar indices (`htf_idx[i + L] + step`) that are aligned to the *close* of the confirming bar. In backtests this can still give the algorithm knowledge of price movement that would not be known at trade entry, inflating win rates.\n2. **Parameter space explosion** \u2013 seven tunable parameters (buf_atr, rr, hold_bars, min_risk_atr, no_fri_after_hr, use_books_8, fix_zone_order) with wide ranges create a high\u2011dimensional grid. Without a rigorous out\u2011of\u2011sample validation, the reported performance is likely the result of over\u2011fitting to the historical gold price series.\n3. **Regime sensitivity** \u2013 gold exhibits distinct volatility regimes (e.g., crisis spikes vs. low\u2011vol periods). The strategy uses a fixed ATR buffer (`buf_atr`) and a static risk\u2011to\u2011reward (`rr`) of 3.0, which may be optimal only in a specific volatility regime. No adaptive volatility scaling is present.\n4. **Execution assumptions missing** \u2013 the `EXECUTION_RULES` disable bias, multi\u2011time\u2011frame filters, and kill\u2011zone enforcement. There is no slippage model, order\u2011book depth check, or latency buffer. The `use_books_8` flag toggles a large set of HTF \u201cbooks\u201d but the strategy does not verify that the underlying liquidity actually exists at the intended entry price.\n5. **Weekend leakage mitigation is fragile** \u2013 the fix for weekend look\u2011ahead uses the actual close time of the confirming bar, but the code still references calendar\u2011based offsets (`step`) that may mis\u2011align when holidays or irregular session lengths occur, especially for gold which trades 24/5.\n6. **Risk per trade set to 1\u202f% of equity with no position\u2011sizing guard** \u2013 the `MAX_POSITIONS` limit of 3 can lead to rapid equity drawdown if multiple entries trigger in a low\u2011vol regime, because the strategy does not cap total exposure or adjust size based on recent performance.\n\n**Concrete, testable changes**\n- Replace the causal zone calculation with a strictly forward\u2011looking window: compute HTF swing low/high using only bars that have fully closed *before* the M5 entry bar opens. Add a unit test that asserts `zone_timestamp < entry_timestamp` for every generated signal.\n- Implement a walk\u2011forward cross\u2011validation framework: split the gold dataset into at least 5 rolling windows (e.g., 12\u2011month in\u2011sample, 3\u2011month out\u2011of\u2011sample) and re\u2011optimize parameters only on the in\u2011sample portion. Report average out\u2011of\u2011sample Sharpe, max\u2011drawdown, and win\u2011rate.\n- Add an adaptive ATR multiplier: `buf_atr = base_buf * (current_ATR / median_ATR_90d)`. Test whether this reduces false entries during low\u2011vol periods.\n- Incorporate a realistic slippage model (e.g., 0.5\u202f% of ATR) and a latency buffer of at least one bar. Re\u2011run backtests and compare performance degradation.\n- Enable `enforce_kill_zones` and define kill\u2011zone thresholds (e.g., abort entry if price moves >1\u202fATR against the signal within the first 2 bars). Verify that the kill\u2011zone reduces average loss per losing trade.\n- Add a total exposure cap: limit the sum of risk\u2011adjusted position sizes to \u2264\u202f3\u202f% of equity at any time. Unit\u2011test that the exposure never exceeds this threshold across a full backtest run.\n- Validate weekend handling by creating synthetic data with irregular session gaps and confirming that no zone is generated using future timestamps.\n\nBy applying these safeguards and re\u2011evaluating performance on truly out\u2011of\u2011sample data, the strategy\u2019s robustness can be objectively assessed before any live deployment.",
+            "confidence": 78,
+            "key_points": [
+              "Potential look\u2011ahead leakage in HTF zone calculation",
+              "High dimensional parameter space invites over\u2011fitting",
+              "No adaptive volatility scaling; fixed ATR buffer may fail in regime shifts",
+              "Execution assumptions (slippage, latency, order\u2011book depth) are absent"
+            ],
+            "provider": "groq",
+            "stance": "caution",
+            "suggested_changes": []
+          },
+          "QuantAnalyst": {
+            "agent": "QuantAnalyst",
+            "analysis": "The TrapV2 strategy is a high\u2011frequency (5\u2011minute) liquidity\u2011sweep reversal model that relies on higher\u2011timeframe swing zones. The code attempts to fix a known HTF look\u2011ahead issue, but the public metadata shows no explicit entry/exit logic, stop\u2011loss or take\u2011profit definitions, and the risk\u2011per\u2011trade is set to 1% of equity with a target R:R of 3.0. The parameter space (7 tunable parameters, including buffer ATR, hold bars, and zone\u2011order flags) is fairly large for a single instrument, raising the risk of over\u2011fitting, especially when combined with a maximum of three concurrent positions. Gold on a 5\u2011minute chart typically incurs non\u2011trivial slippage and spread (\u22480.1\u20110.2% per trade), which is not modelled in the provided code. Without a clear cost model, the gross expectancy may be significantly eroded by transaction costs. The strategy also allows up to three open positions, which can amplify drawdowns if multiple reversals fail simultaneously. Overall, the edge appears plausible but is not sufficiently demonstrated; the lack of explicit exit rules and cost considerations, together with a broad parameter grid, suggest a high risk of false positive performance in back\u2011tests.",
+            "confidence": 71,
+            "key_points": [
+              "No explicit entry/exit, stop\u2011loss, or take\u2011profit logic in the metadata \u2013 likely embedded in code but not visible for review.",
+              "Potential look\u2011ahead leakage was addressed, but verification is required to ensure HTF zone alignment truly uses only causal data.",
+              "Parameter space (7 tunables) is large for a single\u2011instrument, 5\u2011minute gold strategy \u2013 high over\u2011fitting risk.",
+              "Risk per trade (1% equity) with up to 3 concurrent positions can lead to >3% exposure, increasing drawdown potential."
+            ],
+            "provider": "groq",
+            "stance": "caution",
+            "suggested_changes": [
+              {
+                "param": "MAX_POSITIONS",
+                "rationale": "Limiting to a single open trade reduces exposure and makes risk\u2011per\u2011trade truly 1% of equity, improving drawdown characteristics.",
+                "value": "1"
+              },
+              {
+                "param": "risk_per_trade",
+                "rationale": "Halving the risk per trade lowers the chance of large equity swings, especially when multiple positions could be opened.",
+                "value": "0.5"
+              },
+              {
+                "param": "hold_bars",
+                "rationale": "Shortening the maximum hold time to ~4\u202fh reduces exposure to overnight gaps and low\u2011liquidity periods.",
+                "value": "48"
+              }
+            ]
+          },
+          "RiskManager": {
+            "agent": "RiskManager",
+            "analysis": "The TrapV2Strategy relies on high\u2011frequency HTF liquidity\u2011sweep signals but lacks explicit stop\u2011loss, take\u2011profit, and exit\u2011mix definitions in the uploaded metadata. The default execution rules enforce a 3:1 R:R, yet the code derives SL from an ATR buffer (buf_atr) without a hard floor, and the minimum risk\u2011ATR (min_risk_atr=0.3) can produce very tight stops on low\u2011volatility days, increasing the probability of premature exits and whipsaw. The strategy permits up to three concurrent positions (MAX_POSITIONS=3) without side\u2011specific caps, which can double exposure if both long and short trades are open simultaneously. No regime filter or volatility guard is present, so the algorithm may fire in ranging markets, leading to high drawdowns. Additionally, the absence of an end\u2011of\u2011day flatten or time\u2011based kill\u2011zone means trades can linger beyond the intended hold period (hold_bars=96 \u2248 8\u202fh on a 5\u2011min chart), potentially exposing capital to overnight gaps. These structural gaps raise the risk of uncontrolled drawdowns and regime instability.",
+            "confidence": 78,
+            "key_points": [
+              "No explicit stop\u2011loss/take\u2011profit parameters; SL derived from ATR buffer can be too tight (min_risk_atr=0.3).",
+              "Maximum concurrent positions (3) are not side\u2011restricted, allowing double\u2011sided exposure.",
+              "Absence of regime or volatility filter means trades may be entered in low\u2011volatility, range\u2011bound markets.",
+              "No time\u2011based exit or EOD flatten; trades can exceed the intended hold period and stay open overnight."
+            ],
+            "provider": "groq",
+            "stance": "caution",
+            "suggested_changes": [
+              {
+                "param": "min_risk_atr",
+                "rationale": "Raise the minimum ATR\u2011based risk floor to avoid overly tight stops on low\u2011volatility days, reducing whipsaw exits.",
+                "value": 0.6
+              },
+              {
+                "param": "risk_per_trade",
+                "rationale": "Halve the per\u2011trade risk to limit drawdown potential, especially with up to three concurrent positions.",
+                "value": 0.5
+              },
+              {
+                "param": "MAX_POSITIONS",
+                "rationale": "Limit total open trades to two to curb overall exposure; optionally enforce side\u2011specific caps (e.g., max_long=1, max_short=1).",
+                "value": 2
+              }
+            ]
+          }
+        },
+        "round2": {},
+        "round3": {}
+      },
+      "type": "new_strategy_review"
+    }
+  }
+]
