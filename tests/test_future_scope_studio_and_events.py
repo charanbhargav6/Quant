@@ -115,6 +115,28 @@ def test_strategy_converter_verify_and_repair_loop():
     assert res["class_name"] == "GoodAiEmaStrat"
     assert res["live_parity"] is True
 
+    # Non-dict EXECUTION_RULES must fail Layer 2/3 validation instead of passing silently
+    from intelligence.strategy_converter import verify_generated_strategy
+    bad_rules_code = _GOOD_CAUSAL_CODE.replace(
+        'EXECUTION_RULES = {"use_bias": False, "use_mtf": False, "use_legacy_gates": False, "min_rr": 1.5, "max_open": 2}',
+        'EXECUTION_RULES = ["not_a_dict"]',
+    )
+    ver_bad = verify_generated_strategy(bad_rules_code)
+    assert ver_bad["ok"] is False and "dict" in ver_bad["error"]
+
+    # Default LLM wrapper must invoke LLMRouter.chat_simple() cleanly
+    import intelligence.strategy_converter as sc
+    import intelligence.llm_router as lr
+    fake_router = MagicMock()
+    fake_router.chat_simple.return_value = ("code_out", "mock", "m1")
+    orig_get = lr.get_llm_router
+    lr.get_llm_router = lambda: fake_router
+    try:
+        assert sc._default_llm_call("sys", "usr") == "code_out"
+        fake_router.chat_simple.assert_called_once()
+    finally:
+        lr.get_llm_router = orig_get
+
 
 def test_api_strategies_generate_code_endpoint(monkeypatch):
     with _stub_qs_deps(monkeypatch):

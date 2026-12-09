@@ -231,21 +231,31 @@
 .time-pill:hover { color: var(--text-secondary); border-color: var(--border-default); }
 .time-pill.active { color: var(--accent-secondary); background: var(--accent-dim); border-color: rgba(59,130,246,0.2); }
 
-/* ── Strategy Card ────────────────────────────────────────── */
+/* ── Strategy Card (Minimalistic 3D Elevation) ────────────── */
 .strategy-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
+  background: linear-gradient(165deg, rgba(22, 31, 48, 0.96) 0%, rgba(12, 18, 30, 0.98) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  border-radius: 14px;
   padding: var(--space-5);
-  cursor: pointer;
-  transition: all var(--transition-md);
+  cursor: default;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease, box-shadow 180ms ease;
   position: relative;
+  box-shadow:
+    0 12px 28px -8px rgba(0, 0, 0, 0.65),
+    0 3px 8px rgba(0, 0, 0, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.09);
 }
 .strategy-card:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-elevated);
-  transform: translateY(-1px);
-  box-shadow: var(--shadow);
+  border-color: rgba(99, 102, 241, 0.38);
+  transform: translateY(-2px);
+  box-shadow:
+    0 18px 36px -10px rgba(0, 0, 0, 0.78),
+    0 0 0 1px rgba(99, 102, 241, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.13);
+}
+.strategy-card.strategy-card-disabled {
+  opacity: 0.62;
+  filter: saturate(0.55);
 }
 
 .strategy-card-header {

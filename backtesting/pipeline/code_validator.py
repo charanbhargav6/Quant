@@ -214,7 +214,7 @@ def ai_review_strategy_code(source: str, class_name: str = "") -> dict:
             "(3) obvious strategy logic issues. "
             'Respond ONLY with compact JSON: {"safe": true/false, "lookahead_risk": true/false, "summary": "1-2 sentences", "concerns": ["..."]}.'
         )
-        prompt = f"Strategy class: {class_name or 'Unknown'}\n\n```python\n{source[:4000]}\n```"
+        prompt = f"Strategy class: {class_name or 'Unknown'}\n\n```python\n{source[:12000]}\n```"
         raw = agent._call_llm(prompt, sys_prompt)
         if not raw:
             return {"reviewed": False, "safe": True, "summary": "AI Council offline — passed Layer 1 AST gate.", "concerns": []}

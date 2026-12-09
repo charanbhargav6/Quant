@@ -311,7 +311,9 @@ def classify_event(
                 raw_llm = llm_fn(sys_prompt, user_prompt)
             else:
                 from intelligence.llm_router import get_llm_router
-                raw_llm, _ = get_llm_router().call(user_prompt, system_prompt=sys_prompt, timeout_s=15, max_tokens=220)
+                raw_llm, _prov, _model = get_llm_router().chat_simple(
+                    user_prompt, system=sys_prompt, timeout=15.0, max_tokens=220, temperature=0.1
+                )
             m = re.search(r"\{.*\}", str(raw_llm or ""), re.S)
             if m:
                 parsed = json.loads(m.group(0))

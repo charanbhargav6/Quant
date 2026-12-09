@@ -79,14 +79,25 @@ def build_live_contract_snapshot() -> str:
     - ParamSpec signature: ParamSpec{param_sig} (access tunable values via `self.params.get("name", default)`)
     - Signals fields: {signal_fields}
       Always initialize with `out = Signals.empty(len(df))` and keep all arrays exact length `len(df)`.
-      * `direction`: int (1=long, -1=short, 0=none) [preallocated array]
-      * `conf`: float in [0.0, 100.0] (use >= 65.0 on entry signals; SimConfig min_confidence default={sim_defaults['min_confidence']}) [preallocated array]
-      * `grade`: int in 1..3 (1=B+, 2=A, 3=A+; must be >= 1 when direction != 0) [preallocated array]
-      * `risk_dist`: float array (> 0 in price units, e.g. 1.5 * ATR) [preallocated array]
-      * `tp_dist`: optional array (defaults to None in Signals.empty(); allocate `out.tp_dist = ...` instead of `out.tp_dist[:] = ...`)
-      * `exit_signal`: optional int array (defaults to None; allocate `out.exit_signal = np.zeros(n, dtype=np.int8)` if used)
-    - Set class attributes: TIMEFRAME, MARKET, INSTRUMENTS, RISK_PER_TRADE, MAX_POSITIONS, GATE_POLICY = "agnostic",
-      ALLOW_REVERSAL, EOD_FLATTEN, PARTIAL_STAGES = [], EXECUTION_RULES, PARAMS = (...).
+      * `direction`: int (1=long, -1=short, 0=none) [preallocated numpy array]
+      * `conf`: float in [0.0, 100.0] (use >= 65.0 on entry signals; SimConfig min_confidence default={sim_defaults['min_confidence']}) [preallocated numpy array]
+      * `grade`: int in 1..3 (1=B+, 2=A, 3=A+; must be >= 1 when direction != 0) [preallocated numpy array]
+      * `risk_dist`: float array (> 0 in price units, e.g. 1.5 * ATR) [preallocated numpy array]
+      * OPTIONAL fields (`tp_dist`, `exit_signal`, `exit_stop_px`, `trail_atr_mult`, `max_hold_bars`, `eod_flatten`, `order_type`, `limit_price`, `size_mult`):
+        In `Signals.empty(n)`, ALL optional fields are `None` (NOT arrays)!
+        WRONG (crashes with TypeError): `out.tp_dist[:] = ...` or `out.trail_atr_mult[i] = ...`
+        RIGHT: allocate first, e.g.:
+          out.tp_dist = np.full(len(df), 0.0, dtype=float)
+          out.trail_atr_mult = np.zeros(len(df), dtype=float)
+          out.max_hold_bars = np.zeros(len(df), dtype=int)
+          out.exit_signal = np.zeros(len(df), dtype=np.int8)
+          out.tp_dist[mask] = ...
+    - Set class attributes:
+      TIMEFRAME = "1h" (str), MARKET = "forex" (str), INSTRUMENTS = ("EURUSD=X",), RISK_PER_TRADE = 1.0,
+      MAX_POSITIONS = 2, GATE_POLICY = "agnostic", ALLOW_REVERSAL = False, EOD_FLATTEN = False,
+      PARTIAL_STAGES = [],
+      EXECUTION_RULES = {{"use_bias": False, "use_mtf": False, "use_legacy_gates": False, "enforce_kill_zones": False, "min_rr": 1.5, "max_open": 2}}  # MUST be a dict!
+      PARAMS = (ParamSpec(...),).
     - Keep live parity clean (`detect_live_parity`): do NOT set custom `PARTIAL_STAGES` tuples outside list rules,
       and if overriding `generate_with_context`, declare live resolvable symbols in `AUX_SYMBOLS`.
 
@@ -212,14 +223,22 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
     aux_data = {asym: _synthetic_ohlcv(bars=300, timeframe=eff_tf, seed=100 + idx)
                 for idx, asym in enumerate(aux_syms) if asym} or None
 
+    exec_rules = getattr(strat, "EXECUTION_RULES", {})
+    if exec_rules is not None and not isinstance(exec_rules, dict):
+        out["error"] = f"EXECUTION_RULES must be a dict, got {type(exec_rules).__name__}"
+        return out
+
     try:
+        ctx = engine.BacktestContext(
+            synth_df, "EURUSD=X", strat, contract_size=100_000.0,
+            bar_minutes=bar_minutes, aux_data=aux_data,
+        )
         if strat.uses_context():
-            ctx = engine.BacktestContext(synth_df, "EURUSD=X", strat, bar_minutes=bar_minutes, aux_data=aux_data)
             sig = strat.generate_with_context(synth_df, {"aux": aux_data or {}, "htf": ctx.htf, "symbol": "EURUSD=X"})
         else:
             sig = strat.generate(synth_df)
     except Exception as exc:
-        out["error"] = f"Signal generation error in generate(): {type(exc).__name__}: {exc}"
+        out["error"] = f"Signal generation / BacktestContext error: {type(exc).__name__}: {exc}"
         return out
 
     if not isinstance(sig, strat_mod.Signals):
@@ -248,12 +267,13 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         )
         return out
 
-    # Layer 3: live parity verification
-    cfg = engine.SimConfig(
-        gate_policy=str(getattr(strat, "GATE_POLICY", "agnostic") or "agnostic"),
-        reverse_on_signal=bool(getattr(strat, "ALLOW_REVERSAL", False)),
-        eod_flatten=bool(getattr(strat, "EOD_FLATTEN", False)),
-    )
+    # Layer 3: full simulation sanity + live parity verification
+    try:
+        ctx.run()
+    except Exception as exc:
+        out["error"] = f"BacktestContext.run() failed: {type(exc).__name__}: {exc}"
+        return out
+    cfg = ctx.base_cfg
     parity_ok, unsupported = engine.detect_live_parity(strat, sig, cfg, aux_data=aux_data)
     out["live_parity"] = bool(parity_ok)
     out["unsupported_live_features"] = list(unsupported or [])
@@ -268,11 +288,12 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
 def _default_llm_call(system_prompt: str, user_prompt: str) -> str:
     from intelligence.llm_router import get_llm_router
     router = get_llm_router()
-    text, _meta = router.call(
+    text, _prov, _model = router.chat_simple(
         user_prompt,
-        system_prompt=system_prompt,
-        timeout_s=45,
+        system=system_prompt,
+        timeout=45.0,
         max_tokens=2800,
+        temperature=0.2,
     )
     return text
 
@@ -361,12 +382,19 @@ def convert_strategy_to_crave(
 
         if attempt + 1 < total_tries:
             attempts += 1
+            extra_hint = ""
+            if "NoneType" in str(ver.get("error", "")) and "item assignment" in str(ver.get("error", "")):
+                extra_hint = (
+                    "\nHINT: Signals.empty(n) sets tp_dist, trail_atr_mult, max_hold_bars, exit_signal, exit_stop_px, "
+                    "eod_flatten, size_mult to None. You MUST assign a new numpy array (e.g. out.tp_dist = np.zeros(len(df))) "
+                    "BEFORE doing out.<field>[...] = ... or out.<field>[:] = ...!\n"
+                )
             user_prompt = textwrap.dedent(f"""
             The generated CRAVE strategy failed automated verification. Fix ALL reported errors and return ONLY the complete corrected Python file.
 
             VERIFICATION FAILURE:
             {ver['error']}
-
+            {extra_hint}
             PREVIOUS CODE:
             ```python
             {code[:10000]}

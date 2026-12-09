@@ -763,11 +763,11 @@
       const r = await api('/api/backtests/' + encodeURIComponent(st.job.job_id) + '/accept_suggestion', { method: 'POST', body: '{}' });
       st.err = null;
       if (r.job_id) {
-        alert(`Created child strategy "${r.child_strategy.name}" and queued comparison backtest ${r.job_id}.`);
+        if (window._showToast) window._showToast(`Created child strategy "${r.child_strategy.name}" and queued comparison backtest ${r.job_id}.`, 'success', 6000);
         await loadHistory();
         await open(r.job_id);
       } else {
-        alert(`Created child strategy "${r.child_strategy.name}".`);
+        if (window._showToast) window._showToast(`Created child strategy "${r.child_strategy.name}".`, 'success', 5000);
       }
     } catch (e) { st.err = 'Accept suggestion failed: ' + e.message; render(); }
   }
@@ -779,7 +779,8 @@
         body: JSON.stringify({ approve_live: true }),
       });
       st.err = null;
-      alert(r.note || (r.already_present ? 'Symbol already in strategy instruments.' : 'Promoted to Live Ready.'));
+      const msg = r.note || (r.already_present ? 'Symbol already in strategy instruments.' : 'Promoted to Live Ready.');
+      if (window._showToast) window._showToast(msg, 'success', 5000);
       render();
     } catch (e) { st.err = 'Promote failed: ' + e.message; render(); }
   }

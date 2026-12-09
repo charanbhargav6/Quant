@@ -719,15 +719,15 @@
           <p class="page-subtitle">Registered strategy registry with WFO validation status</p>
         </div>
         <div class="page-actions">
-          <button class="btn btn-primary" id="add-strategy-btn">
+          <button class="btn btn-primary" id="add-strategy-btn" data-tip="Add a Python (.py) strategy or convert rules/scripts with AI Studio">
             <i data-lucide="plus" width="14" height="14"></i> Add Strategy
           </button>
         </div>
       </div>
 
       <div class="tab-bar">
-        <button class="tab-btn active" data-tab="strategies-cards">Card View</button>
-        <button class="tab-btn" data-tab="strategies-table">Table View</button>
+        <button class="tab-btn active" data-tab="strategies-cards" data-tip="View strategies as interactive 3D cards">Card View</button>
+        <button class="tab-btn" data-tab="strategies-table" data-tip="View all strategies in a compact comparison table">Table View</button>
       </div>
 
       <div class="tab-panel active" id="strategies-cards">
@@ -2413,9 +2413,10 @@ async function toggleStrategyEnabled(sid, enable) {
     });
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    _showToast(`Strategy ${enable ? 'enabled' : 'disabled'}.`, enable ? 'success' : 'info', 2500);
     await loadStrategies();
   } catch (e) {
-    alert('Failed to update strategy: ' + e.message);
+    _showToast('Failed to update strategy: ' + e.message, 'error', 5000);
   }
 }
 
@@ -2423,9 +2424,11 @@ function armDeleteStrategy(sid, scope) {
   const el = document.getElementById('strat-del-' + scope + '-' + sid);
   if (!el) return;
   el.innerHTML = `
-    <button class="btn btn-sm" style="background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);color:#f87171"
+    <button class="btn btn-sm" data-tip="Confirm permanent deletion of code & entry"
+      style="background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);color:#f87171"
       onclick="confirmDeleteStrategy('${_escHtml(sid)}')">Confirm</button>
-    <button class="btn btn-ghost btn-sm" onclick="cancelDeleteStrategy('${_escHtml(sid)}','${_escHtml(scope)}')">Cancel</button>
+    <button class="btn btn-ghost btn-sm" data-tip="Keep strategy"
+      onclick="cancelDeleteStrategy('${_escHtml(sid)}','${_escHtml(scope)}')">Cancel</button>
   `;
 }
 
@@ -2433,7 +2436,7 @@ function cancelDeleteStrategy(sid, scope) {
   const el = document.getElementById('strat-del-' + scope + '-' + sid);
   if (!el) return;
   el.innerHTML = `
-    <button class="btn btn-ghost btn-sm" title="Delete strategy" style="color:#f87171"
+    <button class="btn btn-ghost btn-sm" data-tip="Delete strategy & remove file" style="color:#f87171"
       onclick="armDeleteStrategy('${_escHtml(sid)}','${_escHtml(scope)}')">
       <i data-lucide="trash-2" width="13" height="13"></i>
     </button>
@@ -2446,12 +2449,13 @@ async function confirmDeleteStrategy(sid) {
     const resp = await fetch('/api/strategies/' + encodeURIComponent(sid), { method: 'DELETE' });
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    _showToast('Strategy deleted.', 'success', 3000);
     await loadStrategies();
     if (window.BacktestPage && document.getElementById('bt-root')) {
       try { loadBacktests(); } catch (_) {}
     }
   } catch (e) {
-    alert('Failed to delete strategy: ' + e.message);
+    _showToast('Failed to delete strategy: ' + e.message, 'error', 5000);
   }
 }
 
@@ -2474,7 +2478,7 @@ async function loadStrategies() {
         ? '<span class="badge badge-purple">🧪 Candidate</span>'
         : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Backtest Only'}</span>`;
     return `
-      <div class="strategy-card animate-fade-in${isCandidate ? ' strategy-card-candidate' : ''}" data-strategy="${_escHtml(sid)}" style="${isEnabled ? '' : 'opacity:0.55;filter:grayscale(35%);'}">
+      <div class="strategy-card animate-fade-in${isCandidate ? ' strategy-card-candidate' : ''}${isEnabled ? '' : ' strategy-card-disabled'}" data-strategy="${_escHtml(sid)}">
         <div class="strategy-card-header">
           <div>
             <div class="strategy-card-name">${_escHtml(s.name)}</div>
@@ -2510,22 +2514,23 @@ async function loadStrategies() {
           </div>
         </div>
         <div class="divider"></div>
-        <div class="flex items-center justify-between" style="gap:6px;flex-wrap:wrap">
+        <div class="flex items-center justify-between" style="gap:8px;flex-wrap:wrap">
           <span class="text-xs text-muted">${_escHtml(s.backtest_period || 'Not tested')}</span>
-          <div style="display:flex;align-items:center;gap:4px">
-            <button class="btn btn-ghost btn-sm"
-              style="color:${isEnabled ? '#fbbf24' : '#34d399'}"
-              title="${isEnabled ? 'Disable strategy (no trades will be taken)' : 'Enable strategy'}"
-              onclick="toggleStrategyEnabled('${_escHtml(sid)}', ${isEnabled ? 'false' : 'true'})">
-              ${isEnabled ? 'Disable' : 'Enable'}
-            </button>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="crave-switch-wrap" data-tip="${isEnabled ? 'Turn OFF strategy (pause signals & live orders)' : 'Turn ON strategy'}">
+              <button type="button" role="switch" aria-checked="${isEnabled}"
+                class="crave-switch ${isEnabled ? 'on' : ''}"
+                onclick="toggleStrategyEnabled('${_escHtml(sid)}', ${isEnabled ? 'false' : 'true'})"></button>
+              <span class="crave-switch-lbl">${isEnabled ? 'ON' : 'OFF'}</span>
+            </span>
             <span id="strat-del-card-${_escHtml(sid)}" style="display:inline-flex;gap:4px">
-              <button class="btn btn-ghost btn-sm" title="Delete strategy" style="color:#f87171"
+              <button class="btn btn-ghost btn-sm" data-tip="Delete strategy & remove file" style="color:#f87171"
                 onclick="armDeleteStrategy('${_escHtml(sid)}','card')">
                 <i data-lucide="trash-2" width="13" height="13"></i>
               </button>
             </span>
             <button class="btn btn-ghost btn-sm"
+              data-tip="Inspect code, parameters & AI Council review"
               data-sid="${_escHtml(sid)}" data-sname="${_escHtml(s.name||'')}"
               onclick="showStrategyDetail(this.dataset.sid, this.dataset.sname)">
               <i data-lucide="info" width="12" height="12"></i> Details
@@ -2543,7 +2548,7 @@ async function loadStrategies() {
     const isEnabled = s.enabled !== false;
     const isLive = s.live_ready && isEnabled;
     const sid = s.id || s.name || '';
-    return `<tr style="${!isEnabled ? 'opacity:.5;' : s._candidate ? 'opacity:.82;' : ''}">
+    return `<tr style="${!isEnabled ? 'opacity:.55;' : s._candidate ? 'opacity:.85;' : ''}">
       <td class="td-primary">${_escHtml(s.name)}${s._candidate ? ' <span class="badge badge-purple" style="font-size:9px">CAND</span>' : ''}${!isEnabled ? ' <span class="badge badge-muted" style="font-size:9px">OFF</span>' : ''}</td>
       <td>${_escHtml((s.instruments || []).slice(0,1).join(', ') || '—')}</td>
       <td class="mono">${_escHtml(s.timeframe || '—')}</td>
@@ -2554,11 +2559,15 @@ async function loadStrategies() {
       <td><span class="badge badge-muted">${_escHtml(!isEnabled ? 'Disabled' : (s.eligible || (s._candidate ? 'Pending' : 'Active')))}</span></td>
       <td><span class="badge ${!isEnabled ? 'badge-muted' : s._candidate ? 'badge-purple' : isLive ? 'badge-green' : 'badge-amber'}">${!isEnabled ? 'Disabled' : s._candidate ? '🧪 Cand' : isLive ? '✓ Live' : '◌ Backtest'}</span></td>
       <td>
-        <div style="display:flex;align-items:center;gap:4px">
-          <button class="btn btn-ghost btn-sm" style="color:${isEnabled ? '#fbbf24' : '#34d399'}"
-            onclick="toggleStrategyEnabled('${_escHtml(sid)}', ${isEnabled ? 'false' : 'true'})">${isEnabled ? 'Disable' : 'Enable'}</button>
+        <div style="display:flex;align-items:center;gap:8px">
+          <span class="crave-switch-wrap" data-tip="${isEnabled ? 'Turn OFF strategy' : 'Turn ON strategy'}">
+            <button type="button" role="switch" aria-checked="${isEnabled}"
+              class="crave-switch ${isEnabled ? 'on' : ''}"
+              onclick="toggleStrategyEnabled('${_escHtml(sid)}', ${isEnabled ? 'false' : 'true'})"></button>
+            <span class="crave-switch-lbl">${isEnabled ? 'ON' : 'OFF'}</span>
+          </span>
           <span id="strat-del-row-${_escHtml(sid)}" style="display:inline-flex;gap:4px">
-            <button class="btn btn-ghost btn-sm" title="Delete strategy" style="color:#f87171"
+            <button class="btn btn-ghost btn-sm" data-tip="Delete strategy & remove file" style="color:#f87171"
               onclick="armDeleteStrategy('${_escHtml(sid)}','row')">
               <i data-lucide="trash-2" width="13" height="13"></i>
             </button>
@@ -2858,12 +2867,13 @@ async function resetAccountRiskLock(accRef, idx) {
     });
     const d = await _safeJson(r);
     if (r.ok && d.ok) {
+      _showToast('Account drawdown limits reset cleanly.', 'success', 3500);
       if (typeof loadAccounts === 'function') await loadAccounts();
       openAcctDetail(idx);
     } else {
-      alert('Reset blocked: ' + (d.error || ('HTTP ' + r.status)));
+      _showToast('Reset blocked: ' + (d.error || ('HTTP ' + r.status)), 'error', 5000);
     }
-  } catch (e) { alert('Reset failed: ' + e.message); }
+  } catch (e) { _showToast('Reset failed: ' + e.message, 'error', 5000); }
 }
 
 async function unlockMt5LiveAccount(loginId) {
@@ -2876,9 +2886,9 @@ async function unlockMt5LiveAccount(loginId) {
       body: JSON.stringify({ phrase, login: loginId }),
     });
     const d = await _safeJson(r);
-    alert(d.message || d.error || 'Done');
+    _showToast(d.message || d.error || 'Done', r.ok ? 'success' : 'warn', 4500);
     if (typeof loadAccounts === 'function') loadAccounts();
-  } catch (e) { alert('Unlock error: ' + e.message); }
+  } catch (e) { _showToast('Unlock error: ' + e.message, 'error', 5000); }
 }
 
 function armDeleteAccount(accRef) {
@@ -2886,9 +2896,9 @@ function armDeleteAccount(accRef) {
   if (!w) return;
   w.innerHTML = `
     <span style="font-size:11px;color:#f87171">Remove account &amp; .env profile?</span>
-    <button class="btn btn-sm" style="background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);color:#f87171"
+    <button class="btn btn-sm" data-tip="Confirm account deletion" style="background:rgba(239,68,68,.18);border:1px solid rgba(239,68,68,.5);color:#f87171"
       onclick="confirmDeleteAccount('${_escHtml(accRef)}')">Confirm Delete</button>
-    <button class="btn btn-ghost btn-sm" onclick="document.getElementById('acct-detail-overlay').classList.remove('open')">Cancel</button>
+    <button class="btn btn-ghost btn-sm" data-tip="Cancel deletion" onclick="document.getElementById('acct-detail-overlay').classList.remove('open')">Cancel</button>
   `;
 }
 
@@ -2898,9 +2908,10 @@ async function confirmDeleteAccount(accRef) {
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
     document.getElementById('acct-detail-overlay')?.classList.remove('open');
+    _showToast('Account removed.', 'success', 3000);
     await loadAccounts();
   } catch (e) {
-    alert('Failed to delete account: ' + e.message);
+    _showToast('Failed to delete account: ' + e.message, 'error', 5000);
   }
 }
 
@@ -3730,7 +3741,7 @@ async function loadSettings() {
   document.getElementById('toggle-data-mode').addEventListener('click', () => {
     const next = DS.isMock() ? 'api' : 'mock';
     window.CRAVE_DATA_MODE = next;
-    alert(`Reload the page to switch to ${next === 'api' ? 'API (Live Engine)' : 'Mock'} mode.\n\nAdd this before the script tags:\n<script>window.CRAVE_DATA_MODE = '${next}';<\/script>`);
+    _showToast(`Reload page to activate ${next === 'api' ? 'API (Live Engine)' : 'Mock'} mode.`, 'info', 6000);
   });
 }
 
@@ -3957,10 +3968,10 @@ function _getToastContainer() {
 
 function _showToast(msg, type = 'info', duration = 5000) {
   const colors = {
-    success: { bg: 'rgba(16,185,129,0.15)', border: '#10b981', icon: '✅' },
-    error:   { bg: 'rgba(239,68,68,0.15)',  border: '#ef4444', icon: '🔴' },
-    warn:    { bg: 'rgba(245,158,11,0.15)', border: '#f59e0b', icon: '⚠️' },
-    info:    { bg: 'rgba(59,130,246,0.15)', border: '#3b82f6', icon: 'ℹ️' },
+    success: { bg: 'linear-gradient(155deg, rgba(16,185,129,0.22), rgba(11,17,28,0.96))', border: 'rgba(16,185,129,0.45)', accent: '#10b981', icon: 'check-circle-2' },
+    error:   { bg: 'linear-gradient(155deg, rgba(239,68,68,0.22), rgba(11,17,28,0.96))',  border: 'rgba(239,68,68,0.45)',  accent: '#ef4444', icon: 'alert-octagon' },
+    warn:    { bg: 'linear-gradient(155deg, rgba(245,158,11,0.22), rgba(11,17,28,0.96))', border: 'rgba(245,158,11,0.45)', accent: '#f59e0b', icon: 'alert-triangle' },
+    info:    { bg: 'linear-gradient(155deg, rgba(59,130,246,0.22), rgba(11,17,28,0.96))', border: 'rgba(59,130,246,0.45)', accent: '#3b82f6', icon: 'info' },
   };
   const c = colors[type] || colors.info;
 
@@ -3968,25 +3979,29 @@ function _showToast(msg, type = 'info', duration = 5000) {
   toast.style.cssText = `
     background: ${c.bg};
     border: 1px solid ${c.border};
-    border-radius: 8px;
-    padding: 10px 16px;
+    border-left: 3px solid ${c.accent};
+    border-radius: 12px;
+    padding: 12px 16px;
     font-size: 13px;
-    color: #f1f5f9;
+    font-weight: 500;
+    color: #f8fafc;
     font-family: 'Inter', sans-serif;
-    backdrop-filter: blur(8px);
+    backdrop-filter: blur(12px);
+    box-shadow: 0 16px 36px -8px rgba(0,0,0,0.75), inset 0 1px 0 rgba(255,255,255,0.12);
     pointer-events: auto;
     display: flex;
     align-items: center;
-    gap: 8px;
-    min-width: 260px;
-    max-width: 400px;
-    animation: slideInRight 0.25s ease;
+    gap: 10px;
+    min-width: 270px;
+    max-width: 420px;
+    animation: slideInRight 0.22s cubic-bezier(0.22,1,0.36,1);
     cursor: pointer;
   `;
-  toast.innerHTML = `<span>${c.icon}</span><span>${msg}</span>`;
+  toast.innerHTML = `<i data-lucide="${c.icon}" width="16" height="16" style="color:${c.accent};flex-shrink:0"></i><span style="flex:1;line-height:1.4">${_escHtml(msg)}</span><span style="font-size:11px;opacity:.55">✕</span>`;
   toast.onclick = () => toast.remove();
 
   _getToastContainer().appendChild(toast);
+  if (typeof lucide !== 'undefined') lucide.createIcons();
 
   if (duration > 0) {
     setTimeout(() => toast.remove(), duration);
@@ -3996,6 +4011,50 @@ function _showToast(msg, type = 'info', duration = 5000) {
 
 // Expose for global access
 window._showToast = _showToast;
+
+// Global lightweight 3D tooltip engine for all buttons & switches
+(function initGlobalTooltips() {
+  let tipEl = null;
+  function ensureTip() {
+    if (!tipEl) {
+      tipEl = document.createElement('div');
+      tipEl.id = 'crave-tooltip';
+      document.body.appendChild(tipEl);
+    }
+    return tipEl;
+  }
+  function positionTip(target) {
+    const el = ensureTip();
+    const r = target.getBoundingClientRect();
+    const pad = 8;
+    el.style.left = Math.min(window.innerWidth - el.offsetWidth - 10, Math.max(10, r.left + r.width / 2 - el.offsetWidth / 2)) + 'px';
+    const topAbove = r.top - el.offsetHeight - pad;
+    el.style.top = (topAbove > 10 ? topAbove : r.bottom + pad) + 'px';
+  }
+  document.addEventListener('mouseover', (e) => {
+    const t = e.target.closest('[data-tip], button[title], label[title], [role="switch"][title]');
+    if (!t) return;
+    if (t.hasAttribute('title') && !t.dataset.tip) {
+      t.dataset.tip = t.getAttribute('title');
+      t.removeAttribute('title');
+    }
+    const text = (t.dataset.tip || '').trim();
+    if (!text) return;
+    const el = ensureTip();
+    el.textContent = text;
+    el.classList.add('visible');
+    positionTip(t);
+  });
+  document.addEventListener('mouseout', (e) => {
+    const t = e.target.closest('[data-tip]');
+    if (t && tipEl && (!e.relatedTarget || !t.contains(e.relatedTarget))) {
+      tipEl.classList.remove('visible');
+    }
+  });
+  document.addEventListener('mousedown', () => {
+    if (tipEl) tipEl.classList.remove('visible');
+  });
+})();
 
 // Helper: update a KPI value element by data-kpi attribute
 function _liveUpdateKpi(kpiId, value, cls = null) {
@@ -4307,146 +4366,145 @@ window.addEventListener('accountChanged', function(e) {
 </script>
 
 <!-- ═══════════════════════════════════════════════════════════════════
-     STRATEGY CREATOR MODAL
+     STRATEGY CREATOR WIZARD (2-Card Chooser -> AI Converter / Python Save)
 ═══════════════════════════════════════════════════════════════════════ -->
 <div id="strategy-creator-overlay" class="crave-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sc-modal-title" style="display:none" onclick="if(event.target===this)closeStrategyCreator()">
   <div class="crave-modal">
     <div class="crave-modal-header">
-      <div>
-        <div id="sc-modal-title" class="crave-modal-title"><i data-lucide="sparkles" width="17" height="17" style="color:var(--accent-secondary)"></i> New Strategy Candidate</div>
-        <div class="crave-modal-sub">Define entry/exit rules and risk constraints — saved as a candidate for backtesting before any live deployment</div>
+      <div style="display:flex;align-items:center;gap:12px">
+        <button type="button" id="sc-back-btn" class="crave-back-btn" style="display:none" onclick="goStrategyCreatorBack()" data-tip="Go back to previous step">
+          <i data-lucide="arrow-left" width="14" height="14"></i> Back
+        </button>
+        <div>
+          <div id="sc-modal-title" class="crave-modal-title"><i data-lucide="layers" width="17" height="17" style="color:var(--accent-secondary)"></i> Add New Strategy</div>
+          <div id="sc-modal-sub" class="crave-modal-sub">Choose how you want to add a strategy to CRAVE</div>
+        </div>
       </div>
-      <button onclick="closeStrategyCreator()" class="crave-modal-close" aria-label="Close modal"><i data-lucide="x" width="18" height="18"></i></button>
+      <button onclick="closeStrategyCreator()" class="crave-modal-close" aria-label="Close modal" data-tip="Close strategy creator"><i data-lucide="x" width="18" height="18"></i></button>
     </div>
     <div class="crave-modal-body">
 
-      <div class="crave-notice warn">
-        <i data-lucide="shield-alert" width="15" height="15" style="flex-shrink:0;margin-top:2px"></i>
-        <span>New strategies are created as <strong>candidates only</strong>. They require backtesting, safety/AI review and your explicit approval before live/demo broker deployment.</span>
-      </div>
-
-      <div class="crave-mode-tabs" role="tablist" aria-label="Strategy input mode">
-        <button type="button" id="sc-tab-spec" class="crave-mode-tab active" onclick="toggleCodeUpload(false)">
-          <i data-lucide="sparkles" width="14" height="14"></i> Plain English Spec
-        </button>
-        <button type="button" id="sc-tab-code" class="crave-mode-tab" onclick="toggleCodeUpload(true)">
-          <i data-lucide="file-code-2" width="14" height="14"></i> Upload Python (.py)
-        </button>
-        <button type="button" id="sc-tab-ai" class="crave-mode-tab" onclick="openAiStudioConvert()">
-          <i data-lucide="wand-2" width="14" height="14"></i> AI Convert / Generate
-        </button>
-      </div>
-
-      <div class="crave-modal-section">
-        <div class="crave-modal-section-title">1 · Core Logic</div>
-        <div>
-          <label for="sc-name" class="crave-field-label">Strategy Name <span style="color:#f87171">*</span></label>
-          <input id="sc-name" type="text" placeholder="e.g. EMA Crossover Momentum" class="crave-input">
+      <!-- STEP 0: 2-Card Minimalistic 3D Chooser -->
+      <div id="sc-step-choose" style="display:flex;flex-direction:column;gap:14px">
+        <div class="crave-notice warn">
+          <i data-lucide="shield-check" width="15" height="15" style="flex-shrink:0;margin-top:2px"></i>
+          <span>All strategies run through AST safety, causality verification, and backtesting before live approval.</span>
         </div>
-        <div id="sc-idea-wrap">
-          <label for="sc-idea" class="crave-field-label">Strategy Idea &amp; Entry Rules <span style="color:#f87171">*</span></label>
-          <textarea id="sc-idea" rows="4" class="crave-textarea" placeholder="Describe your entry and exit logic in plain English.&#10;&#10;Example: Buy when the 20 EMA crosses above the 50 EMA on H1 with RSI above 50. Use a 1.5× ATR stop loss. Exit at 2R take profit or when EMA crosses back."></textarea>
+        <div class="crave-choice-grid">
+          <button type="button" class="crave-choice-card" onclick="openStrategyWizardStep('code', 'choose')"
+            data-tip="Upload or paste an existing CRAVE-formatted Python Strategy (.py)">
+            <div class="crave-choice-icon"><i data-lucide="file-code-2" width="20" height="20"></i></div>
+            <div class="crave-choice-title">Python Strategy (.py)</div>
+            <div class="crave-choice-desc">Load a CRAVE-compatible <code>Strategy</code> file or paste Python code directly to validate, backtest, and save.</div>
+            <span class="crave-choice-arrow">Open Code Editor <i data-lucide="arrow-right" width="13" height="13"></i></span>
+          </button>
+          <button type="button" class="crave-choice-card ai-card" onclick="openStrategyWizardStep('ai', 'choose')"
+            data-tip="Convert plain English rules, TradingView PineScript, or multi-file Python code into verified CRAVE code">
+            <div class="crave-choice-icon"><i data-lucide="wand-2" width="20" height="20"></i></div>
+            <div class="crave-choice-title">AI Converter / Generator</div>
+            <div class="crave-choice-desc">Turn Plain English ideas, PineScript, or multiple external scripts into verified causal CRAVE code automatically.</div>
+            <span class="crave-choice-arrow">Launch AI Studio <i data-lucide="arrow-right" width="13" height="13"></i></span>
+          </button>
         </div>
       </div>
 
-      <div class="crave-modal-section">
-        <div class="crave-modal-section-title">2 · Market &amp; Execution</div>
-        <div class="crave-form-grid-2">
+      <!-- Shared Metadata (visible in Step 'ai' and Step 'code') -->
+      <div id="sc-meta-wrap" style="display:none;flex-direction:column;gap:12px">
+        <div class="crave-modal-section">
+          <div class="crave-modal-section-title">1 · Strategy Identity &amp; Market Scope</div>
           <div>
-            <label for="sc-instruments" class="crave-field-label">Instruments <span style="color:#64748b;font-weight:400">(optional)</span></label>
-            <input id="sc-instruments" type="text" placeholder="Leave blank for auto (or e.g. EURUSD=X, XAUUSD=X)" class="crave-input">
-            <div class="crave-field-hint">Blank = auto-resolves benchmark symbols for the Market below.</div>
+            <label for="sc-name" class="crave-field-label">Strategy Name <span style="color:#f87171">*</span></label>
+            <input id="sc-name" type="text" placeholder="e.g. Volatility Squeeze Momentum" class="crave-input">
           </div>
-          <div>
-            <label for="sc-timeframe" class="crave-field-label">Timeframe</label>
-            <select id="sc-timeframe" class="crave-select">
-              <option value="M5">M5 (5 min)</option><option value="M15">M15 (15 min)</option><option value="M30">M30 (30 min)</option>
-              <option value="H1" selected>H1 (1 hour)</option><option value="H4">H4 (4 hour)</option><option value="D1">D1 (Daily)</option>
-            </select>
+          <div class="crave-form-grid-2">
+            <div>
+              <label for="sc-instruments" class="crave-field-label">Instruments <span style="color:#64748b;font-weight:400">(optional)</span></label>
+              <input id="sc-instruments" type="text" placeholder="Blank = auto (or EURUSD=X, XAUUSD=X)" class="crave-input">
+            </div>
+            <div>
+              <label for="sc-timeframe" class="crave-field-label">Timeframe</label>
+              <select id="sc-timeframe" class="crave-select">
+                <option value="M5">M5 (5 min)</option><option value="M15">M15 (15 min)</option><option value="M30">M30 (30 min)</option>
+                <option value="H1" selected>H1 (1 hour)</option><option value="H4">H4 (4 hour)</option><option value="D1">D1 (Daily)</option>
+              </select>
+            </div>
           </div>
-        </div>
-        <div class="crave-form-grid-3">
-          <div>
-            <label for="sc-risk" class="crave-field-label">Risk / Trade (%)</label>
-            <input id="sc-risk" type="number" value="1.0" min="0.1" max="5" step="0.1" class="crave-input">
-          </div>
-          <div>
-            <label for="sc-maxpos" class="crave-field-label">Max Positions</label>
-            <input id="sc-maxpos" type="number" value="3" min="1" max="10" class="crave-input">
-          </div>
-          <div>
-            <label for="sc-market" class="crave-field-label">Market</label>
-            <select id="sc-market" class="crave-select">
-              <option value="auto" selected>Auto / Any Asset</option>
-              <option value="forex">Forex</option><option value="gold">Gold/Silver</option>
-              <option value="crypto">Crypto</option><option value="india">India</option><option value="us_stocks">US Stocks</option>
-            </select>
-          </div>
-        </div>
-      </div>
-
-      <div id="sc-sltp-section" class="crave-modal-section">
-        <div class="crave-modal-section-title">3 · Stop Loss &amp; Take Profit</div>
-        <div class="crave-form-grid-2">
-          <div>
-            <label for="sc-stoploss" class="crave-field-label">Stop Loss Logic</label>
-            <input id="sc-stoploss" type="text" placeholder="e.g. 1.5× ATR(14) or 20 pips" class="crave-input">
-          </div>
-          <div>
-            <label for="sc-takeprofit" class="crave-field-label">Take Profit Logic</label>
-            <input id="sc-takeprofit" type="text" placeholder="e.g. 2R fixed or trailing 1R" class="crave-input">
+          <div class="crave-form-grid-3">
+            <div>
+              <label for="sc-risk" class="crave-field-label">Risk / Trade (%)</label>
+              <input id="sc-risk" type="number" value="1.0" min="0.1" max="5" step="0.1" class="crave-input">
+            </div>
+            <div>
+              <label for="sc-maxpos" class="crave-field-label">Max Positions</label>
+              <input id="sc-maxpos" type="number" value="3" min="1" max="10" class="crave-input">
+            </div>
+            <div>
+              <label for="sc-market" class="crave-field-label">Market</label>
+              <select id="sc-market" class="crave-select">
+                <option value="auto" selected>Auto / Any Asset</option>
+                <option value="forex">Forex</option><option value="gold">Gold/Silver</option>
+                <option value="crypto">Crypto</option><option value="india">India</option><option value="us_stocks">US Stocks</option>
+              </select>
+            </div>
           </div>
         </div>
       </div>
 
       <div id="sc-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
 
-      <!-- ── Python Code Upload & AI Converter Section ── -->
-      <div id="sc-code-section" class="crave-modal-section" style="display:none">
+      <!-- STEP 1: AI Converter Workspace (must convert & verify before entering Validate & Save) -->
+      <div id="sc-step-ai" class="crave-modal-section" style="display:none">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-          <div class="crave-modal-section-title" style="margin:0">3 · Python Strategy File (.py)</div>
+          <div class="crave-modal-section-title" style="margin:0">2 · AI Studio Input (Rules, PineScript or Multi-File Code)</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <select id="sc-ai-kind" class="crave-select" style="width:auto;padding:4px 8px;font-size:11.5px" data-tip="Choose input source format or auto-detect">
+              <option value="auto" selected>Auto-Detect Input</option>
+              <option value="english">Plain-English Rules</option>
+              <option value="pinescript">TradingView PineScript</option>
+              <option value="python">External Python Script(s)</option>
+            </select>
+            <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px"
+              data-tip="Select one or multiple external strategy files (.py, .pine, .txt)">
+              <i data-lucide="files" width="13" height="13"></i> Load File(s)
+              <input type="file" id="sc-ai-files" multiple accept=".py,.pine,.txt,.md,.json" style="display:none" onchange="loadAiConverterFiles(this)">
+            </label>
+          </div>
+        </div>
+        <div id="sc-ai-files-chip" style="display:none;font-size:11.5px;color:#93c5fd;padding:6px 10px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.28);border-radius:8px"></div>
+        <textarea id="sc-ai-source" rows="10" class="crave-textarea"
+          style="font-family:var(--font-mono);font-size:12px;line-height:1.6;resize:vertical"
+          placeholder="Describe your strategy rules in plain English, OR paste PineScript / external Python code, OR load multiple files above...&#10;&#10;On Convert &amp; Verify, AI generates causal CRAVE Python code, verifies AST + Look-ahead + Live Parity, and opens the Save step automatically."></textarea>
+        <div class="crave-field-hint">
+          Note: External scripts cannot skip straight to Save — click <strong>Convert &amp; Verify</strong> to compile &amp; verify against CRAVE's strategy contract first.
+        </div>
+      </div>
+
+      <!-- STEP 2: Python Strategy Review, Download & Validate / Save -->
+      <div id="sc-step-code" class="crave-modal-section" style="display:none">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div class="crave-modal-section-title" style="margin:0">2 · CRAVE Strategy Python (.py)</div>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            <button type="button" id="sc-ai-toggle-btn" onclick="toggleAiConvertBox()" class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;display:inline-flex;align-items:center;gap:6px">
-              <i data-lucide="wand-2" width="13" height="13"></i> AI Convert / Generate
-            </button>
-            <button type="button" onclick="downloadStrategyPy()" class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;display:inline-flex;align-items:center;gap:6px" title="Download generated or edited Python file">
+            <button type="button" onclick="downloadStrategyPy()" class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;display:inline-flex;align-items:center;gap:6px"
+              data-tip="Download this Python strategy file locally (.py)">
               <i data-lucide="download" width="13" height="13"></i> Download .py
             </button>
-            <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px">
+            <label id="sc-load-py-wrap" class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px"
+              data-tip="Load a CRAVE-compatible .py strategy file">
               <i data-lucide="upload" width="13" height="13"></i> Load .py File
               <input type="file" id="sc-code-file" accept=".py" style="display:none" onchange="loadStrategyPyFile(this)">
             </label>
           </div>
         </div>
-        <div id="sc-ai-panel" style="display:none;margin-top:8px;padding:12px;border-radius:var(--radius);background:rgba(99,102,241,0.08);border:1px solid rgba(99,102,241,0.28)">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
-            <span style="font-size:12px;font-weight:600;color:#c7d2fe">AI Studio Converter (PineScript / Python / Plain English -> Verified CRAVE Strategy)</span>
-            <select id="sc-ai-kind" class="crave-select" style="width:auto;padding:4px 8px;font-size:11.5px">
-              <option value="auto" selected>Auto-Detect Input</option>
-              <option value="pinescript">TradingView PineScript</option>
-              <option value="python">External Python Script</option>
-              <option value="english">Plain-English Rules</option>
-            </select>
-          </div>
-          <textarea id="sc-ai-source" rows="5" class="crave-textarea" style="font-family:var(--font-mono);font-size:12px"
-            placeholder="Paste TradingView PineScript, external Python backtester code (e.g. trap_all_in_one.py), or plain-English trading rules..."></textarea>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;flex-wrap:wrap">
-            <span style="font-size:11px;color:#94a3b8">Runs 3-layer verification (AST safety + causality check + live parity) with automatic repair.</span>
-            <button type="button" id="sc-ai-run-btn" onclick="runAiStrategyConverter()" class="btn btn-primary" style="font-size:12px;padding:6px 12px">
-              <i data-lucide="sparkles" width="13" height="13"></i> Convert &amp; Verify
-            </button>
-          </div>
-        </div>
         <div style="font-size:12px;color:#94a3b8;line-height:1.5">
-          Load a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">.py</code> file or paste a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">Strategy</code> subclass below (note: <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">conf</code> is 0–100, e.g. <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">80.0</code>, and <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">grade</code> is <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">1..3</code>).
-          Scanned by the AST safety gate + AI Council before saving — no OS, network, or dynamic exec imports allowed.
+          Inspect or refine your <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">Strategy</code> subclass (<code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">conf</code> in 0–100, <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">grade</code> in 1..3). Validated by AST gate + AI Council on save.
         </div>
         <textarea id="sc-code" rows="11" class="crave-textarea"
           oninput="_applyPyMetaToCreatorUI(this.value)"
           style="font-family:var(--font-mono);font-size:12px;line-height:1.6;resize:vertical"
           placeholder="import numpy as np&#10;import pandas as pd&#10;from backtesting.pipeline.strategies import Strategy, Signals, ParamSpec&#10;&#10;class MyStrategy(Strategy):&#10;    key = 'my_strat'&#10;    PARAMS = (ParamSpec('period', 14, 5, 40, 1, 'int'),)&#10;    def generate(self, df) -> Signals:&#10;        ..."></textarea>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:4px">
-          <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;color:#cbd5e1">
+          <label style="display:flex;align-items:center;gap:7px;font-size:12.5px;cursor:pointer;color:#cbd5e1"
+            data-tip="Automatically start historical backtest right after saving">
             <input type="checkbox" id="sc-auto-backtest" checked style="accent-color:var(--accent-primary);width:15px;height:15px">
             Auto-run backtest after safety checks pass
           </label>
@@ -4455,18 +4513,15 @@ window.addEventListener('accountChanged', function(e) {
         <div id="sc-audit-result" style="display:none;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap"></div>
       </div>
 
-      <div class="crave-modal-footer">
-        <div style="display:flex;align-items:center;gap:10px;flex:1">
-          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;color:#94a3b8"
-                 title="Upload a Python .py file instead of describing strategy in plain English">
-            <input type="checkbox" id="sc-toggle-code" onchange="toggleCodeUpload(this.checked)"
-                   style="accent-color:var(--accent-primary)">
-            Python code mode
-          </label>
-        </div>
-        <button onclick="closeStrategyCreator()" class="btn btn-secondary">Cancel</button>
-        <button onclick="submitStrategyCreator()" class="btn btn-primary" id="sc-submit">
-          <i data-lucide="sparkles" width="14" height="14"></i> Generate Specification
+      <div id="sc-modal-footer" class="crave-modal-footer" style="display:none">
+        <button type="button" onclick="closeStrategyCreator()" class="btn btn-secondary" data-tip="Discard and close dialog">Cancel</button>
+        <button type="button" id="sc-ai-run-btn" onclick="runAiStrategyConverter()" class="btn btn-primary" style="display:none"
+          data-tip="Convert input with AI Router and run 3-layer causal verification">
+          <i data-lucide="sparkles" width="14" height="14"></i> Convert &amp; Verify
+        </button>
+        <button type="button" id="sc-submit" onclick="submitStrategyCreator()" class="btn btn-primary" style="display:none"
+          data-tip="Run AST safety validation, save strategy &amp; queue backtest">
+          <i data-lucide="shield-check" width="14" height="14"></i> Validate &amp; Save Code
         </button>
       </div>
     </div>
@@ -4621,13 +4676,17 @@ window.addEventListener('accountChanged', function(e) {
 <script>
 'use strict';
 
-// ── Strategy Creator ─────────────────────────────────────────
+// ── Strategy Creator (2-Card Multi-Step Wizard) ─────────────────────────────
+let _scWizardStep = 'choose';
+let _scBackTarget = 'choose';
+let _scOriginSource = 'choose';
+
 function openStrategyCreator() {
   const ov = document.getElementById('strategy-creator-overlay');
   if (ov) {
     ov.style.display = 'block';
+    openStrategyWizardStep('choose', 'choose');
     lucide.createIcons();
-    setTimeout(() => document.getElementById('sc-name')?.focus(), 50);
   }
 }
 document.addEventListener('keydown', (e) => {
@@ -4640,53 +4699,72 @@ document.addEventListener('keydown', (e) => {
 function closeStrategyCreator() {
   const ov = document.getElementById('strategy-creator-overlay');
   if (ov) ov.style.display = 'none';
-  const st = document.getElementById('sc-status');
-  if (st) st.style.display = 'none';
-  const sb = document.getElementById('sc-submit');
-  if (sb) { sb.disabled = false; sb.innerHTML = '<i data-lucide="sparkles" width="14" height="14"></i> Generate Specification'; }
-  // Reset code toggle
-  const tog = document.getElementById('sc-toggle-code');
-  if (tog) { tog.checked = false; toggleCodeUpload(false); }
+  openStrategyWizardStep('choose', 'choose');
   const aresult = document.getElementById('sc-audit-result');
   if (aresult) aresult.style.display = 'none';
   const abadge = document.getElementById('sc-audit-badge');
   if (abadge) abadge.style.display = 'none';
 }
 
-function toggleCodeUpload(enabled) {
-  const isCode = Boolean(enabled);
-  const tog         = document.getElementById('sc-toggle-code');
-  const tabSpec     = document.getElementById('sc-tab-spec');
-  const tabCode     = document.getElementById('sc-tab-code');
-  const ideaWrap    = document.getElementById('sc-idea-wrap');
-  const sltpSection = document.getElementById('sc-sltp-section');
-  const codeSection = document.getElementById('sc-code-section');
-  const btn         = document.getElementById('sc-submit');
+function openStrategyWizardStep(step, fromStep) {
+  _scWizardStep = step || 'choose';
+  if (fromStep) _scBackTarget = fromStep;
+  if (_scWizardStep === 'choose') {
+    _scOriginSource = 'choose';
+    _scBackTarget = 'choose';
+  }
 
-  if (tog && tog.checked !== isCode) tog.checked = isCode;
-  if (tabSpec) tabSpec.classList.toggle('active', !isCode);
-  if (tabCode) tabCode.classList.toggle('active', isCode);
-  const tabAi = document.getElementById('sc-tab-ai');
-  if (tabAi && !isCode) tabAi.classList.remove('active');
-  if (!isCode) {
-    const aiPanel = document.getElementById('sc-ai-panel');
-    if (aiPanel) aiPanel.style.display = 'none';
+  const stepChoose = document.getElementById('sc-step-choose');
+  const stepAi     = document.getElementById('sc-step-ai');
+  const stepCode   = document.getElementById('sc-step-code');
+  const metaWrap   = document.getElementById('sc-meta-wrap');
+  const footer     = document.getElementById('sc-modal-footer');
+  const backBtn    = document.getElementById('sc-back-btn');
+  const aiRunBtn   = document.getElementById('sc-ai-run-btn');
+  const submitBtn  = document.getElementById('sc-submit');
+  const titleEl    = document.getElementById('sc-modal-title');
+  const subEl      = document.getElementById('sc-modal-sub');
+  const loadPyWrap = document.getElementById('sc-load-py-wrap');
+
+  if (stepChoose) stepChoose.style.display = (_scWizardStep === 'choose') ? 'flex' : 'none';
+  if (metaWrap)   metaWrap.style.display   = (_scWizardStep === 'choose') ? 'none' : 'flex';
+  if (stepAi)     stepAi.style.display     = (_scWizardStep === 'ai') ? 'flex' : 'none';
+  if (stepCode)   stepCode.style.display   = (_scWizardStep === 'code') ? 'flex' : 'none';
+  if (footer)     footer.style.display     = (_scWizardStep === 'choose') ? 'none' : 'flex';
+  if (backBtn)    backBtn.style.display    = (_scWizardStep === 'choose') ? 'none' : 'inline-flex';
+  if (aiRunBtn)   aiRunBtn.style.display   = (_scWizardStep === 'ai') ? 'inline-flex' : 'none';
+  if (submitBtn)  submitBtn.style.display  = (_scWizardStep === 'code') ? 'inline-flex' : 'none';
+  // Hide raw .py upload when user entered Validate & Save via AI conversion flow
+  if (loadPyWrap) loadPyWrap.style.display = (_scWizardStep === 'code' && _scOriginSource === 'ai') ? 'none' : 'inline-flex';
+
+  if (titleEl && subEl) {
+    if (_scWizardStep === 'choose') {
+      titleEl.innerHTML = '<i data-lucide="layers" width="17" height="17" style="color:var(--accent-secondary)"></i> Add New Strategy';
+      subEl.textContent = 'Select whether to upload a CRAVE Python (.py) strategy or convert via AI Studio';
+    } else if (_scWizardStep === 'ai') {
+      titleEl.innerHTML = '<i data-lucide="wand-2" width="17" height="17" style="color:#a78bfa"></i> AI Strategy Converter';
+      subEl.textContent = 'Step 1 of 2 · Convert rules, PineScript, or multi-file scripts into verified CRAVE code';
+      setTimeout(() => document.getElementById('sc-ai-source')?.focus(), 40);
+    } else {
+      titleEl.innerHTML = '<i data-lucide="file-code-2" width="17" height="17" style="color:var(--accent-secondary)"></i> Validate &amp; Save Strategy';
+      subEl.textContent = (_scOriginSource === 'ai')
+        ? 'Step 2 of 2 · Converted & verified CRAVE code ready to download or save'
+        : 'Review CRAVE Python strategy code, run AST gate & launch backtest';
+      setTimeout(() => document.getElementById('sc-code')?.focus(), 40);
+    }
   }
-  if (ideaWrap)    ideaWrap.style.display    = isCode ? 'none' : '';
-  if (sltpSection) sltpSection.style.display = isCode ? 'none' : '';
-  if (codeSection) codeSection.style.display = isCode ? 'flex' : 'none';
-  if (btn) {
-    btn.innerHTML = isCode
-      ? '<i data-lucide="shield-check" width="14" height="14"></i> Validate &amp; Save Code'
-      : '<i data-lucide="sparkles" width="14" height="14"></i> Generate Specification';
-    lucide.createIcons();
-  }
-  const ar = document.getElementById('sc-audit-result');
-  if (ar) ar.style.display = 'none';
-  const ab = document.getElementById('sc-audit-badge');
-  if (ab) ab.style.display = 'none';
+
   const st = document.getElementById('sc-status');
-  if (st) st.style.display = 'none';
+  if (st && _scWizardStep === 'choose') st.style.display = 'none';
+  if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
+function goStrategyCreatorBack() {
+  if (_scWizardStep === 'code' && _scOriginSource === 'ai') {
+    openStrategyWizardStep('ai', 'choose');
+    return;
+  }
+  openStrategyWizardStep(_scBackTarget || 'choose', 'choose');
 }
 
 function _extractPyStrategyMeta(code) {
@@ -4740,42 +4818,52 @@ function loadStrategyPyFile(input) {
     const src = String(reader.result || '');
     const codeEl = document.getElementById('sc-code');
     if (codeEl) codeEl.value = src;
-  _applyPyMetaToCreatorUI(src);
-  const nameEl = document.getElementById('sc-name');
-  if (nameEl && !nameEl.value.trim()) {
-    nameEl.value = file.name.replace(/\.py$/i, '').replace(/[_-]+/g, ' ');
-  }
-  _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Code metadata synced into fields above.`);
+    _applyPyMetaToCreatorUI(src);
+    const nameEl = document.getElementById('sc-name');
+    if (nameEl && !nameEl.value.trim()) {
+      nameEl.value = file.name.replace(/\.py$/i, '').replace(/[_-]+/g, ' ');
+    }
+    _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Metadata synced above.`);
   };
   reader.readAsText(file);
   input.value = '';
 }
 
-function openAiStudioConvert() {
-  toggleCodeUpload(true);
-  const tabCode = document.getElementById('sc-tab-code');
-  const tabAi   = document.getElementById('sc-tab-ai');
-  if (tabCode) tabCode.classList.remove('active');
-  if (tabAi)   tabAi.classList.add('active');
-  toggleAiConvertBox(true);
-  const ideaEl = document.getElementById('sc-idea');
-  const srcEl  = document.getElementById('sc-ai-source');
-  if (srcEl && !srcEl.value.trim() && ideaEl && ideaEl.value.trim()) {
-    srcEl.value = ideaEl.value.trim();
+async function loadAiConverterFiles(input) {
+  const files = Array.from(input?.files || []);
+  if (!files.length) return;
+  try {
+    const parts = await Promise.all(files.map(f => new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve({ name: f.name, size: f.size, text: String(r.result || '') });
+      r.onerror = () => reject(new Error(`Failed reading ${f.name}`));
+      r.readAsText(f);
+    })));
+    const combined = (parts.length === 1)
+      ? parts[0].text
+      : parts.map(p => `# === FILE: ${p.name} (${p.size} bytes) ===\n${p.text}`).join('\n\n');
+    const srcEl = document.getElementById('sc-ai-source');
+    if (srcEl) srcEl.value = combined;
+    const chip = document.getElementById('sc-ai-files-chip');
+    if (chip) {
+      chip.style.display = 'block';
+      chip.textContent = `Loaded ${parts.length} file(s): ${parts.map(p => p.name).join(', ')}`;
+    }
+    const nameEl = document.getElementById('sc-name');
+    if (nameEl && !nameEl.value.trim()) {
+      nameEl.value = parts[0].name.replace(/\.(py|pine|txt|md|json)$/i, '').replace(/[_-]+/g, ' ');
+    }
+    _scStatus('info', `Loaded ${parts.length} file(s) into AI Converter. Click Convert & Verify to generate CRAVE code.`);
+  } catch (err) {
+    _showToast(err.message, 'error', 4000);
+  } finally {
+    input.value = '';
   }
-}
-
-function toggleAiConvertBox(forceShow) {
-  const panel = document.getElementById('sc-ai-panel');
-  if (!panel) return;
-  const show = (typeof forceShow === 'boolean') ? forceShow : (panel.style.display === 'none' || !panel.style.display);
-  panel.style.display = show ? 'block' : 'none';
-  lucide.createIcons();
 }
 
 function downloadStrategyPy() {
   const code = (document.getElementById('sc-code')?.value || '').trim();
-  if (!code) { _scStatus('error', 'No Python strategy code to download.'); return; }
+  if (!code) { _showToast('No Python strategy code to download.', 'warn', 3500); return; }
   const rawName = (document.getElementById('sc-name')?.value || 'crave_strategy').trim();
   const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'crave_strategy';
   const blob = new Blob([code + '\n'], { type: 'text/x-python' });
@@ -4789,17 +4877,21 @@ function downloadStrategyPy() {
 }
 
 async function runAiStrategyConverter() {
-  const source = (document.getElementById('sc-ai-source')?.value || document.getElementById('sc-idea')?.value || '').trim();
-  if (!source) { _scStatus('error', 'Paste PineScript, Python code, or trading rules first.'); return; }
+  const source = (document.getElementById('sc-ai-source')?.value || '').trim();
+  if (!source) {
+    _scStatus('error', 'Paste trading rules, PineScript, or load file(s) first.');
+    _showToast('Enter rules or load file(s) to convert.', 'warn', 3500);
+    return;
+  }
   const name = (document.getElementById('sc-name')?.value || '').trim();
   const market = document.getElementById('sc-market')?.value || 'auto';
   const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
-  const timeframe = document.getElementById('sc-timeframe')?.value || '1h';
+  const timeframe = document.getElementById('sc-timeframe')?.value || 'H1';
   const sourceKind = document.getElementById('sc-ai-kind')?.value || 'auto';
 
   const runBtn = document.getElementById('sc-ai-run-btn');
-  if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'Converting & Verifying...'; }
-  _scStatus('info', 'Generating CRAVE strategy via LLM Router and running AST + Causality + Live Parity checks...');
+  if (runBtn) { runBtn.disabled = true; runBtn.innerHTML = '<i data-lucide="loader-2" width="14" height="14"></i> Converting &amp; Verifying…'; }
+  _scStatus('info', 'Converting via AI Router and running AST + Causality + Live Parity checks…');
 
   try {
     const resp = await fetch('/api/strategies/generate_code', {
@@ -4823,6 +4915,8 @@ async function runAiStrategyConverter() {
     const badge = document.getElementById('sc-audit-badge');
     const auditEl = document.getElementById('sc-audit-result');
     if (resp.ok && data.ok) {
+      _scOriginSource = 'ai';
+      openStrategyWizardStep('code', 'ai');
       if (badge) {
         badge.style.display = 'inline-block';
         badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
@@ -4830,24 +4924,22 @@ async function runAiStrategyConverter() {
       }
       if (auditEl) {
         auditEl.style.display = 'block';
-        auditEl.style.cssText += ';background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
+        auditEl.style.cssText = 'display:block;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
         auditEl.textContent = `Class: ${data.class_name} · Causality: OK (${data.causality?.samples || 0} slices) · Live Parity: ${data.live_parity}`;
       }
-      _scStatus('success', `✓ AI converted & verified ${data.class_name}. Review, Download .py, or click Validate & Save Code.`);
+      _scStatus('success', `✓ Converted & verified ${data.class_name}. Review below and click Validate & Save Code.`);
+      _showToast(`AI converted & verified ${data.class_name}`, 'success', 4000);
     } else {
-      if (badge) {
-        badge.style.display = 'inline-block';
-        badge.style.cssText = 'background:rgba(239,68,68,.15);color:#f87171;border:1px solid rgba(239,68,68,.3)';
-        badge.textContent = '⚠ Verification failed';
-      }
-      _scStatus('error', `✗ ${data.error || 'Conversion failed'}`);
+      _scStatus('error', `✗ ${data.error || 'Conversion failed — adjust rules and retry.'}`);
+      _showToast(data.error || 'AI conversion failed verification.', 'error', 5000);
     }
   } catch (err) {
     _scStatus('error', `Network error: ${err.message}`);
+    _showToast(`Conversion error: ${err.message}`, 'error', 5000);
   } finally {
     if (runBtn) {
       runBtn.disabled = false;
-      runBtn.innerHTML = '<i data-lucide="sparkles" width="13" height="13"></i> Convert &amp; Verify';
+      runBtn.innerHTML = '<i data-lucide="sparkles" width="14" height="14"></i> Convert &amp; Verify';
       lucide.createIcons();
     }
   }
@@ -4858,141 +4950,94 @@ function _scStatus(type, msg) {
   if (!el) return;
   el.style.display = 'block';
   const styles = {
-    error:   'background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);color:#f87171',
-    success: 'background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.3);color:#34d399',
-    info:    'background:rgba(59,130,246,.1);border:1px solid rgba(59,130,246,.3);color:#60a5fa'
+    error:   'background:linear-gradient(135deg,rgba(239,68,68,.16),rgba(15,23,42,.92));border:1px solid rgba(239,68,68,.35);border-left:3px solid #ef4444;color:#fca5a5',
+    success: 'background:linear-gradient(135deg,rgba(16,185,129,.16),rgba(15,23,42,.92));border:1px solid rgba(16,185,129,.35);border-left:3px solid #10b981;color:#6ee7b7',
+    info:    'background:linear-gradient(135deg,rgba(59,130,246,.16),rgba(15,23,42,.92));border:1px solid rgba(59,130,246,.35);border-left:3px solid #3b82f6;color:#93c5fd'
   };
-  el.setAttribute('style', `display:block;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5;${styles[type] || styles.info}`);
+  el.setAttribute('style', `display:block;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.5;box-shadow:0 8px 20px -6px rgba(0,0,0,0.5);${styles[type] || styles.info}`);
   el.textContent = msg;
 }
 
 async function submitStrategyCreator() {
-  const isCodeMode = document.getElementById('sc-toggle-code')?.checked;
+  const name   = (document.getElementById('sc-name')?.value || '').trim();
+  const code   = (document.getElementById('sc-code')?.value || '').trim();
+  const market = document.getElementById('sc-market')?.value || 'auto';
+  const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
+  const timeframe   = document.getElementById('sc-timeframe')?.value || '';
+  const riskRaw     = (document.getElementById('sc-risk')?.value || '').trim();
+  const maxpos      = parseInt(document.getElementById('sc-maxpos')?.value) || '';
+  const autoBacktest= document.getElementById('sc-auto-backtest')?.checked ?? true;
 
-  if (isCodeMode) {
-    // ── Code upload path ──────────────────────────────────────────────────────
-    const name   = (document.getElementById('sc-name')?.value || '').trim();
-    const code   = (document.getElementById('sc-code')?.value || '').trim();
-    const market = document.getElementById('sc-market')?.value || 'auto';
-    const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
-    const timeframe   = document.getElementById('sc-timeframe')?.value || '';
-    const riskRaw     = (document.getElementById('sc-risk')?.value || '').trim();
-    const maxpos      = parseInt(document.getElementById('sc-maxpos')?.value) || '';
-    const autoBacktest= document.getElementById('sc-auto-backtest')?.checked ?? true;
-
-    if (!code) { _scStatus('error', '⚠ Please paste your Python strategy code.'); return; }
-
-    const btn = document.getElementById('sc-submit');
-    if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Validating code…'; }
-    _scStatus('info', 'Running AST safety gate on your code…');
-
-    try {
-      const resp = await fetch('/api/strategies/upload_code', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name || 'Unnamed Code Strategy',
-          code, market,
-          instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
-          timeframe,
-          risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
-          max_positions: maxpos || null,
-          run_backtest: autoBacktest,
-          days: 180,
-        })
-      });
-      const data = await resp.json();
-      const auditEl = document.getElementById('sc-audit-result');
-      const badge   = document.getElementById('sc-audit-badge');
-
-      if (resp.ok && data.id) {
-        // Show warnings / AI review if present
-        const notes = [];
-        if (data.ai_review?.summary) notes.push('AI Review: ' + data.ai_review.summary);
-        if (data.warnings?.length) notes.push('⚠ Warnings:\n' + data.warnings.join('\n'));
-        if (notes.length && auditEl) {
-          auditEl.style.display = 'block';
-          auditEl.style.cssText += data.warnings?.length
-            ? ';background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);color:#fbbf24'
-            : ';background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
-          auditEl.textContent = notes.join('\n\n');
-        }
-        if (badge) {
-          badge.style.display = 'inline-block';
-          badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
-          badge.textContent = '✓ Safety passed';
-        }
-        const jobMsg = data.job_ids?.length
-          ? ` · ${data.job_ids.length} backtest(s) queued`
-          : '';
-        _scStatus('success', `✓ Code saved (ID: ${data.id}, class: ${data.class_name})${jobMsg}. Check Backtests for results.`);
-        DS.invalidate('getStrategies');
-        setTimeout(() => { closeStrategyCreator(); if (typeof loadStrategies === 'function') loadStrategies(); }, 3000);
-      } else {
-        // Show errors
-        const errors = data.errors || [];
-        if (auditEl && errors.length) {
-          auditEl.style.display = 'block';
-          auditEl.style.cssText += ';background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.3);color:#f87171';
-          auditEl.textContent = '✗ Safety errors:\n' + errors.join('\n');
-        }
-        if (badge) {
-          badge.style.display = 'inline-block';
-          badge.style.cssText = 'background:rgba(239,68,68,.15);color:#f87171;border:1px solid rgba(239,68,68,.3)';
-          badge.textContent = '✗ Safety failed';
-        }
-        _scStatus('error', '✗ ' + (data.error || 'Validation failed — see errors above.'));
-      }
-    } catch(e) {
-      _scStatus('error', '✗ Network error — is the engine running? ' + e.message);
-    } finally {
-      const btn2 = document.getElementById('sc-submit');
-      if (btn2) { btn2.disabled = false; btn2.innerHTML = '<i data-lucide="shield-check" width="14" height="14"></i> Validate &amp; Save Code'; lucide.createIcons(); }
-    }
-    return;
-  }
-
-  // ── Plain-spec path (original) ────────────────────────────────────────────
-  const name       = (document.getElementById('sc-name')?.value || '').trim();
-  const idea       = (document.getElementById('sc-idea')?.value || '').trim();
-  const instruments= (document.getElementById('sc-instruments')?.value || '').trim();
-  const timeframe  = document.getElementById('sc-timeframe')?.value || 'H1';
-  const market     = document.getElementById('sc-market')?.value || 'forex';
-  const risk       = parseFloat(document.getElementById('sc-risk')?.value) || 1.0;
-  const maxpos     = parseInt(document.getElementById('sc-maxpos')?.value) || 3;
-  const stoploss   = (document.getElementById('sc-stoploss')?.value || '').trim();
-  const takeprofit = (document.getElementById('sc-takeprofit')?.value || '').trim();
-
-  if (!idea) { _scStatus('error', '⚠ Please describe your strategy idea before submitting.'); return; }
+  if (!code) { _scStatus('error', '⚠ Please provide Python strategy code first.'); return; }
 
   const btn = document.getElementById('sc-submit');
-  if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Submitting…'; }
-  _scStatus('info', 'Submitting strategy candidate to the engine…');
+  if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Validating code…'; }
+  _scStatus('info', 'Running AST safety gate on your code…');
 
   try {
-    const resp = await fetch('/api/strategies/create', {
+    const resp = await fetch('/api/strategies/upload_code', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: name || 'Unnamed Strategy',
-        idea, market,
+        code, market,
         instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
-        timeframe, risk_per_trade: risk, max_positions: maxpos,
-        stop_loss: stoploss, take_profit: takeprofit
+        timeframe,
+        risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
+        max_positions: maxpos || null,
+        run_backtest: autoBacktest,
+        days: 180,
       })
     });
     const data = await resp.json();
+    const auditEl = document.getElementById('sc-audit-result');
+    const badge   = document.getElementById('sc-audit-badge');
+
     if (resp.ok && data.id) {
-      _scStatus('success', `✓ Strategy candidate created (ID: ${data.id}). It appears in Strategies as a CANDIDATE pending backtesting and review.`);
+      const notes = [];
+      if (data.ai_review?.summary) notes.push('AI Review: ' + data.ai_review.summary);
+      if (data.warnings?.length) notes.push('⚠ Warnings:\n' + data.warnings.join('\n'));
+      if (notes.length && auditEl) {
+        auditEl.style.display = 'block';
+        auditEl.style.cssText = 'display:block;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap;' + (data.warnings?.length
+          ? 'background:rgba(245,158,11,.08);border:1px solid rgba(245,158,11,.3);color:#fbbf24'
+          : 'background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399');
+        auditEl.textContent = notes.join('\n\n');
+      }
+      if (badge) {
+        badge.style.display = 'inline-block';
+        badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
+        badge.textContent = '✓ Safety passed';
+      }
+      const jobMsg = data.job_ids?.length ? ` · ${data.job_ids.length} backtest(s) queued` : '';
+      _scStatus('success', `✓ Code saved (ID: ${data.id}, class: ${data.class_name})${jobMsg}. Check Backtests for results.`);
+      _showToast(`Saved ${data.class_name}${jobMsg}`, 'success', 4500);
       DS.invalidate('getStrategies');
-      setTimeout(() => { closeStrategyCreator(); if (typeof loadStrategies === 'function') loadStrategies(); }, 2500);
+      setTimeout(() => { closeStrategyCreator(); if (typeof loadStrategies === 'function') loadStrategies(); }, 2200);
     } else {
-      _scStatus('error', '✗ ' + (data.error || data.message || 'Server returned an error. Check the engine logs.'));
+      const errors = data.errors || [];
+      if (auditEl && errors.length) {
+        auditEl.style.display = 'block';
+        auditEl.style.cssText = 'display:block;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap;background:rgba(239,68,68,.08);border:1px solid rgba(239,68,68,.3);color:#f87171';
+        auditEl.textContent = '✗ Safety errors:\n' + errors.join('\n');
+      }
+      if (badge) {
+        badge.style.display = 'inline-block';
+        badge.style.cssText = 'background:rgba(239,68,68,.15);color:#f87171;border:1px solid rgba(239,68,68,.3)';
+        badge.textContent = '✗ Safety failed';
+      }
+      _scStatus('error', '✗ ' + (data.error || 'Validation failed — see errors above.'));
+      _showToast(data.error || 'Strategy validation failed.', 'error', 5000);
     }
-  } catch(e) {
+  } catch (e) {
     _scStatus('error', '✗ Network error — is the engine running? ' + e.message);
+    _showToast('Network error: ' + e.message, 'error', 5000);
   } finally {
-    if (btn) { btn.disabled = false; btn.innerHTML = '<i data-lucide="sparkles" width="14" height="14"></i> Generate Specification'; lucide.createIcons(); }
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '<i data-lucide="shield-check" width="14" height="14"></i> Validate &amp; Save Code';
+      lucide.createIcons();
+    }
   }
 }
 
