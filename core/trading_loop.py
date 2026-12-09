@@ -893,6 +893,12 @@ class TradingLoop:
             return []
 
         prop_risk_multiplier = guard_result["scaled_risk_pct"]
+        try:
+            ev_scale = float(self.calendar.get_event_volatility_scale(symbol))
+            if ev_scale > 0:
+                prop_risk_multiplier *= ev_scale
+        except Exception:
+            pass
 
         regime = "UNKNOWN"
         try:

@@ -604,6 +604,34 @@
           </table>
         </div>
       </div>
+
+      <!-- Unified High-Impact Event Calendar & Breaking X/Wire Feed -->
+      <div class="panel" style="margin-top:var(--space-4)">
+        <div class="panel-header" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+          <div class="panel-title"><i data-lucide="radio" width="14" height="14"></i> High-Impact Event Calendar &amp; Breaking X / Wire Feed</div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span id="evt-blackout-chip" class="badge badge-muted">Clear (1.0x Risk)</span>
+            <button class="btn btn-secondary btn-sm" onclick="loadEventCalendarFeed(true)">
+              <i data-lucide="refresh-cw" width="12" height="12"></i> Sync Events
+            </button>
+          </div>
+        </div>
+        <div id="markets-news-bar" style="padding:0 var(--space-4)"></div>
+        <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:var(--space-4);padding:var(--space-3) var(--space-4)">
+          <div class="panel-body-flush" style="border:1px solid var(--border-subtle);border-radius:var(--radius)">
+            <table class="data-table" id="news-table">
+              <thead><tr><th>Event</th><th>CCY</th><th>Tier</th><th>UTC</th><th>Actual / Cons.</th><th>Surprise Z / Status</th></tr></thead>
+              <tbody><tr><td colspan="6" class="table-empty">Loading calendar events&#8230;</td></tr></tbody>
+            </table>
+          </div>
+          <div class="panel-body-flush" style="border:1px solid var(--border-subtle);border-radius:var(--radius)">
+            <table class="data-table" id="x-breaking-table">
+              <thead><tr><th>Source / Account</th><th>Breaking Alert</th><th>Bias</th><th>Assets</th></tr></thead>
+              <tbody><tr><td colspan="4" class="table-empty">Listening to X &amp; central bank feeds&#8230;</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </div>
     <!-- ════════════════════════════════════════════════════
          PAGE: POSITIONS
@@ -2181,27 +2209,82 @@ function _renderFpCalendar(cells) {
   }
 }
 
-// ── MARKETS ─────────────────────────────────────────────────
+// ── MARKETS & EVENT CALENDAR ─────────────────────────────────────────────────
+async function loadEventCalendarFeed(forceRefresh) {
+  try {
+    const q = forceRefresh ? '?hours=72&refresh=1' : '?hours=72';
+    const resp = await fetch('/api/events/calendar' + q);
+    if (!resp.ok) return;
+    const cal = await resp.json();
+
+    const chip = document.getElementById('evt-blackout-chip');
+    if (chip) {
+      if (cal.blackout?.blackout) {
+        chip.className = 'badge badge-red';
+        chip.textContent = `BLACKOUT · Clears in ${cal.blackout.minutes_until_clear}m`;
+      } else {
+        const sc = (cal.vol_scale != null) ? cal.vol_scale : 1.0;
+        chip.className = sc < 1.0 ? 'badge badge-amber' : 'badge badge-green';
+        chip.textContent = sc < 1.0 ? `Pre-Event Caution (${sc}x Risk)` : 'Clear (1.0x Risk)';
+      }
+    }
+
+    const newsBar = document.getElementById('markets-news-bar');
+    if (newsBar) {
+      if (cal.blackout?.blackout) {
+        newsBar.innerHTML = `<div class="alert-banner alert-red" style="margin-top:10px">${cal.blackout.reason}</div>`;
+      } else {
+        const soonEv = (cal.events || []).filter(e => e.in_minutes != null && e.in_minutes <= 120).slice(0, 3);
+        newsBar.innerHTML = soonEv.map(e =>
+          `<div class="alert-banner alert-amber" style="margin-top:8px"><strong>${e.currency || e.country || 'MACRO'} — ${e.name}</strong> in ${e.in_minutes}m · Tier: ${String(e.impact_tier || e.impact || 'high').toUpperCase()}</div>`
+        ).join('');
+      }
+    }
+
+    const newsTbody = document.querySelector('#news-table tbody');
+    if (newsTbody) {
+      newsTbody.innerHTML = (cal.events || []).slice(0, 30).map(ev => {
+        const tier = String(ev.impact_tier || ev.impact || 'medium').toUpperCase();
+        const badgeCls = (tier === 'CRITICAL' || tier === 'HIGH') ? 'badge-red' : 'badge-amber';
+        const actCons = (ev.actual || ev.forecast) ? `${ev.actual || '—'} / ${ev.forecast || '—'}` : 'Scheduled';
+        const sz = (ev.surprise_z != null) ? `Z=${Number(ev.surprise_z).toFixed(2)}` : (ev.in_minutes != null ? `in ${ev.in_minutes}m` : '—');
+        return `<tr>
+          <td class="td-primary">${ev.name || ev.title}</td>
+          <td><span class="badge badge-muted">${ev.currency || ev.country || '—'}</span></td>
+          <td><span class="badge ${badgeCls}">${tier}</span></td>
+          <td class="mono">${String(ev.datetime || ev.event_utc || '').slice(0, 16).replace('T', ' ')}</td>
+          <td class="mono">${actCons}</td>
+          <td class="mono">${sz}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="6" class="table-empty">No upcoming high-impact events</td></tr>';
+    }
+
+    const xTbody = document.querySelector('#x-breaking-table tbody');
+    if (xTbody) {
+      xTbody.innerHTML = (cal.breaking || []).slice(0, 20).map(b => {
+        const bias = String(b.directional_bias || 'neutral').toUpperCase();
+        const bCls = (bias === 'BULLISH' || bias === 'DOVISH') ? 'badge-green' : ((bias === 'BEARISH' || bias === 'HAWKISH') ? 'badge-red' : 'badge-muted');
+        return `<tr>
+          <td class="mono">${b.account || b.source || 'wire'}</td>
+          <td class="td-primary" style="max-width:260px;white-space:normal">${b.title || ''}</td>
+          <td><span class="badge ${bCls}">${bias}</span></td>
+          <td class="mono">${(b.assets || []).slice(0, 3).join(', ') || 'ALL'}</td>
+        </tr>`;
+      }).join('') || '<tr><td colspan="4" class="table-empty">No recent breaking alerts</td></tr>';
+    }
+  } catch (err) {
+    console.debug('[loadEventCalendarFeed]', err);
+  }
+}
+
 async function loadMarkets() {
+  await loadEventCalendarFeed(false);
   const data = await DS.getMarkets();
   const fmt = DS.fmt;
 
-  // News bar
-  const soon = (data.news || []).filter(e => e.soon);
-  const newsBar = document.getElementById('markets-news-bar');
-  if (!newsBar) return;  // page not active
-  if (soon.length) {
-    newsBar.innerHTML = soon.map(e =>
-      `<div class="alert-banner alert-amber animate-fade-in">
-        <i data-lucide="clock" width="15" height="15"></i>
-        <strong>${e.currency} — ${e.title}</strong> in ${e.diff_min} min · ${e.time_ist} IST
-      </div>`
-    ).join('');
-  }
-
   // Market matrix table
   const tbody = document.querySelector('#markets-table tbody');
-  if (!tbody) { console.warn('[loadMarkets] #markets-table tbody not in DOM yet'); return; }
+  if (!tbody) return;
   const matrix = data.matrix || [];
   tbody.innerHTML = matrix.map(m => {
     const chg = m.change || 0;
@@ -2218,25 +2301,15 @@ async function loadMarkets() {
   }).join('') || '<tr><td colspan="8" class="table-empty">No market data available</td></tr>';
 
   // Filter
-  document.getElementById('market-filter').addEventListener('input', e => {
-    const q = e.target.value.toLowerCase();
-    document.querySelectorAll('#markets-table tbody tr').forEach(tr => {
-      tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+  const mf = document.getElementById('market-filter');
+  if (mf) {
+    mf.addEventListener('input', e => {
+      const q = e.target.value.toLowerCase();
+      document.querySelectorAll('#markets-table tbody tr').forEach(tr => {
+        tr.style.display = tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+      });
     });
-  });
-
-  // News table
-  const newsTbody = document.querySelector('#news-table tbody');
-  newsTbody.innerHTML = (data.news || []).map(ev => `
-    <tr>
-      <td class="td-primary">${ev.title}</td>
-      <td><span class="badge badge-muted">${ev.currency}</span></td>
-      <td><span class="badge ${ev.impact === 'high' ? 'badge-red' : 'badge-amber'}">${ev.impact}</span></td>
-      <td class="mono">${ev.time_utc}</td>
-      <td class="mono">${ev.time_ist || '—'}</td>
-      <td>${ev.soon ? '<span class="badge badge-red">⚠ Soon</span>' : '<span class="badge badge-muted">Upcoming</span>'}</td>
-    </tr>
-  `).join('') || '<tr><td colspan="6" class="table-empty">No news events</td></tr>';
+  }
 }
 
 // ── POSITIONS ────────────────────────────────────────────────
@@ -4259,6 +4332,9 @@ window.addEventListener('accountChanged', function(e) {
         <button type="button" id="sc-tab-code" class="crave-mode-tab" onclick="toggleCodeUpload(true)">
           <i data-lucide="file-code-2" width="14" height="14"></i> Upload Python (.py)
         </button>
+        <button type="button" id="sc-tab-ai" class="crave-mode-tab" onclick="openAiStudioConvert()">
+          <i data-lucide="wand-2" width="14" height="14"></i> AI Convert / Generate
+        </button>
       </div>
 
       <div class="crave-modal-section">
@@ -4325,14 +4401,41 @@ window.addEventListener('accountChanged', function(e) {
 
       <div id="sc-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
 
-      <!-- ── Python Code Upload Section ── -->
+      <!-- ── Python Code Upload & AI Converter Section ── -->
       <div id="sc-code-section" class="crave-modal-section" style="display:none">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div class="crave-modal-section-title" style="margin:0">3 · Python Strategy File (.py)</div>
-          <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px">
-            <i data-lucide="upload" width="13" height="13"></i> Load .py File
-            <input type="file" id="sc-code-file" accept=".py" style="display:none" onchange="loadStrategyPyFile(this)">
-          </label>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <button type="button" id="sc-ai-toggle-btn" onclick="toggleAiConvertBox()" class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;display:inline-flex;align-items:center;gap:6px">
+              <i data-lucide="wand-2" width="13" height="13"></i> AI Convert / Generate
+            </button>
+            <button type="button" onclick="downloadStrategyPy()" class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;display:inline-flex;align-items:center;gap:6px" title="Download generated or edited Python file">
+              <i data-lucide="download" width="13" height="13"></i> Download .py
+            </button>
+            <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px">
+              <i data-lucide="upload" width="13" height="13"></i> Load .py File
+              <input type="file" id="sc-code-file" accept=".py" style="display:none" onchange="loadStrategyPyFile(this)">
+            </label>
+          </div>
+        </div>
+        <div id="sc-ai-panel" style="display:none;margin-top:8px;padding:12px;border-radius:var(--radius);background:rgba(99,102,241,0.08);border:1px solid rgba(99,102,241,0.28)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+            <span style="font-size:12px;font-weight:600;color:#c7d2fe">AI Studio Converter (PineScript / Python / Plain English -> Verified CRAVE Strategy)</span>
+            <select id="sc-ai-kind" class="crave-select" style="width:auto;padding:4px 8px;font-size:11.5px">
+              <option value="auto" selected>Auto-Detect Input</option>
+              <option value="pinescript">TradingView PineScript</option>
+              <option value="python">External Python Script</option>
+              <option value="english">Plain-English Rules</option>
+            </select>
+          </div>
+          <textarea id="sc-ai-source" rows="5" class="crave-textarea" style="font-family:var(--font-mono);font-size:12px"
+            placeholder="Paste TradingView PineScript, external Python backtester code (e.g. trap_all_in_one.py), or plain-English trading rules..."></textarea>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:8px;flex-wrap:wrap">
+            <span style="font-size:11px;color:#94a3b8">Runs 3-layer verification (AST safety + causality check + live parity) with automatic repair.</span>
+            <button type="button" id="sc-ai-run-btn" onclick="runAiStrategyConverter()" class="btn btn-primary" style="font-size:12px;padding:6px 12px">
+              <i data-lucide="sparkles" width="13" height="13"></i> Convert &amp; Verify
+            </button>
+          </div>
         </div>
         <div style="font-size:12px;color:#94a3b8;line-height:1.5">
           Load a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">.py</code> file or paste a <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">Strategy</code> subclass below (note: <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">conf</code> is 0–100, e.g. <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">80.0</code>, and <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">grade</code> is <code style="background:rgba(255,255,255,0.08);color:#e2e8f0;padding:1px 5px;border-radius:4px">1..3</code>).
@@ -4563,6 +4666,12 @@ function toggleCodeUpload(enabled) {
   if (tog && tog.checked !== isCode) tog.checked = isCode;
   if (tabSpec) tabSpec.classList.toggle('active', !isCode);
   if (tabCode) tabCode.classList.toggle('active', isCode);
+  const tabAi = document.getElementById('sc-tab-ai');
+  if (tabAi && !isCode) tabAi.classList.remove('active');
+  if (!isCode) {
+    const aiPanel = document.getElementById('sc-ai-panel');
+    if (aiPanel) aiPanel.style.display = 'none';
+  }
   if (ideaWrap)    ideaWrap.style.display    = isCode ? 'none' : '';
   if (sltpSection) sltpSection.style.display = isCode ? 'none' : '';
   if (codeSection) codeSection.style.display = isCode ? 'flex' : 'none';
@@ -4631,15 +4740,117 @@ function loadStrategyPyFile(input) {
     const src = String(reader.result || '');
     const codeEl = document.getElementById('sc-code');
     if (codeEl) codeEl.value = src;
-    _applyPyMetaToCreatorUI(src);
-    const nameEl = document.getElementById('sc-name');
-    if (nameEl && !nameEl.value.trim()) {
-      nameEl.value = file.name.replace(/\.py$/i, '').replace(/[_-]+/g, ' ');
-    }
-    _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Code metadata synced into fields above.`);
+  _applyPyMetaToCreatorUI(src);
+  const nameEl = document.getElementById('sc-name');
+  if (nameEl && !nameEl.value.trim()) {
+    nameEl.value = file.name.replace(/\.py$/i, '').replace(/[_-]+/g, ' ');
+  }
+  _scStatus('info', `Loaded ${file.name} (${file.size} bytes). Code metadata synced into fields above.`);
   };
   reader.readAsText(file);
   input.value = '';
+}
+
+function openAiStudioConvert() {
+  toggleCodeUpload(true);
+  const tabCode = document.getElementById('sc-tab-code');
+  const tabAi   = document.getElementById('sc-tab-ai');
+  if (tabCode) tabCode.classList.remove('active');
+  if (tabAi)   tabAi.classList.add('active');
+  toggleAiConvertBox(true);
+  const ideaEl = document.getElementById('sc-idea');
+  const srcEl  = document.getElementById('sc-ai-source');
+  if (srcEl && !srcEl.value.trim() && ideaEl && ideaEl.value.trim()) {
+    srcEl.value = ideaEl.value.trim();
+  }
+}
+
+function toggleAiConvertBox(forceShow) {
+  const panel = document.getElementById('sc-ai-panel');
+  if (!panel) return;
+  const show = (typeof forceShow === 'boolean') ? forceShow : (panel.style.display === 'none' || !panel.style.display);
+  panel.style.display = show ? 'block' : 'none';
+  lucide.createIcons();
+}
+
+function downloadStrategyPy() {
+  const code = (document.getElementById('sc-code')?.value || '').trim();
+  if (!code) { _scStatus('error', 'No Python strategy code to download.'); return; }
+  const rawName = (document.getElementById('sc-name')?.value || 'crave_strategy').trim();
+  const slug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'crave_strategy';
+  const blob = new Blob([code + '\n'], { type: 'text/x-python' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `${slug}.py`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function runAiStrategyConverter() {
+  const source = (document.getElementById('sc-ai-source')?.value || document.getElementById('sc-idea')?.value || '').trim();
+  if (!source) { _scStatus('error', 'Paste PineScript, Python code, or trading rules first.'); return; }
+  const name = (document.getElementById('sc-name')?.value || '').trim();
+  const market = document.getElementById('sc-market')?.value || 'auto';
+  const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
+  const timeframe = document.getElementById('sc-timeframe')?.value || '1h';
+  const sourceKind = document.getElementById('sc-ai-kind')?.value || 'auto';
+
+  const runBtn = document.getElementById('sc-ai-run-btn');
+  if (runBtn) { runBtn.disabled = true; runBtn.textContent = 'Converting & Verifying...'; }
+  _scStatus('info', 'Generating CRAVE strategy via LLM Router and running AST + Causality + Live Parity checks...');
+
+  try {
+    const resp = await fetch('/api/strategies/generate_code', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        source,
+        source_kind: sourceKind,
+        timeframe,
+        market,
+        instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
+      }),
+    });
+    const data = await resp.json();
+    if (data.code) {
+      const codeEl = document.getElementById('sc-code');
+      if (codeEl) codeEl.value = data.code;
+      _applyPyMetaToCreatorUI(data.code);
+    }
+    const badge = document.getElementById('sc-audit-badge');
+    const auditEl = document.getElementById('sc-audit-result');
+    if (resp.ok && data.ok) {
+      if (badge) {
+        badge.style.display = 'inline-block';
+        badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
+        badge.textContent = `✓ Verified (${data.repair_attempts || 0} repairs · Live Parity)`;
+      }
+      if (auditEl) {
+        auditEl.style.display = 'block';
+        auditEl.style.cssText += ';background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
+        auditEl.textContent = `Class: ${data.class_name} · Causality: OK (${data.causality?.samples || 0} slices) · Live Parity: ${data.live_parity}`;
+      }
+      _scStatus('success', `✓ AI converted & verified ${data.class_name}. Review, Download .py, or click Validate & Save Code.`);
+    } else {
+      if (badge) {
+        badge.style.display = 'inline-block';
+        badge.style.cssText = 'background:rgba(239,68,68,.15);color:#f87171;border:1px solid rgba(239,68,68,.3)';
+        badge.textContent = '⚠ Verification failed';
+      }
+      _scStatus('error', `✗ ${data.error || 'Conversion failed'}`);
+    }
+  } catch (err) {
+    _scStatus('error', `Network error: ${err.message}`);
+  } finally {
+    if (runBtn) {
+      runBtn.disabled = false;
+      runBtn.innerHTML = '<i data-lucide="sparkles" width="13" height="13"></i> Convert &amp; Verify';
+      lucide.createIcons();
+    }
+  }
 }
 
 function _scStatus(type, msg) {

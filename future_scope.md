@@ -1,6 +1,6 @@
 # CRAVE Quant — Future Scope
 
-## 1. Built-In AI Strategy Studio & Automated Converter (Option 3)
+## 1. Built-In AI Strategy Studio & Automated Converter (Option 3) — IMPLEMENTED
 
 **Goal:** Convert external trading scripts (PineScript, standalone Python backtesters such as `trap_all_in_one.py`, or plain-English specifications) into CRAVE-compatible `Strategy` classes directly inside the Dashboard — without external web servers or schema drift.
 
@@ -31,7 +31,7 @@
      - Causal HTF pivot confirmation (`avail = ht_ns[i + L] + step_ns`).
      - Live parity requirements for `TradingLoop` execution.
 
-## 2. High-Impact Event Calendar & Multi-Source News / X (Twitter) Intelligence
+## 2. High-Impact Event Calendar & Multi-Source News / X (Twitter) Intelligence — IMPLEMENTED
 
 **Goal:** Build a reliable, production-grade high-impact event calendar and real-time breaking-news detector pulling from X/Twitter, economic calendars, central banks, and financial newswires — feeding unified blackout gates, event-volatility regimes, and risk-checked event strategies (plus historical event timestamps for backtest parity).
 

@@ -37,11 +37,13 @@ import json
 import logging
 import time
 import threading
-import feedparser
 import requests
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Optional
 from pathlib import Path
+
+from intelligence.event_classifier import classify_event, deduplicate_events
+from intelligence.x_scraper import parse_rss_entries
 
 logger = logging.getLogger("crave.news_sentinel")
 
@@ -244,6 +246,42 @@ class NewsSentinel:
 
             calendar = self._fetch_forex_factory()
 
+            # Classify and persist breaking high-impact items + calendar events into SQLite econ_events
+            try:
+                from engines.economic_calendar import get_calendar
+                cal = get_calendar()
+                to_persist = []
+                for item in unique[:25]:
+                    if item.get("impact") in ("high", "medium"):
+                        to_persist.append({
+                            "kind": "breaking_wire",
+                            "source": item.get("source", "rss").lower().split("/")[0],
+                            "title": item.get("headline", ""),
+                            "published_utc": item.get("published", ""),
+                            "event_utc": item.get("published", ""),
+                            "impact_tier": item.get("impact", "medium"),
+                            "directional_bias": item.get("sentiment", "neutral"),
+                            "assets": item.get("assets", []),
+                            "url": item.get("url", ""),
+                        })
+                for ev in calendar:
+                    to_persist.append({
+                        "kind": "scheduled",
+                        "source": "forexfactory",
+                        "title": ev.get("event", ""),
+                        "currency": ev.get("currency", ""),
+                        "impact_tier": ev.get("impact", "medium"),
+                        "event_utc": ev.get("time_utc", ""),
+                        "published_utc": ev.get("time_utc", ""),
+                        "actual": ev.get("actual", ""),
+                        "forecast": ev.get("forecast", ""),
+                        "previous": ev.get("previous", ""),
+                    })
+                if to_persist:
+                    cal.ingest_events(to_persist, use_llm=False)
+            except Exception as _cexc:
+                logger.debug(f"[NewsSentinel] Calendar ingest skipped: {_cexc}")
+
             with self._lock:
                 self._cache    = unique
                 self._calendar = calendar
@@ -265,10 +303,9 @@ class NewsSentinel:
         results = []
         for source_name, url in RSS_FEEDS.items():
             try:
-                feed = feedparser.parse(url)
-                for entry in feed.entries[:10]:
+                for entry in parse_rss_entries(url, timeout=8)[:10]:
                     headline = entry.get("title", "")
-                    published = entry.get("published", "") or entry.get("updated", "")
+                    published = entry.get("published", "")
                     link = entry.get("link", "")
                     summary = entry.get("summary", "")
                     full_text = f"{headline} {summary}".lower()
@@ -413,13 +450,17 @@ class NewsSentinel:
                     else:
                         impact = "low"
 
-                    # Parse event time (ForexFactory gives local NY time)
-                    time_str = event.get("date", "") + " " + event.get("time", "")
+                    # Parse event time (ISO-8601 from JSON feed or local US Eastern string)
+                    raw_date = str(event.get("date", "") or "").strip()
+                    if "T" in raw_date:
+                        time_utc = self._ff_time_to_utc(raw_date)
+                    else:
+                        time_utc = self._ff_time_to_utc(raw_date + " " + str(event.get("time", "") or ""))
                     results.append({
                         "event":    event.get("title", ""),
                         "currency": event.get("country", ""),
                         "impact":   impact,
-                        "time_utc": self._ff_time_to_utc(time_str),
+                        "time_utc": time_utc,
                         "forecast": event.get("forecast", ""),
                         "previous": event.get("previous", ""),
                         "actual":   event.get("actual", ""),
@@ -497,11 +538,13 @@ class NewsSentinel:
             return datetime.min.replace(tzinfo=timezone.utc)
 
     def _ff_time_to_utc(self, time_str: str) -> str:
-        """Convert ForexFactory NY time to UTC ISO string."""
+        """Convert ForexFactory ISO-8601 or NY time string to UTC ISO string."""
+        raw = str(time_str or "").strip()
         try:
-            # ForexFactory times are US Eastern (UTC-5 or UTC-4 DST)
-            dt = datetime.strptime(time_str.strip(), "%Y-%m-%d %I:%M%p")
-            # Approximate: assume EST (UTC-5) — good enough for planning
+            if "T" in raw:
+                dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                return (dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).isoformat()
+            dt = datetime.strptime(raw, "%Y-%m-%d %I:%M%p")
             dt_utc = dt + timedelta(hours=5)
             return dt_utc.replace(tzinfo=timezone.utc).isoformat()
         except Exception:

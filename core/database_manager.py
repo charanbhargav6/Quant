@@ -28,7 +28,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Tuple
 
 logger = logging.getLogger("crave.database")
 
@@ -225,6 +225,41 @@ CREATE INDEX IF NOT EXISTS idx_signals_time     ON signals(signal_time);
 CREATE INDEX IF NOT EXISTS idx_ohlcv_lookup     ON ohlcv(symbol, timeframe, time);
 CREATE INDEX IF NOT EXISTS idx_positions_symbol ON positions(symbol);
 CREATE INDEX IF NOT EXISTS idx_tca_symbol_time  ON tca_records(symbol, created_at);
+
+-- ── Unified High-Impact Economic & Breaking Event Calendar ──────────────────
+CREATE TABLE IF NOT EXISTS econ_events (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_uid       TEXT    UNIQUE NOT NULL,
+    kind            TEXT    NOT NULL DEFAULT 'scheduled', -- scheduled | breaking_x | breaking_wire | central_bank
+    source          TEXT    NOT NULL,
+    category        TEXT    NOT NULL DEFAULT 'macro',
+    title           TEXT    NOT NULL,
+    currency        TEXT    DEFAULT '',
+    country         TEXT    DEFAULT '',
+    impact_tier     TEXT    NOT NULL DEFAULT 'medium',    -- critical | high | medium | low
+    event_utc       TEXT    NOT NULL,
+    published_utc   TEXT    NOT NULL,
+    ingested_utc    TEXT    NOT NULL,
+    actual          TEXT    DEFAULT '',
+    forecast        TEXT    DEFAULT '',
+    previous        TEXT    DEFAULT '',
+    revised_from    TEXT    DEFAULT '',
+    surprise_z      REAL,
+    directional_bias TEXT   DEFAULT 'neutral',
+    bias_confidence REAL    DEFAULT 0.0,
+    horizon         TEXT    DEFAULT 'spike_minutes',
+    credibility     REAL    DEFAULT 0.7,
+    assets_json     TEXT    DEFAULT '[]',
+    summary         TEXT    DEFAULT '',
+    url             TEXT    DEFAULT '',
+    raw_json        TEXT    DEFAULT '{}',
+    created_at      TEXT    DEFAULT (datetime('now')),
+    updated_at      TEXT    DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_econ_events_utc     ON econ_events(event_utc);
+CREATE INDEX IF NOT EXISTS idx_econ_events_impact  ON econ_events(impact_tier, event_utc);
+CREATE INDEX IF NOT EXISTS idx_econ_events_kind    ON econ_events(kind, published_utc);
 """
 
 
@@ -1079,6 +1114,178 @@ class DatabaseManager:
             "by_symbol": by_symbol_out,
             "recent": rows[:20],
         }
+
+    # ── Unified Economic & Breaking Event Store ──────────────────────────────
+
+    def upsert_econ_events(self, events: List[Dict[str, Any]]) -> int:
+        """
+        Persist scheduled macro releases, central bank updates, and breaking X/news events
+        idempotently by event_uid while preserving revision history and point-in-time timestamps.
+        """
+        if not events:
+            return 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        count = 0
+        with self._write_lock:
+            conn = self._get_conn()
+            for ev in events:
+                uid = str(ev.get("event_uid") or ev.get("id") or "").strip()
+                title = str(ev.get("title") or ev.get("name") or ev.get("event") or "").strip()
+                event_utc = str(ev.get("event_utc") or ev.get("datetime") or ev.get("time_utc") or now_iso).strip()
+                if not uid or not title:
+                    continue
+                pub_utc = str(ev.get("published_utc") or event_utc).strip()
+                ing_utc = str(ev.get("ingested_utc") or now_iso).strip()
+                actual = str(ev.get("actual") or "").strip()
+                forecast = str(ev.get("forecast") or "").strip()
+                previous = str(ev.get("previous") or "").strip()
+                revised_from = str(ev.get("revised_from") or "").strip()
+
+                existing = conn.execute(
+                    "SELECT actual, previous, revised_from FROM econ_events WHERE event_uid = ?",
+                    (uid,),
+                ).fetchone()
+                if existing:
+                    prev_actual = str(existing["actual"] or "").strip()
+                    if actual and prev_actual and actual != prev_actual and not revised_from:
+                        revised_from = prev_actual
+                    elif not revised_from:
+                        revised_from = str(existing["revised_from"] or "").strip()
+
+                assets = ev.get("assets")
+                if assets is None:
+                    assets = ev.get("affects") or []
+                assets_json = json.dumps(list(assets)) if isinstance(assets, (list, tuple, set)) else str(assets or "[]")
+                raw_json = json.dumps(ev.get("raw") or ev, default=str)[:4000]
+
+                conn.execute(
+                    """
+                    INSERT INTO econ_events (
+                        event_uid, kind, source, category, title, currency, country,
+                        impact_tier, event_utc, published_utc, ingested_utc,
+                        actual, forecast, previous, revised_from, surprise_z,
+                        directional_bias, bias_confidence, horizon, credibility,
+                        assets_json, summary, url, raw_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    ON CONFLICT(event_uid) DO UPDATE SET
+                        kind = COALESCE(NULLIF(excluded.kind, ''), econ_events.kind),
+                        source = COALESCE(NULLIF(excluded.source, ''), econ_events.source),
+                        category = COALESCE(NULLIF(excluded.category, ''), econ_events.category),
+                        impact_tier = COALESCE(NULLIF(excluded.impact_tier, ''), econ_events.impact_tier),
+                        actual = CASE WHEN excluded.actual != '' THEN excluded.actual ELSE econ_events.actual END,
+                        forecast = CASE WHEN excluded.forecast != '' THEN excluded.forecast ELSE econ_events.forecast END,
+                        previous = CASE WHEN excluded.previous != '' THEN excluded.previous ELSE econ_events.previous END,
+                        revised_from = CASE WHEN excluded.revised_from != '' THEN excluded.revised_from ELSE econ_events.revised_from END,
+                        surprise_z = COALESCE(excluded.surprise_z, econ_events.surprise_z),
+                        directional_bias = COALESCE(NULLIF(excluded.directional_bias, 'neutral'), econ_events.directional_bias),
+                        bias_confidence = MAX(econ_events.bias_confidence, excluded.bias_confidence),
+                        horizon = COALESCE(NULLIF(excluded.horizon, ''), econ_events.horizon),
+                        credibility = MAX(econ_events.credibility, excluded.credibility),
+                        assets_json = CASE WHEN excluded.assets_json != '[]' THEN excluded.assets_json ELSE econ_events.assets_json END,
+                        summary = CASE WHEN excluded.summary != '' THEN excluded.summary ELSE econ_events.summary END,
+                        url = CASE WHEN excluded.url != '' THEN excluded.url ELSE econ_events.url END,
+                        updated_at = datetime('now')
+                    """,
+                    (
+                        uid,
+                        str(ev.get("kind") or "scheduled"),
+                        str(ev.get("source") or "unknown"),
+                        str(ev.get("category") or "macro"),
+                        title[:300],
+                        str(ev.get("currency") or "").upper(),
+                        str(ev.get("country") or "").upper(),
+                        str(ev.get("impact_tier") or ev.get("impact") or "medium").lower(),
+                        event_utc,
+                        pub_utc,
+                        ing_utc,
+                        actual,
+                        forecast,
+                        previous,
+                        revised_from,
+                        ev.get("surprise_z"),
+                        str(ev.get("directional_bias") or ev.get("sentiment") or "neutral").lower(),
+                        float(ev.get("bias_confidence") or 0.0),
+                        str(ev.get("horizon") or "spike_minutes"),
+                        float(ev.get("credibility") or 0.7),
+                        assets_json,
+                        str(ev.get("summary") or "")[:600],
+                        str(ev.get("url") or "")[:500],
+                        raw_json,
+                    ),
+                )
+                count += 1
+            conn.commit()
+        return count
+
+    def get_econ_events(
+        self,
+        start_utc: Optional[str] = None,
+        end_utc: Optional[str] = None,
+        impact_tiers: Optional[List[str]] = None,
+        kinds: Optional[List[str]] = None,
+        symbol: Optional[str] = None,
+        as_of_utc: Optional[str] = None,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Query stored events with optional time window, impact tier, kind, symbol, and point-in-time filter."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if start_utc:
+            clauses.append("event_utc >= ?")
+            params.append(str(start_utc))
+        if end_utc:
+            clauses.append("event_utc <= ?")
+            params.append(str(end_utc))
+        if as_of_utc:
+            clauses.append("published_utc <= ?")
+            params.append(str(as_of_utc))
+        if impact_tiers:
+            placeholders = ",".join("?" for _ in impact_tiers)
+            clauses.append(f"impact_tier IN ({placeholders})")
+            params.extend([str(t).lower() for t in impact_tiers])
+        if kinds:
+            placeholders = ",".join("?" for _ in kinds)
+            clauses.append(f"kind IN ({placeholders})")
+            params.extend([str(k) for k in kinds])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = (
+            f"SELECT event_uid, kind, source, category, title, currency, country, impact_tier, "
+            f"event_utc, published_utc, ingested_utc, actual, forecast, previous, revised_from, "
+            f"surprise_z, directional_bias, bias_confidence, horizon, credibility, assets_json, "
+            f"summary, url "
+            f"FROM econ_events {where_sql} ORDER BY event_utc ASC LIMIT ?"
+        )
+        params.append(max(1, int(limit)))
+        rows = self.query(sql, tuple(params))
+        out: List[Dict[str, Any]] = []
+        sym_up = str(symbol or "").upper()
+        for r in rows:
+            try:
+                assets = json.loads(r.get("assets_json") or "[]")
+            except Exception:
+                assets = []
+            if sym_up and assets:
+                if not any(sym_up in str(a).upper() or str(a).upper() in sym_up for a in assets):
+                    continue
+            item = dict(r)
+            item["assets"] = assets
+            item["affects"] = assets
+            out.append(item)
+        return out
+
+    def get_event_surprise_history(self, title: str, limit: int = 24) -> List[Tuple[str, str]]:
+        """Return historical (actual, forecast) pairs for numerical surprise normalization."""
+        prefix = str(title or "").strip()[:32]
+        if not prefix:
+            return []
+        rows = self.query(
+            "SELECT actual, forecast FROM econ_events "
+            "WHERE title LIKE ? AND actual != '' AND forecast != '' "
+            "ORDER BY event_utc DESC LIMIT ?",
+            (f"{prefix}%", max(1, int(limit))),
+        )
+        return [(str(r["actual"]), str(r["forecast"])) for r in rows]
 
     def vacuum(self):
         """Reclaim disk space after deletions. Run weekly."""

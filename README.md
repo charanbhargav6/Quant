@@ -7,7 +7,7 @@ Autonomous multi-market trading engine with an isolated, causal, cost-aware 5-ph
 ```
 d:\Desktop\engine
 ├── run_bot.py                   # CLI entry point (--live | --backtest | --readiness | --status | --setup)
-├── quant_server.py              # Flask UI & JSON API server (127.0.0.1:8765, serves /dashboard & /api/tca/summary)
+├── quant_server.py              # Flask UI & JSON API server (127.0.0.1:8765, /dashboard, /api/strategies/generate_code, /api/events/calendar, /api/tca/summary)
 ├── crave_master.py              # Multi-profile bot/server launcher
 ├── config/config.py             # Central configuration, MARKETS, KILL_ZONES, PARTIAL_BOOKING, ASSET_PARAMS
 ├── core/                        # TradingLoop (bar-close aligned + ranked batch allocation), RiskAgent,
@@ -20,8 +20,8 @@ d:\Desktop\engine
 │   └── mt5_tester.py            # Launches MetaTrader 5 Strategy Tester
 ├── brokers/                     # BrokerRouter + MT5, Binance (open & close), Alpaca, Zerodha adapters
 ├── data/                        # MarketDataRouter + MT5 M1 cache (data/mt5_cache/)
-├── engines/                     # DailyBias, DynamicTP, InstrumentScanner, EventHedgeManager, EconomicCalendar
-├── intelligence/                # Council v2 debate engine, LLM router, Jarvis, news/X sentinels (risk-gated NewsTrader)
+├── engines/                     # DailyBias, DynamicTP, InstrumentScanner, EventHedgeManager, EconomicCalendar (SQLite + Surprise Z-score)
+├── intelligence/                # Council v2, LLM router, StrategyConverter, EventClassifier, XScraper, NewsSentinel, NewsTrader (risk-gated)
 ├── risk/ & wealth/              # PortfolioRiskEngine (empirical rolling correlation + heat) & ProfitAllocator
 ├── ml/                          # Regime classifier, feature engineering, LSTM regime model, MetaLabeler (purged CV)
 ├── options/                     # Options engine & Greeks monitor
@@ -62,7 +62,7 @@ python -m backtesting.pipeline.runner --run --strategy cross_asset_pairs --symbo
 python -m backtesting.pipeline.runner --run --strategy fx_trend_vol_target --symbols EURUSD=X,XAUUSD=X --days 180
 
 # 6. Run tests
-python -m pytest tests/test_quant_upgrades.py tests/test_strategy_parity_and_sweep.py tests/test_account_risk_and_multistrategy.py tests/test_backtest_p1_correctness.py tests/test_backtest_p2_agnostic_scaling.py tests/test_backtest_p3_provenance_metrics.py tests/test_backtest_p4_execution_parity.py tests/test_backtest_p5_data_loader.py tests/test_backtest_p6_validation_dsr_pbo.py tests/test_backtest_p7_equity_portfolio.py tests/test_backtest_regression.py -v
+python -m pytest tests/test_future_scope_studio_and_events.py tests/test_quant_upgrades.py tests/test_strategy_parity_and_sweep.py tests/test_account_risk_and_multistrategy.py tests/test_backtest_p1_correctness.py tests/test_backtest_p2_agnostic_scaling.py tests/test_backtest_p3_provenance_metrics.py tests/test_backtest_p4_execution_parity.py tests/test_backtest_p5_data_loader.py tests/test_backtest_p6_validation_dsr_pbo.py tests/test_backtest_p7_equity_portfolio.py tests/test_backtest_regression.py -v
 ```
 
 ## Backtesting & Validation Pipeline (`backtesting/pipeline/`)
@@ -76,3 +76,8 @@ Every strategy submitted from the dashboard (`/api/backtests/run`) or CLI runs i
 5. **Phase 4 — Sensitivity & Multiple-Testing Audit**: Parameter plateau vs. spike classification, 2D heatmap, regime survival, Deflated Sharpe Ratio (`DSR >= 0.95`), and purged CSCV Probability of Backtest Overfitting (`PBO <= 0.50`).
 
 Live promotion (`live_ready=True` in `State/strategies.json`) remains gated behind human approval and `live_parity=True` enforcement (`/api/backtests/<job_id>/promote_symbol`). Live strategies are also continuously monitored by `core/strategy_health.py` for rolling drawdown/expectancy drift.
+
+## AI Strategy Studio & Unified Event Intelligence
+
+- **Built-In AI Strategy Studio (`/api/strategies/generate_code` & `dashboard/index.html`)**: Converts Plain English, PineScript, or external Python scripts via `intelligence/strategy_converter.py` against [docs/STRATEGY_CONTRACT.md](docs/STRATEGY_CONTRACT.md) with a 3-layer verify-and-repair loop (AST safety gate + `causality_check()` + `detect_live_parity()`) and one-click `.py` download.
+- **High-Impact Event Calendar & Multi-Source X/News Feed (`/api/events/calendar`)**: Ingests ForexFactory, TradingView, central-bank RSS (Fed/ECB/BOE/RBI/SEC/BLS), X API v2 / SocialData / RSSHub / Nitter, and GDELT/NewsAPI into `Database/crave.db` (`econ_events` table) via two-stage classification (`intelligence/event_classifier.py`) with Surprise Z-scores, blackout/volatility scaling in `TradingLoop`, risk-gated execution in `NewsTrader`, and offline point-in-time replay via `aux_data["econ_events"]` (`enforce_econ_blackout`).

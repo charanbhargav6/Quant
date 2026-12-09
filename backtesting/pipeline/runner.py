@@ -401,14 +401,25 @@ def run_job(jid):
                         aux_data[asym] = abars
                 except Exception as _ax:
                     st.log(f"aux symbol {asym} load failed: {_ax}", "warn")
+            if opts.get("econ_events"):
+                aux_data["econ_events"] = list(opts["econ_events"])
+            elif opts.get("use_econ_events") or opts.get("enforce_econ_blackout") or (getattr(strat, "EXECUTION_RULES", {}) or {}).get("enforce_econ_blackout"):
+                try:
+                    econ_ev = ds.load_econ_events(symbol, start=_start_date, end=_end_date)
+                    if econ_ev:
+                        aux_data["econ_events"] = econ_ev
+                except Exception as _ex:
+                    st.log(f"econ_events load failed: {_ex}", "warn")
             ctx = BacktestContext(bars, symbol, strat, contract_size=eff_csize,
                                  deposit=_deposit, leverage=_leverage,
                                  commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                                  bar_minutes=bar_minutes, d1_mode=_d1_mode,
                                  aux_data=aux_data or None)
+            _econ_over = {"enforce_econ_blackout": bool(opts["enforce_econ_blackout"])} if "enforce_econ_blackout" in opts else {}
             ctx.base_cfg = ctx.config(
                 swap_long_per_day_r=_fric["swap_long_r_day"],
                 swap_short_per_day_r=_fric["swap_short_r_day"],
+                **_econ_over,
             )
         except ValueError as _cex:
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
@@ -456,6 +467,7 @@ def run_job(jid):
             _is_ctx.base_cfg = _is_ctx.config(
                 swap_long_per_day_r=_fric["swap_long_r_day"],
                 swap_short_per_day_r=_fric["swap_short_r_day"],
+                **_econ_over,
             )
 
         cancel(); st.phase_start("backtest", f"{len(_is_ctx.df):,} bars · real spread costs" + (" · isolated IS" if _holdout_bars is not None else ""))

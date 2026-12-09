@@ -71,6 +71,9 @@ class SimConfig:
     volume_step: float = 0.01
     volume_max: float = 100.0
     enforce_lookahead_with_strategy_exit: bool = False
+    enforce_econ_blackout: bool = False
+    econ_before_min: int = 30
+    econ_after_min: int = 30
 
 def _is_live_resolvable_aux_symbol(sym: str) -> bool:
     try:
@@ -104,9 +107,10 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_dat
         reasons.append("reverse_on_signal")
     if getattr(cfg, "sizing_mode", "additive_r") != "additive_r":
         reasons.append(f"sizing_mode:{cfg.sizing_mode}")
-    if strategy.uses_context() or aux_data:
+    non_cal_aux = {k: v for k, v in (aux_data or {}).items() if k != "econ_events"}
+    if strategy.uses_context() or non_cal_aux:
         declared_aux = tuple(getattr(strategy, "AUX_SYMBOLS", ()) or ())
-        aux_keys = tuple((aux_data or {}).keys())
+        aux_keys = tuple(non_cal_aux.keys())
         has_declared_live_aux = bool(declared_aux) and all(_is_live_resolvable_aux_symbol(s) for s in declared_aux)
         keys_match_live = (not aux_keys) or all(_is_live_resolvable_aux_symbol(k) for k in aux_keys)
         if not (has_declared_live_aux and keys_match_live):
@@ -257,6 +261,44 @@ class BacktestContext:
         self._sig_cache = {}
         self._build_htf(); self._kz = None
         self.regime, self.regime_names = regime_labels(self.df, bar_minutes=self.bar_minutes)
+        self._econ_ns = self._parse_econ_events(self.aux_data.get("econ_events") if self.aux_data else None)
+
+    @staticmethod
+    def _parse_econ_events(events) -> np.ndarray:
+        if not events:
+            return np.empty(0, dtype="int64")
+        ts_list = []
+        for ev in events:
+            raw_ts = ev.get("event_utc") or ev.get("datetime") or ev.get("time_utc") if isinstance(ev, dict) else ev
+            if not raw_ts:
+                continue
+            try:
+                t = pd.Timestamp(raw_ts)
+                if t.tzinfo is None:
+                    t = t.tz_localize("UTC")
+                else:
+                    t = t.tz_convert("UTC")
+                ts_list.append(int(t.as_unit("ns").value))
+            except Exception:
+                continue
+        if not ts_list:
+            return np.empty(0, dtype="int64")
+        arr = np.asarray(sorted(set(ts_list)), dtype="int64")
+        return arr
+
+    def econ_blackout_ok(self, t_ns: int, before_min: int = 30, after_min: int = 30) -> bool:
+        """Return True if timestamp ``t_ns`` is outside high-impact economic event blackout windows."""
+        if self._econ_ns.size == 0:
+            return True
+        b_ns = int(before_min) * 60 * 10**9
+        a_ns = int(after_min) * 60 * 10**9
+        idx = int(np.searchsorted(self._econ_ns, t_ns))
+        for cand in (idx - 1, idx):
+            if 0 <= cand < len(self._econ_ns):
+                ev_ns = int(self._econ_ns[cand])
+                if (ev_ns - b_ns) <= t_ns <= (ev_ns + a_ns):
+                    return False
+        return True
 
     # ── causal higher-timeframe frames ──────────────────────────────────────
     def _build_htf(self):
@@ -340,6 +382,9 @@ class BacktestContext:
                 skipped["data_gap"] += 1
                 return False
         T = self.t[j] + self.bar_ns
+        if cfg.enforce_econ_blackout and not self.econ_blackout_ok(T, cfg.econ_before_min, cfg.econ_after_min):
+            skipped["econ_blackout"] = skipped.get("econ_blackout", 0) + 1
+            return False
         if cfg.enforce_kill_zones and not self.kz_ok(j): skipped["kill_zone"] += 1; return False
         if cfg.use_mtf and not self.mtf_ok(d, T): skipped["mtf"] += 1; return False
         if cfg.use_bias and not self.bias_ok(d, T): skipped["bias"] += 1; return False

@@ -463,3 +463,14 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
     meta["data_hash"] = compute_dataset_hash(bars)
     meta["d1_mode"] = eff_d1
     return bars, quality_report(bars, sym, start, end, bar_minutes=eff_min), meta
+
+
+def load_econ_events(sym: str, start: date = None, end: date = None, impact_tiers=None):
+    """Export historical point-in-time economic & breaking events for backtest parity."""
+    try:
+        from engines.economic_calendar import get_calendar
+        s_iso = f"{start.isoformat()}T00:00:00+00:00" if start else "2020-01-01T00:00:00+00:00"
+        e_iso = f"{end.isoformat()}T23:59:59+00:00" if end else datetime.now(timezone.utc).isoformat()
+        return get_calendar().export_historical_events(s_iso, e_iso, symbol=sym, impact_tiers=impact_tiers)
+    except Exception:
+        return []

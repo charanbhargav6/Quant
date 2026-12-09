@@ -1,0 +1,388 @@
+"""
+Built-in AI Strategy Studio & Automated Converter.
+
+Dynamically inspects the live CRAVE strategy contract (AST validator rules,
+Strategy/Signals/ParamSpec schema, SimConfig/detect_live_parity, and causal
+patterns), converts Plain English specs, PineScript, or standalone Python code
+via ``intelligence.llm_router``, and runs a 3-layer verify-and-repair loop:
+  1. AST security gate (validate_strategy_code)
+  2. Instantiation + causality_check on synthetic OHLCV (+ aux_data if declared)
+  3. Live-parity check (detect_live_parity == True)
+"""
+
+import ast
+import inspect
+import re
+import textwrap
+from dataclasses import fields as dc_fields
+from typing import Callable, Optional
+
+import numpy as np
+import pandas as pd
+
+from backtesting.pipeline import code_validator, engine, settings as pipeline_settings, strategies as strat_mod, strategies_sweep
+
+
+_TF_ALIASES = {
+    "m1": "1m", "1m": "1m", "m5": "5m", "5m": "5m", "m15": "15m", "15m": "15m",
+    "m30": "30m", "30m": "30m", "h1": "1h", "1h": "1h", "h4": "4h", "4h": "4h",
+    "d1": "1d", "1d": "1d", "w1": "1w", "1w": "1w",
+}
+
+
+def _normalize_timeframe(tf: str) -> str:
+    return _TF_ALIASES.get(str(tf or "1h").strip().lower(), "1h")
+
+
+def _timeframe_to_minutes(tf: str) -> int:
+    return int(pipeline_settings.BAR_MINUTES_MAP.get(_normalize_timeframe(tf), 60))
+
+
+def build_live_contract_snapshot() -> str:
+    """Inspect live codebase modules and build an up-to-date LLM system contract."""
+    allowed = sorted(code_validator.ALLOWED_IMPORTS)
+    blocked = sorted(code_validator.BLOCKED_NAMES)
+
+    signal_fields = [f.name for f in dc_fields(strat_mod.Signals)]
+    param_sig = str(inspect.signature(strat_mod.ParamSpec))
+    sim_defaults = {
+        "sl_mult": engine.SimConfig.sl_mult,
+        "min_confidence": engine.SimConfig.min_confidence,
+        "min_grade_rank": engine.SimConfig.min_grade_rank,
+        "sizing_mode": engine.SimConfig.sizing_mode,
+        "gate_policy": engine.SimConfig.gate_policy,
+    }
+
+    sweep_hint = ""
+    try:
+        sweep_src = inspect.getsource(strategies_sweep._causal_swings)
+        sweep_hint = textwrap.dedent(sweep_src).strip()
+    except Exception:
+        sweep_hint = "Use strictly backward slicing df.iloc[:i+1] and causal swing confirmation at i+L."
+
+    return textwrap.dedent(f"""
+    You are generating a production-grade CRAVE Python Strategy module.
+    Output ONLY raw Python source code (no markdown fences, no commentary outside docstrings/comments).
+
+    LIVE AST SANDBOX CONTRACT (backtesting/pipeline/code_validator.py):
+    - ALLOWED_IMPORTS: {allowed}
+    - FORBIDDEN / BLOCKED_NAMES: {blocked}
+    - CRITICAL: Do NOT write `from __future__ import annotations` (__future__ is blocked by the AST allowlist).
+    - Define exactly ONE class inheriting from `Strategy`.
+    - Implement `def generate(self, df: pd.DataFrame) -> Signals:` (or `generate_with_context(self, df: pd.DataFrame, ctx: dict) -> Signals` when using `AUX_SYMBOLS`).
+
+    LIVE STRATEGY & SIGNALS DATACLASSES:
+    - Imports to use:
+      import numpy as np
+      import pandas as pd
+      from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
+    - ParamSpec signature: ParamSpec{param_sig} (access tunable values via `self.params.get("name", default)`)
+    - Signals fields: {signal_fields}
+      Always initialize with `out = Signals.empty(len(df))` and keep all arrays exact length `len(df)`.
+      * `direction`: int (1=long, -1=short, 0=none) [preallocated array]
+      * `conf`: float in [0.0, 100.0] (use >= 65.0 on entry signals; SimConfig min_confidence default={sim_defaults['min_confidence']}) [preallocated array]
+      * `grade`: int in 1..3 (1=B+, 2=A, 3=A+; must be >= 1 when direction != 0) [preallocated array]
+      * `risk_dist`: float array (> 0 in price units, e.g. 1.5 * ATR) [preallocated array]
+      * `tp_dist`: optional array (defaults to None in Signals.empty(); allocate `out.tp_dist = ...` instead of `out.tp_dist[:] = ...`)
+      * `exit_signal`: optional int array (defaults to None; allocate `out.exit_signal = np.zeros(n, dtype=np.int8)` if used)
+    - Set class attributes: TIMEFRAME, MARKET, INSTRUMENTS, RISK_PER_TRADE, MAX_POSITIONS, GATE_POLICY = "agnostic",
+      ALLOW_REVERSAL, EOD_FLATTEN, PARTIAL_STAGES = [], EXECUTION_RULES, PARAMS = (...).
+    - Keep live parity clean (`detect_live_parity`): do NOT set custom `PARTIAL_STAGES` tuples outside list rules,
+      and if overriding `generate_with_context`, declare live resolvable symbols in `AUX_SYMBOLS`.
+
+    CAUSALITY & PANDAS SAFETY RULES:
+    - STRICTLY CAUSAL: Signal on bar i must depend ONLY on bars 0..i. NEVER use `.shift(-k)`, `center=True`,
+      or full-dataset min/max/z-score normalization.
+    - For Pandas 2/3/4 UTC nanosecond indexing, use `.dt.as_unit("ns")` before casting to int64.
+    - Reference causal helper convention:
+    {textwrap.indent(sweep_hint, "      ")}
+    """).strip()
+
+
+def _extract_python_code(raw: str) -> str:
+    """Strip markdown fences or prose around generated Python code."""
+    text = str(raw or "").strip()
+    m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.S | re.I)
+    if m:
+        return textwrap.dedent(m.group(1)).strip()
+    # If text starts with explanatory lines before import/class/docstring, trim safely
+    lines = text.splitlines()
+    for idx, ln in enumerate(lines):
+        s = ln.lstrip()
+        if s.startswith(('"""', "'''", "import ", "from ", "class ", "#")):
+            return "\n".join(lines[idx:]).strip()
+    return text
+
+
+def _synthetic_ohlcv(bars: int = 320, timeframe: str = "1h", seed: int = 42) -> pd.DataFrame:
+    """Build deterministic trending/oscillating OHLCV data for verification."""
+    rng = np.random.default_rng(seed)
+    freq_map = {"5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1d"}
+    freq = freq_map.get(_normalize_timeframe(timeframe), "1h")
+    times = pd.date_range("2025-06-01", periods=bars, freq=freq, tz="UTC")
+    drift = 0.0008 * np.sin(np.linspace(0, 10 * np.pi, bars))
+    ret = drift + rng.normal(0.0, 0.0022, bars)
+    close = 100.0 * np.exp(np.cumsum(ret))
+    open_ = np.r_[100.0, close[:-1]]
+    wick = np.abs(rng.normal(0.0, 0.0018, bars)) * close
+    high = np.maximum(open_, close) + wick
+    low = np.maximum(0.01, np.minimum(open_, close) - wick)
+    vol = rng.uniform(500.0, 5000.0, bars)
+    return pd.DataFrame({
+        "time": times,
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": vol,
+        "spread": np.full(bars, 0.02),
+    })
+
+
+def _extract_ast_metadata(code: str, fallback_tf: str = "1h") -> dict:
+    meta = {"timeframe": _normalize_timeframe(fallback_tf), "market": "auto", "instruments": []}
+    try:
+        tree = ast.parse(code)
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, ast.Assign) and len(item.targets) == 1 and isinstance(item.targets[0], ast.Name):
+                        k = item.targets[0].id
+                        try:
+                            val = ast.literal_eval(item.value)
+                        except Exception:
+                            continue
+                        if k == "TIMEFRAME":
+                            meta["timeframe"] = _normalize_timeframe(str(val))
+                        elif k == "MARKET":
+                            meta["market"] = str(val)
+                        elif k in ("INSTRUMENTS", "AUX_SYMBOLS", "RISK_PER_TRADE", "MAX_POSITIONS", "GATE_POLICY"):
+                            meta[k.lower()] = list(val) if isinstance(val, (tuple, list)) else val
+    except Exception:
+        pass
+    return meta
+
+
+def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
+    """
+    Run 3-layer verification on Python strategy code:
+      1. AST safety validation (code_validator.validate_strategy_code)
+      2. Dynamic instantiation + causality_check on synthetic OHLCV (+ aux_data)
+      3. Live parity verification (engine.detect_live_parity)
+    """
+    vr = code_validator.validate_strategy_code(code)
+    out = {
+        "ok": False,
+        "class_name": vr.class_name,
+        "validation": {"ok": vr.ok, "errors": list(vr.errors), "warnings": list(vr.warnings)},
+        "causality": None,
+        "live_parity": False,
+        "unsupported_live_features": [],
+        "metadata": _extract_ast_metadata(code, fallback_tf=timeframe),
+        "error": "",
+    }
+    if not vr.ok:
+        out["error"] = "; ".join(vr.errors)
+        return out
+
+    # Layer 2: compile and execute generate() / causality_check()
+    ns: dict = {}
+    try:
+        compiled = compile(code, f"<ai_studio:{vr.class_name}>", "exec")
+        exec(compiled, ns, ns)
+    except Exception as exc:
+        out["error"] = f"Compile/import error: {type(exc).__name__}: {exc}"
+        return out
+
+    cls = ns.get(vr.class_name)
+    if cls is None or not isinstance(cls, type) or not issubclass(cls, strat_mod.Strategy):
+        out["error"] = f"Class '{vr.class_name}' is not a valid Strategy subclass after execution."
+        return out
+
+    try:
+        strat = cls()
+    except Exception as exc:
+        out["error"] = f"Instantiation error in {vr.class_name}(): {type(exc).__name__}: {exc}"
+        return out
+
+    eff_tf = _normalize_timeframe(getattr(strat, "TIMEFRAME", timeframe) or timeframe)
+    bar_minutes = _timeframe_to_minutes(eff_tf)
+    synth_df = _synthetic_ohlcv(bars=300, timeframe=eff_tf, seed=42)
+    aux_syms = tuple(getattr(strat, "AUX_SYMBOLS", ()) or ())
+    aux_data = {asym: _synthetic_ohlcv(bars=300, timeframe=eff_tf, seed=100 + idx)
+                for idx, asym in enumerate(aux_syms) if asym} or None
+
+    try:
+        if strat.uses_context():
+            ctx = engine.BacktestContext(synth_df, "EURUSD=X", strat, bar_minutes=bar_minutes, aux_data=aux_data)
+            sig = strat.generate_with_context(synth_df, {"aux": aux_data or {}, "htf": ctx.htf, "symbol": "EURUSD=X"})
+        else:
+            sig = strat.generate(synth_df)
+    except Exception as exc:
+        out["error"] = f"Signal generation error in generate(): {type(exc).__name__}: {exc}"
+        return out
+
+    if not isinstance(sig, strat_mod.Signals):
+        out["error"] = f"generate() must return Signals, got {type(sig).__name__}"
+        return out
+    if len(sig.direction) != len(synth_df) or len(sig.conf) != len(synth_df) or len(sig.grade) != len(synth_df):
+        out["error"] = (
+            f"Signals arrays length mismatch: expected {len(synth_df)}, "
+            f"got direction={len(sig.direction)}, conf={len(sig.conf)}, grade={len(sig.grade)}"
+        )
+        return out
+
+    try:
+        cz = strat_mod.causality_check(
+            strat, synth_df, n_samples=4, bar_minutes=bar_minutes, aux_data=aux_data
+        )
+    except Exception as exc:
+        out["error"] = f"Causality check failed to execute: {type(exc).__name__}: {exc}"
+        return out
+
+    out["causality"] = cz
+    if not cz.get("ok"):
+        out["error"] = (
+            f"Look-ahead / causality failure: {cz.get('mismatches', '?')} mismatch(es) across "
+            f"{cz.get('samples', '?')} prefix slices. Remove negative shifts, centered windows, or future indexing."
+        )
+        return out
+
+    # Layer 3: live parity verification
+    cfg = engine.SimConfig(
+        gate_policy=str(getattr(strat, "GATE_POLICY", "agnostic") or "agnostic"),
+        reverse_on_signal=bool(getattr(strat, "ALLOW_REVERSAL", False)),
+        eod_flatten=bool(getattr(strat, "EOD_FLATTEN", False)),
+    )
+    parity_ok, unsupported = engine.detect_live_parity(strat, sig, cfg, aux_data=aux_data)
+    out["live_parity"] = bool(parity_ok)
+    out["unsupported_live_features"] = list(unsupported or [])
+    if not parity_ok:
+        out["error"] = f"Live parity check failed (unsupported features: {', '.join(out['unsupported_live_features'])})."
+        return out
+
+    out["ok"] = True
+    return out
+
+
+def _default_llm_call(system_prompt: str, user_prompt: str) -> str:
+    from intelligence.llm_router import get_llm_router
+    router = get_llm_router()
+    text, _meta = router.call(
+        user_prompt,
+        system_prompt=system_prompt,
+        timeout_s=45,
+        max_tokens=2800,
+    )
+    return text
+
+
+def convert_strategy_to_crave(
+    source_text: str,
+    *,
+    name: str = "",
+    source_kind: str = "auto",
+    timeframe: str = "1h",
+    market: str = "auto",
+    instruments: Optional[list] = None,
+    llm_fn: Optional[Callable[[str, str], str]] = None,
+    max_repairs: int = 2,
+) -> dict:
+    """
+    Convert PineScript, Python, or Plain English trading rules into a verified
+    CRAVE Strategy subclass with automated repair retries.
+    """
+    src = str(source_text or "").strip()
+    if not src:
+        return {"ok": False, "code": "", "error": "Source specification or code is empty.", "repair_attempts": 0}
+
+    eff_tf = _normalize_timeframe(timeframe or "1h")
+    inst_list = list(instruments or [])
+    if not inst_list:
+        try:
+            from backtesting.pipeline.instrument_resolver import resolve_instruments
+            inst_list = resolve_instruments(market or "auto", [])
+        except Exception:
+            inst_list = ["EURUSD=X"]
+
+    system_prompt = build_live_contract_snapshot()
+    caller = llm_fn or _default_llm_call
+
+    user_prompt = textwrap.dedent(f"""
+    Convert the following {source_kind} trading strategy into a single self-contained CRAVE Python Strategy module.
+
+    Target Strategy Name: {name or 'AI Converted Strategy'}
+    Target TIMEFRAME: {eff_tf!r}
+    Target MARKET: {(market or 'auto')!r}
+    Target INSTRUMENTS: {tuple(inst_list)!r}
+
+    SOURCE INPUT:
+    ---
+    {src[:12000]}
+    ---
+    """).strip()
+
+    last_code = ""
+    last_ver = {}
+    attempts = 0
+    total_tries = 1 + max(0, int(max_repairs))
+
+    for attempt in range(total_tries):
+        try:
+            raw_resp = caller(system_prompt, user_prompt)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "code": last_code,
+                "error": f"LLM generation failed: {exc}",
+                "repair_attempts": attempts,
+                **({k: last_ver[k] for k in ("class_name", "validation", "causality", "live_parity", "unsupported_live_features", "metadata") if k in last_ver}),
+            }
+
+        code = _extract_python_code(raw_resp)
+        last_code = code
+        ver = verify_generated_strategy(code, timeframe=eff_tf)
+        last_ver = ver
+
+        if ver["ok"]:
+            return {
+                "ok": True,
+                "code": code,
+                "class_name": ver["class_name"],
+                "metadata": ver["metadata"],
+                "validation": ver["validation"],
+                "causality": ver["causality"],
+                "live_parity": ver["live_parity"],
+                "unsupported_live_features": ver["unsupported_live_features"],
+                "warnings": ver["validation"].get("warnings", []),
+                "repair_attempts": attempts,
+                "error": "",
+            }
+
+        if attempt + 1 < total_tries:
+            attempts += 1
+            user_prompt = textwrap.dedent(f"""
+            The generated CRAVE strategy failed automated verification. Fix ALL reported errors and return ONLY the complete corrected Python file.
+
+            VERIFICATION FAILURE:
+            {ver['error']}
+
+            PREVIOUS CODE:
+            ```python
+            {code[:10000]}
+            ```
+            """).strip()
+
+    return {
+        "ok": False,
+        "code": last_code,
+        "class_name": last_ver.get("class_name", ""),
+        "metadata": last_ver.get("metadata", {}),
+        "validation": last_ver.get("validation", {}),
+        "causality": last_ver.get("causality"),
+        "live_parity": last_ver.get("live_parity", False),
+        "unsupported_live_features": last_ver.get("unsupported_live_features", []),
+        "warnings": (last_ver.get("validation") or {}).get("warnings", []),
+        "repair_attempts": attempts,
+        "error": last_ver.get("error", "Verification failed"),
+    }

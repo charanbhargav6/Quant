@@ -1155,6 +1155,45 @@ def api_strategies_create():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# /api/strategies/generate_code  — Built-In AI Strategy Studio Converter
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.route("/api/strategies/generate_code", methods=["POST"])
+def api_strategies_generate_code():
+    """
+    Convert Plain English, PineScript, or external Python code into a verified
+    CRAVE Strategy subclass via llm_router + 3-layer verify-and-repair loop.
+    """
+    data = request.get_json(force=True, silent=True) or {}
+    source = (data.get("source") or data.get("code") or data.get("idea") or "").strip()
+    if not source:
+        return jsonify({"ok": False, "error": "Field 'source' is required"}), 400
+
+    instruments = data.get("instruments") or []
+    if isinstance(instruments, str):
+        instruments = [s.strip() for s in instruments.split(",") if s.strip()]
+    elif not isinstance(instruments, list):
+        instruments = [str(instruments)]
+
+    try:
+        max_repairs = max(0, min(int(data.get("max_repairs", 2)), 3))
+    except (TypeError, ValueError):
+        max_repairs = 2
+
+    from intelligence.strategy_converter import convert_strategy_to_crave
+    res = convert_strategy_to_crave(
+        source,
+        name=str(data.get("name") or "").strip(),
+        source_kind=str(data.get("source_kind") or "auto").strip(),
+        timeframe=str(data.get("timeframe") or "1h").strip(),
+        market=str(data.get("market") or "auto").strip(),
+        instruments=instruments,
+        max_repairs=max_repairs,
+    )
+    return jsonify(res), (200 if res.get("ok") else 422)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # /api/strategies/upload_code  — Python strategy upload with AST safety gate
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -2870,6 +2909,82 @@ def api_news():
     events = get_news_events()
     events_sorted = sorted(events, key=lambda e: abs(e["diff_min"]))
     return jsonify({"events": events_sorted})
+
+
+@app.route("/api/events/calendar", methods=["GET"])
+def api_events_calendar():
+    """
+    Unified high-impact Event Calendar + X/Wire Breaking Impact Feed.
+    Returns scheduled releases (with Surprise Z-score + consensus vs actual),
+    breaking X/central-bank alerts, and current blackout/volatility state.
+    """
+    from engines.economic_calendar import get_calendar
+    symbol = (request.args.get("symbol") or "").strip()
+    try:
+        hours = max(1, min(int(request.args.get("hours", 48)), 336))
+    except (TypeError, ValueError):
+        hours = 48
+    cal = get_calendar()
+    if request.args.get("refresh") == "1":
+        try:
+            cal._cache_ts = 0.0
+            cal._maybe_refresh()
+        except Exception:
+            pass
+
+    upcoming = cal.get_upcoming_events(hours=hours, symbol=symbol)
+    breaking: list = []
+    try:
+        from intelligence.x_scraper import get_x_scraper
+        for sig in get_x_scraper().get_recent_signals(max_age_mins=240):
+            if symbol and symbol not in (sig.get("assets") or []):
+                continue
+            breaking.append({
+                "kind": sig.get("kind", "breaking_x"),
+                "source": sig.get("source", "x"),
+                "account": sig.get("account", ""),
+                "title": sig.get("title") or sig.get("text", ""),
+                "impact_tier": sig.get("impact_tier", "medium"),
+                "directional_bias": sig.get("directional_bias") or sig.get("sentiment", "neutral"),
+                "bias_confidence": sig.get("bias_confidence") or sig.get("signal_strength", 0.0),
+                "assets": sig.get("assets", []),
+                "published_utc": sig.get("published_utc") or sig.get("timestamp", ""),
+                "url": sig.get("url", ""),
+            })
+    except Exception:
+        pass
+    try:
+        from intelligence.news_sentinel import get_sentinel
+        for n in get_sentinel().get_recent_news(max_age_mins=180):
+            if symbol and symbol not in (n.get("assets") or []):
+                continue
+            if n.get("impact") in ("critical", "high"):
+                breaking.append({
+                    "kind": "breaking_wire",
+                    "source": n.get("source", "wire"),
+                    "account": n.get("source", ""),
+                    "title": n.get("headline", ""),
+                    "impact_tier": n.get("impact", "high"),
+                    "directional_bias": n.get("sentiment", "neutral"),
+                    "bias_confidence": 0.65 if n.get("impact") == "high" else 0.45,
+                    "assets": n.get("assets", []),
+                    "published_utc": n.get("published", ""),
+                    "url": n.get("url", ""),
+                })
+    except Exception:
+        pass
+
+    breaking.sort(key=lambda b: str(b.get("published_utc", "")), reverse=True)
+    blackout = cal.is_blackout_now(symbol=symbol)
+    vol_scale = cal.get_event_volatility_scale(symbol=symbol)
+    return jsonify({
+        "events": upcoming,
+        "breaking": breaking[:40],
+        "blackout": blackout,
+        "vol_scale": vol_scale,
+        "count": len(upcoming),
+        "breaking_count": len(breaking),
+    })
 
 # ─────────────────────────────────────────────────────────────────────────────
 # /api/admin

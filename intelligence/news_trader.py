@@ -529,10 +529,18 @@ class NewsTrader:
             logger.error(f"[NewsTrader] Execute error: {e}")
 
     def _place_straddle_orders(self, straddle: dict):
-        """Place both buy limit and sell limit orders for a straddle."""
+        """Place risk-gated buy limit and sell limit orders for a straddle."""
         try:
             from brokers.mt5_agent import get_mt5
+            from risk.portfolio_risk_engine import get_portfolio_risk
+            from core.prop_firm_guard import PropFirmGuard
+            from config.config import PROP_FIRM, ACCOUNT_SIZE
             import MetaTrader5 as mt5
+
+            pr_ok, pr_reason = get_portfolio_risk().can_add_position(straddle["symbol"], 1.0, "buy")
+            if not pr_ok:
+                logger.info(f"[NewsTrader] Straddle portfolio gate blocked {straddle['symbol']}: {pr_reason}")
+                return
 
             agent = get_mt5()
             if not agent.ensure_connected():
@@ -540,12 +548,20 @@ class NewsTrader:
 
             mt5_sym = agent._map_symbol(straddle["symbol"])
             account = agent.get_account_info()
-            equity  = account["equity"] if account else 10000
+            equity  = float(account["equity"]) if account else float(ACCOUNT_SIZE)
+
+            guard = PropFirmGuard(firm=PROP_FIRM, account_size=ACCOUNT_SIZE)
+            guard.update_equity(equity)
+            g_res = guard.check_trade(risk_pct=1.0, symbol=straddle["symbol"])
+            if not g_res.get("allowed"):
+                logger.info(f"[NewsTrader] Straddle PropFirmGuard blocked {straddle['symbol']}: {g_res.get('reason')}")
+                return
+            eff_risk_pct = float(g_res.get("scaled_risk_pct", 1.0)) * 1.0
 
             lot = agent.calculate_lot_size(
                 crave_symbol=straddle["symbol"],
                 equity=equity,
-                risk_pct=1.0,
+                risk_pct=eff_risk_pct,
                 entry=straddle["buy_entry"],
                 sl=straddle["buy_sl"],
             )
