@@ -45,7 +45,7 @@ class MyQuantStrategy(Strategy):
 
 ## 3. `Signals` Contract (`generate(self, df)` or `generate_with_context(self, df, ctx)`)
 
-Input `df` has columns: `time` (UTC timestamps), `open`, `high`, `low`, `close`, `volume` (plus `spread` if cached). Return `Signals` initialized via `Signals.empty(len(df))` with numpy arrays of exact length `len(df)`:
+Input `df` has a numeric `RangeIndex` (`0..n-1`) and columns: `time` (UTC timestamps), `open`, `high`, `low`, `close`, `volume` (plus `spread` if cached). **Never** use `df.index` for `.hour` or `.resample(...)` — always read timestamps from `pd.to_datetime(df["time"], utc=True)`. Return `Signals` initialized via `Signals.empty(len(df))` with numpy arrays of exact length `len(df)`:
 
 - `direction`: `int8` array — `1` (long entry signal), `-1` (short entry signal), `0` (none).
 - `conf`: `float64` array — confidence score in `0.0 .. 100.0` (note: default `min_confidence` is `40.0`, so emit `>= 60.0` on valid signals).

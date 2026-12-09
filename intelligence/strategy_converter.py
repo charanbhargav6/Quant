@@ -72,6 +72,16 @@ def build_live_contract_snapshot() -> str:
     - Implement `def generate(self, df: pd.DataFrame) -> Signals:` (or `generate_with_context(self, df: pd.DataFrame, ctx: dict) -> Signals` when using `AUX_SYMBOLS`).
 
     LIVE STRATEGY & SIGNALS DATACLASSES:
+    - INPUT DATAFRAME SCHEMA (`df`):
+      * `df` ALWAYS has a numeric `RangeIndex` (`0, 1, 2, ...`, NOT timestamps!) and columns:
+        `['time', 'open', 'high', 'low', 'close', 'volume', 'spread']`.
+      * `df["time"]` holds UTC timestamps (`datetime64[ns, UTC]`).
+      * CRITICAL RULE: NEVER use `df.index` for dates, `.hour`, or `.resample(...)` (`pd.to_datetime(df.index)` converts `0, 1, 2...` into 1970-01-01 nanoseconds!).
+      * Instead ALWAYS set index from `df["time"]` cleanly before any resampling or indicator calculation, and read `.hour` from `df_dt.index` (NEVER mix RangeIndex `ts.dt.hour` with DatetimeIndex `df_dt.index`!):
+          df_dt = df.set_index(pd.to_datetime(df["time"], utc=True))
+          hour = df_dt.index.hour  # Series/Index aligned to df_dt.index!
+          # Compute ATR, bodies, kill-zones on df_dt so ALL Series share df_dt.index before &= / |=!
+      * Also preserve ALL strategy filters/rules from the source (kill zones, HTF/4H bias, clustering, stops, targets, max_hold_bars) without dropping any rule.
     - Imports to use:
       import numpy as np
       import pandas as pd
@@ -84,19 +94,18 @@ def build_live_contract_snapshot() -> str:
       * `grade`: int in 1..3 (1=B+, 2=A, 3=A+; must be >= 1 when direction != 0) [preallocated numpy array]
       * `risk_dist`: float array (> 0 in price units, e.g. 1.5 * ATR) [preallocated numpy array]
       * OPTIONAL fields (`tp_dist`, `exit_signal`, `exit_stop_px`, `trail_atr_mult`, `max_hold_bars`, `eod_flatten`, `order_type`, `limit_price`, `size_mult`):
-        In `Signals.empty(n)`, ALL optional fields are `None` (NOT arrays)!
+        In `Signals.empty(n)`, ALL optional fields are `None` (leave unused optional fields as `None`!).
         WRONG (crashes with TypeError): `out.tp_dist[:] = ...` or `out.trail_atr_mult[i] = ...`
-        RIGHT: allocate first, e.g.:
+        WRONG (corrupts short stops): `out.exit_stop_px = np.zeros(len(df))` (MUST be `None` or `np.full(len(df), np.nan)`)!
+        RIGHT (only allocate optional arrays you actually populate):
           out.tp_dist = np.full(len(df), 0.0, dtype=float)
-          out.trail_atr_mult = np.zeros(len(df), dtype=float)
           out.max_hold_bars = np.zeros(len(df), dtype=int)
-          out.exit_signal = np.zeros(len(df), dtype=np.int8)
           out.tp_dist[mask] = ...
     - Set class attributes:
       TIMEFRAME = "1h" (str), MARKET = "forex" (str), INSTRUMENTS = ("EURUSD=X",), RISK_PER_TRADE = 1.0,
       MAX_POSITIONS = 2, GATE_POLICY = "agnostic", ALLOW_REVERSAL = False, EOD_FLATTEN = False,
       PARTIAL_STAGES = [],
-      EXECUTION_RULES = {{"use_bias": False, "use_mtf": False, "use_legacy_gates": False, "enforce_kill_zones": False, "min_rr": 1.5, "max_open": 2}}  # MUST be a dict!
+      EXECUTION_RULES = {{"use_bias": False, "use_mtf": False, "use_legacy_gates": False, "enforce_kill_zones": False, "min_rr": 1.5, "max_open": 2}}  # MUST be a dict; keep use_bias/use_mtf/use_legacy_gates/enforce_kill_zones = False when strategy handles its own filters!
       PARAMS = (ParamSpec(...),).
     - Keep live parity clean (`detect_live_parity`): do NOT set custom `PARTIAL_STAGES` tuples outside list rules,
       and if overriding `generate_with_context`, declare live resolvable symbols in `AUX_SYMBOLS`.
@@ -196,6 +205,14 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         out["error"] = "; ".join(vr.errors)
         return out
 
+    if re.search(r"pd\.to_datetime\(\s*df\.index\s*\)|df\.index\.(?:hour|dayofweek|day_of_week|date|tz|minute|resample)", code):
+        out["error"] = (
+            "df.index is a numeric RangeIndex (0..n-1), NOT timestamps! "
+            "Never call pd.to_datetime(df.index) or df.index.hour/resample. "
+            "Always read timestamps from pd.to_datetime(df['time'], utc=True) and set index on a local copy df_dt = df.set_index(ts)."
+        )
+        return out
+
     # Layer 2: compile and execute generate() / causality_check()
     ns: dict = {}
     try:
@@ -250,6 +267,13 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
             f"got direction={len(sig.direction)}, conf={len(sig.conf)}, grade={len(sig.grade)}"
         )
         return out
+    if sig.exit_stop_px is not None and np.any(sig.exit_stop_px == 0.0):
+        out["error"] = "exit_stop_px must remain None or use np.nan for unused bars (initializing to 0.0 breaks short stop-losses)."
+        return out
+    if str(getattr(strat, "GATE_POLICY", "")).lower() == "agnostic" and isinstance(exec_rules, dict):
+        if exec_rules.get("use_legacy_gates") or exec_rules.get("use_bias") or exec_rules.get("use_mtf"):
+            out["error"] = "When GATE_POLICY='agnostic' and strategy implements its own bias/filters, set EXECUTION_RULES use_bias=False, use_mtf=False, use_legacy_gates=False."
+            return out
 
     try:
         cz = strat_mod.causality_check(

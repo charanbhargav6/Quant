@@ -352,3 +352,36 @@ def test_news_trader_straddle_obeys_portfolio_risk_gate(monkeypatch):
     fake_risk.can_add_position.assert_called_once()
     fake_agent.ensure_connected.assert_not_called()
     fake_mt5_mod.order_send.assert_not_called()
+
+
+def test_converter_rejects_df_index_timestamps_and_resolve_keeps_registry_name(tmp_path, monkeypatch):
+    from intelligence.strategy_converter import verify_generated_strategy
+    import core.strategy_registry as reg
+    from backtesting.pipeline import strategies as strat_mod
+
+    bad_idx_code = _GOOD_CAUSAL_CODE.replace(
+        "c = df[\"close\"].to_numpy(float)",
+        "hrs = pd.to_datetime(df.index).hour\n        c = df[\"close\"].to_numpy(float)",
+    )
+    ver = verify_generated_strategy(bad_idx_code)
+    assert ver["ok"] is False and "RangeIndex" in ver["error"]
+
+    # Backtest resolve('custom:<id>') must keep State/strategies.json['name'] instead of Python class name
+    cid = "custom_nametest1"
+    py_file = ROOT / "backtesting" / "strategies_custom" / f"{cid}.py"
+    try:
+        py_file.write_text(_GOOD_CAUSAL_CODE, encoding="utf-8")
+        monkeypatch.setattr(reg, "STRATEGIES_FILE", tmp_path / "strategies.json")
+        monkeypatch.setattr(reg, "LEGACY_CANDIDATES_FILE", tmp_path / "cands.json")
+        reg.add_strategy({
+            "id": cid,
+            "name": "My Human Strategy Name",
+            "adapter": f"custom:{cid}",
+            "instruments": ["XAUUSD=X"],
+            "timeframe": "5m",
+        })
+        _, info = strat_mod.resolve(f"custom:{cid}", "XAUUSD=X")
+        assert info["name"] == "My Human Strategy Name"
+    finally:
+        if py_file.exists():
+            py_file.unlink()

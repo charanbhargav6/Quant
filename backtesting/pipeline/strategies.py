@@ -195,7 +195,16 @@ def resolve(ref: str, symbol: str = None):
         if strat_cls is None:
             raise StrategyNotBacktestable(f"No Strategy subclass found in {py_path}")
         sym = symbol or "EURUSD=X"
-        return strat_cls(), {"name": strat_cls.__name__, "symbol": sym, "kind": "custom", "lineage_id": cid}
+        # Preserve the registry's human-readable name & lineage instead of overwriting with raw class name
+        sdef = _registry_def(cid)
+        if not sdef:
+            for cand in _load_candidates():
+                if str(cand.get("adapter") or "") == ref or str(cand.get("id") or "") == cid:
+                    sdef = cand
+                    break
+        disp_name = (sdef or {}).get("name") or getattr(strat_cls, "label", None) or strat_cls.__name__
+        lineage = (sdef or {}).get("lineage_id") or (sdef or {}).get("parent_id") or cid
+        return strat_cls(), {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
 
     if ref.startswith("adapter:"):
         key = ref.split(":", 1)[1]
