@@ -122,33 +122,16 @@ def register_strategy(cls):
 
 def _arr(s): return np.asarray(s, dtype="float64")
 
-# ── Built-in causal strategies (LiquiditySweep + Quantitative Alpha Library) ──
+# ── Built-in causal strategy (only LiquiditySweepStrategy is bundled; all others live in strategies_custom/ + State/strategies.json) ──
 try:
     from backtesting.pipeline.strategies_sweep import LiquiditySweepStrategy
     register_strategy(LiquiditySweepStrategy)
 except Exception:
     pass
 
-try:
-    from backtesting.strategies_quant import (
-        VolBreakoutSqueezeStrategy,
-        CrossAssetPairsStrategy,
-        FxTrendVolTargetStrategy,
-    )
-    register_strategy(VolBreakoutSqueezeStrategy)
-    register_strategy(CrossAssetPairsStrategy)
-    register_strategy(FxTrendVolTargetStrategy)
-except Exception:
-    pass
-
 # ═════════════════════════════════════════════════════════════════════════════
 REGISTRY_MAP = {}
-CANDIDATE_ADAPTERS = {
-    "liquidity_sweep",
-    "vol_breakout_squeeze",
-    "cross_asset_pairs",
-    "fx_trend_vol_target",
-}
+CANDIDATE_ADAPTERS = {"liquidity_sweep"}
 
 def _registry_def(sid):
     try:
@@ -290,20 +273,9 @@ def list_backtestable():
             out.append({"ref": sid, "id": sid, "name": c.get("name", sid), "kind": "candidate", "backtestable": False,
                         "symbol": sym, "live_ready": False, "enabled": bool(c.get("enabled", True)),
                         "reason": f"status={c.get('status')}: no executable adapter attached"})
-    for b_key, b_sym in (
-        ("liquidity_sweep", "XAUUSD=X"),
-        ("vol_breakout_squeeze", "EURUSD=X"),
-        ("cross_asset_pairs", "XAUUSD=X"),
-        ("fx_trend_vol_target", "EURUSD=X"),
-    ):
-        if b_key in _REG and not any(x.get("ref") in (b_key, f"adapter:{b_key}") for x in out):
-            cls = _REG[b_key]
-            out.append({
-                "ref": f"adapter:{b_key}", "id": b_key,
-                "name": getattr(cls, "label", b_key),
-                "kind": "candidate", "backtestable": True, "symbol": b_sym,
-                "live_ready": False, "enabled": True, "reason": None,
-            })
+    if "liquidity_sweep" in _REG and not any(x.get("ref") in ("liquidity_sweep", "adapter:liquidity_sweep") for x in out):
+        out.append({"ref": "adapter:liquidity_sweep", "id": "liquidity_sweep", "name": "Liquidity Sweep (Stop-Hunt Reversal)",
+                    "kind": "candidate", "backtestable": True, "symbol": "XAUUSD=X", "live_ready": False, "enabled": True, "reason": None})
     return out
 
 # ═════════════════════════════════════════════════════════════════════════════

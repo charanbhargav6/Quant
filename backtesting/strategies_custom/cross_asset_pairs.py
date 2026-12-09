@@ -5,8 +5,6 @@ Uses causally aligned auxiliary benchmark bars (`AUX_SYMBOLS`) via
 `generate_with_context()` to trade spread divergence between correlated
 instruments (e.g., XAUUSD vs XAGUSD, EURUSD vs GBPUSD, BTC vs ETH).
 """
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 
@@ -23,9 +21,14 @@ class CrossAssetPairsStrategy(Strategy):
     key = "cross_asset_pairs"
     label = "Cross-Asset Spread Z-Score Mean Reversion"
     TIMEFRAME = "1h"
+    MARKET = "gold"
+    INSTRUMENTS = ["XAUUSD=X"]
     AUX_SYMBOLS = ("XAGUSD=X",)
+    RISK_PER_TRADE = 1.0
+    MAX_POSITIONS = 1
     GATE_POLICY = "agnostic"
     ALLOW_REVERSAL = False
+    EOD_FLATTEN = False
     PARTIAL_STAGES = []
     EXECUTION_RULES = {
         "use_bias": False,
@@ -45,7 +48,6 @@ class CrossAssetPairsStrategy(Strategy):
     )
 
     def generate(self, df: pd.DataFrame) -> Signals:
-        # Fallback if called without context: returns empty signals safely
         return Signals.empty(len(df))
 
     def generate_with_context(self, df: pd.DataFrame, data_ctx: dict) -> Signals:
@@ -61,7 +63,6 @@ class CrossAssetPairsStrategy(Strategy):
         if not aux_map:
             return out
 
-        # Pick first matching auxiliary DataFrame
         bench_df = None
         for sym_k in self.AUX_SYMBOLS:
             if sym_k in aux_map and aux_map[sym_k] is not None and not aux_map[sym_k].empty:
@@ -97,7 +98,6 @@ class CrossAssetPairsStrategy(Strategy):
         log_a = pd.Series(np.where(valid, np.log(np.maximum(cl, 1e-12)), np.nan))
         log_b = pd.Series(np.where(valid, np.log(np.maximum(bcl, 1e-12)), np.nan))
 
-        # Causal rolling OLS hedge ratio (lagged 1 bar so spread[j] uses beta[j-1])
         cov = log_a.rolling(lb, min_periods=lb).cov(log_b)
         var_b = log_b.rolling(lb, min_periods=lb).var()
         beta = (cov / var_b.replace(0.0, np.nan)).clip(0.2, 5.0).shift(1)
@@ -118,13 +118,11 @@ class CrossAssetPairsStrategy(Strategy):
             if not (np.isfinite(zj) and np.isfinite(z_prev) and np.isfinite(atr_j) and atr_j > 0):
                 continue
 
-            # Mean-reversion exit signal when spread normalizes back inside +-exit_z
             if z_prev < -exit_z <= zj:
                 out.exit_signal[j] = 1
             elif z_prev > exit_z >= zj:
                 out.exit_signal[j] = -1
 
-            # Entry when spread crosses beyond +-entry_z
             if zj <= -entry_z and z_prev > -entry_z:
                 out.direction[j] = 1
                 out.risk_dist[j] = sl_mult * atr_j

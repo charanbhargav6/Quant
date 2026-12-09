@@ -321,5 +321,111 @@
       },
       "type": "new_strategy_review"
     }
+  },
+  {
+    "id": "vol_breakout_squeeze",
+    "name": "Volatility Squeeze Breakout",
+    "idea": "Bollinger-inside-Keltner volatility compression followed by Donchian expansion breakout with ATR trailing stop.",
+    "description": "Volatility Squeeze Breakout (VolBreakoutSqueezeStrategy)",
+    "adapter": "custom:vol_breakout_squeeze",
+    "market": "forex",
+    "instruments": [
+      "EURUSD=X",
+      "GBPUSD=X",
+      "XAUUSD=X"
+    ],
+    "timeframe": "15m",
+    "risk_per_trade": 1.0,
+    "max_positions": 1,
+    "gate_policy": "agnostic",
+    "execution_rules": {
+      "use_bias": false,
+      "use_mtf": false,
+      "use_legacy_gates": false,
+      "enforce_kill_zones": false,
+      "min_rr": 1.5,
+      "max_open": 1
+    },
+    "partial_stages": [],
+    "class_name": "VolBreakoutSqueezeStrategy",
+    "py_file": "D:\\Desktop\\engine\\backtesting\\strategies_custom\\vol_breakout_squeeze.py",
+    "enabled": true,
+    "live_ready": false,
+    "status": "pending_backtest",
+    "created_at": "2026-12-09T05:19:32.272061+00:00",
+    "source": "upload",
+    "style": "Intraday",
+    "static_backtest": {},
+    "ast_warnings": []
+  },
+  {
+    "id": "cross_asset_pairs",
+    "name": "Cross-Asset Spread Pairs",
+    "idea": "Causal rolling OLS hedge-ratio spread Z-score mean reversion using AUX_SYMBOLS.",
+    "description": "Cross-Asset Spread Z-Score Mean Reversion (CrossAssetPairsStrategy)",
+    "adapter": "custom:cross_asset_pairs",
+    "market": "gold",
+    "instruments": [
+      "XAUUSD=X"
+    ],
+    "timeframe": "1h",
+    "risk_per_trade": 1.0,
+    "max_positions": 1,
+    "gate_policy": "agnostic",
+    "execution_rules": {
+      "use_bias": false,
+      "use_mtf": false,
+      "use_legacy_gates": false,
+      "enforce_kill_zones": false,
+      "min_rr": 1.2,
+      "max_open": 1
+    },
+    "partial_stages": [],
+    "class_name": "CrossAssetPairsStrategy",
+    "py_file": "D:\\Desktop\\engine\\backtesting\\strategies_custom\\cross_asset_pairs.py",
+    "enabled": true,
+    "live_ready": false,
+    "status": "pending_backtest",
+    "created_at": "2026-12-09T05:19:32.273053+00:00",
+    "source": "upload",
+    "style": "Swing",
+    "static_backtest": {},
+    "ast_warnings": []
+  },
+  {
+    "id": "fx_trend_vol_target",
+    "name": "Multi-Horizon Trend (Vol-Targeted)",
+    "idea": "Fast/slow EMA + ROC trend alignment with continuous inverse-volatility sizing and ATR trailing stop.",
+    "description": "Multi-Horizon Trend (FxTrendVolTargetStrategy)",
+    "adapter": "custom:fx_trend_vol_target",
+    "market": "forex",
+    "instruments": [
+      "EURUSD=X",
+      "GBPUSD=X",
+      "XAUUSD=X"
+    ],
+    "timeframe": "1h",
+    "risk_per_trade": 1.0,
+    "max_positions": 1,
+    "gate_policy": "agnostic",
+    "execution_rules": {
+      "use_bias": false,
+      "use_mtf": false,
+      "use_legacy_gates": false,
+      "enforce_kill_zones": false,
+      "min_rr": 1.5,
+      "max_open": 1
+    },
+    "partial_stages": [],
+    "class_name": "FxTrendVolTargetStrategy",
+    "py_file": "D:\\Desktop\\engine\\backtesting\\strategies_custom\\fx_trend_vol_target.py",
+    "enabled": true,
+    "live_ready": false,
+    "status": "pending_backtest",
+    "created_at": "2026-12-09T05:19:32.273053+00:00",
+    "source": "upload",
+    "style": "Swing",
+    "static_backtest": {},
+    "ast_warnings": []
   }
 ]

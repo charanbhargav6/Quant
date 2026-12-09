@@ -49,12 +49,7 @@ def test_liquidity_sweep_passes_causality_check_and_is_only_builtin_strategy():
     df = _synthetic_5m(500)
     res_sweep = causality_check(LiquiditySweepStrategy(), df, n_samples=10, bar_minutes=5)
     assert res_sweep["ok"], f"Sweep causality mismatch: {res_sweep['details']}"
-    assert CANDIDATE_ADAPTERS == {
-        "liquidity_sweep",
-        "vol_breakout_squeeze",
-        "cross_asset_pairs",
-        "fx_trend_vol_target",
-    }
+    assert CANDIDATE_ADAPTERS == {"liquidity_sweep"}
     refs = {x.get("ref") for x in list_backtestable()}
     assert "adapter:liquidity_sweep" in refs
     assert not (refs & {"adapter:vol_breakout", "adapter:hybrid", "adapter:structure", "adapter:mean_reversion", "custom:ema_cross_smoke"})

@@ -5,8 +5,6 @@ Detects Bollinger Band compression inside Keltner Channels (TTM-style squeeze)
 followed by directional momentum expansion during active trading hours.
 Strictly causal (thresholds lagged by 1 bar), with ATR trailing stops.
 """
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 
@@ -23,8 +21,13 @@ class VolBreakoutSqueezeStrategy(Strategy):
     key = "vol_breakout_squeeze"
     label = "Volatility Squeeze Breakout (ATR Trail)"
     TIMEFRAME = "15m"
+    MARKET = "forex"
+    INSTRUMENTS = ["EURUSD=X", "GBPUSD=X", "XAUUSD=X"]
+    RISK_PER_TRADE = 1.0
+    MAX_POSITIONS = 1
     GATE_POLICY = "agnostic"
     ALLOW_REVERSAL = False
+    EOD_FLATTEN = False
     PARTIAL_STAGES = []
     EXECUTION_RULES = {
         "use_bias": False,
@@ -76,14 +79,11 @@ class VolBreakoutSqueezeStrategy(Strategy):
         kc_lo = mid - kc_mult * atr
 
         in_squeeze = (bb_hi < kc_hi) & (bb_lo > kc_lo)
-        # Squeeze must have persisted for >= sq_bars up through bar j-1
         sq_count = pd.Series(in_squeeze.astype(float)).rolling(sq_bars, min_periods=sq_bars).sum().shift(1).to_numpy(dtype=float)
 
-        # Prior Donchian range lagged by 1 bar for clean breakout trigger
         prior_hi = pd.Series(hi).rolling(bb_len, min_periods=bb_len).max().shift(1).to_numpy(dtype=float)
         prior_lo = pd.Series(lo).rolling(bb_len, min_periods=bb_len).min().shift(1).to_numpy(dtype=float)
 
-        # Optional session filter: active Liquid hours (06:00 - 20:00 UTC) when time column exists
         if "time" in df.columns:
             hrs = pd.to_datetime(df["time"], utc=True).dt.hour.to_numpy(dtype=int)
             sess_ok = (hrs >= 6) & (hrs <= 20)

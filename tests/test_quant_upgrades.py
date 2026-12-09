@@ -52,12 +52,22 @@ def test_phase1_default_ecn_friction_and_tca_roundtrip(tmp_path):
     assert "EURUSD=X" in summary["by_symbol"]
 
 
-def test_phase2_and_3_quant_strategies_causality_and_live_parity():
+def test_phase2_and_3_quant_strategies_causality_and_live_parity(tmp_path, monkeypatch):
+    from backtesting.pipeline.code_validator import validate_strategy_code
     from backtesting.pipeline.engine import BacktestContext
     from backtesting.pipeline.strategies import causality_check, list_backtestable, resolve
+    from core import strategy_registry
 
+    custom_dir = ROOT / "backtesting" / "strategies_custom"
     bt_list = {x["id"]: x for x in list_backtestable()}
+    reg_list = {x["id"]: x for x in strategy_registry.list_strategies()}
     for key in ("vol_breakout_squeeze", "cross_asset_pairs", "fx_trend_vol_target"):
+        py_f = custom_dir / f"{key}.py"
+        assert py_f.exists(), f"Missing unified custom file: {py_f}"
+        vr = validate_strategy_code(py_f.read_text(encoding="utf-8"))
+        assert vr.ok, f"AST check failed for {key}: {vr.errors}"
+        assert key in reg_list, f"{key} missing from State/strategies.json"
+        assert reg_list[key]["adapter"] == f"custom:{key}"
         assert key in bt_list
         assert bt_list[key]["backtestable"] is True
 
@@ -65,28 +75,45 @@ def test_phase2_and_3_quant_strategies_causality_and_live_parity():
     df1h = _make_ohlcv(400, freq="1h", base=2600.0, seed=202)
     df1h_aux = _make_ohlcv(400, freq="1h", base=31.0, seed=303)
 
-    # 1) VolBreakoutSqueezeStrategy
-    s_vb, _ = resolve("adapter:vol_breakout_squeeze", "EURUSD=X")
+    # 1) VolBreakoutSqueezeStrategy (resolved via unified registry id AND custom: ref)
+    s_vb, _ = resolve("vol_breakout_squeeze", "EURUSD=X")
     cz_vb = causality_check(s_vb, df15, n_samples=8, bar_minutes=15)
     assert cz_vb["ok"] is True
     res_vb = BacktestContext(df15, "EURUSD=X", s_vb, contract_size=100_000.0, bar_minutes=15).run()
     assert res_vb["live_parity"] is True
 
     # 2) FxTrendVolTargetStrategy
-    s_ft, _ = resolve("adapter:fx_trend_vol_target", "EURUSD=X")
+    s_ft, _ = resolve("fx_trend_vol_target", "EURUSD=X")
     cz_ft = causality_check(s_ft, df1h, n_samples=8, bar_minutes=60)
     assert cz_ft["ok"] is True
     res_ft = BacktestContext(df1h, "EURUSD=X", s_ft, contract_size=100_000.0, bar_minutes=60).run()
     assert res_ft["live_parity"] is True
 
     # 3) CrossAssetPairsStrategy with live AUX_SYMBOLS=("XAGUSD=X",)
-    s_cp, _ = resolve("adapter:cross_asset_pairs", "XAUUSD=X")
+    s_cp, _ = resolve("cross_asset_pairs", "XAUUSD=X")
     aux = {"XAGUSD=X": df1h_aux}
     cz_cp = causality_check(s_cp, df1h, n_samples=8, bar_minutes=60, aux_data=aux)
     assert cz_cp["ok"] is True
     res_cp = BacktestContext(df1h, "XAUUSD=X", s_cp, contract_size=100.0, bar_minutes=60, aux_data=aux).run()
     assert res_cp["live_parity"] is True
     assert res_cp["unsupported_live_features"] == []
+
+    # 4) Unified delete removes BOTH registry/dashboard entry AND custom .py file
+    fake_custom_dir = tmp_path / "strategies_custom"
+    fake_custom_dir.mkdir()
+    temp_py = fake_custom_dir / "temp_strat.py"
+    temp_py.write_text("# temp", encoding="utf-8")
+    monkeypatch.setattr(strategy_registry, "CUSTOM_STRAT_DIR", fake_custom_dir)
+    monkeypatch.setattr(strategy_registry, "STRATEGIES_FILE", tmp_path / "strategies.json")
+    monkeypatch.setattr(strategy_registry, "LEGACY_CANDIDATES_FILE", tmp_path / "cands.json")
+    strategy_registry.save_strategies([{
+        "id": "temp_strat", "name": "Temp", "adapter": "custom:temp_strat",
+        "py_file": str(temp_py), "instruments": ["EURUSD=X"],
+    }])
+    del_res = strategy_registry.delete_strategy("temp_strat")
+    assert del_res["ok"] is True
+    assert not temp_py.exists()
+    assert strategy_registry.get_strategy("temp_strat") == {}
 
 
 def test_phase4_empirical_correlation_ranked_batch_and_health_demotion(tmp_path, monkeypatch):

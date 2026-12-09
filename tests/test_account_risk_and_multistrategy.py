@@ -1,10 +1,20 @@
 """Tests for per-account persistent daily/max DD halts, strategy assignment, ticket closes, upload/edit/council APIs."""
+from contextlib import contextmanager
 import importlib
 import json
 import pathlib
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+@contextmanager
+def _stub_optional_quant_server_deps(monkeypatch):
+    """Stub optional deps without using patch.dict(sys.modules), which evicts flask/numpy on exit."""
+    if "flask_cors" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "flask_cors", SimpleNamespace(CORS=lambda *a, **k: None))
+    if "dotenv" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "dotenv", SimpleNamespace(load_dotenv=lambda *a, **k: None))
+    yield
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -74,13 +84,7 @@ def test_account_strategy_assignment_and_ticket_specific_close(tmp_path):
 
 def test_quant_server_upload_ast_edit_reset_council_clone_and_account_apis(tmp_path, monkeypatch):
     # Ensure quant_server imports cleanly even inside minimal venv lacking flask_cors/dotenv
-    stubs = {}
-    if "flask_cors" not in sys.modules:
-        stubs["flask_cors"] = SimpleNamespace(CORS=lambda *a, **k: None)
-    if "dotenv" not in sys.modules:
-        stubs["dotenv"] = SimpleNamespace(load_dotenv=lambda *a, **k: None)
-
-    with patch.dict(sys.modules, stubs):
+    with _stub_optional_quant_server_deps(monkeypatch):
         import quant_server as qs
 
         # Isolate State/strategies.json and DB in tmp_path
@@ -174,13 +178,7 @@ class DemoUploadStrat(Strategy):
 
 def test_quant_server_heals_mt5_after_delayed_terminal_boot(monkeypatch):
     """If MT5 terminal isn't logged in yet at quant_server startup, later reconnect succeeds cleanly."""
-    stubs = {}
-    if "flask_cors" not in sys.modules:
-        stubs["flask_cors"] = SimpleNamespace(CORS=lambda *a, **k: None)
-    if "dotenv" not in sys.modules:
-        stubs["dotenv"] = SimpleNamespace(load_dotenv=lambda *a, **k: None)
-
-    with patch.dict(sys.modules, stubs):
+    with _stub_optional_quant_server_deps(monkeypatch):
         import quant_server as qs
         fake_mt5 = MagicMock()
         # First call simulates startup while MT5 GUI is still booting; second call simulates GUI logged in
@@ -263,13 +261,7 @@ def test_council_payload_includes_strategy_schema_and_alias_normalization(tmp_pa
     assert payload["strategy_schema"]["tunable_params"][0]["name"] == "rr"
     assert payload["strategy_schema"]["execution_rules"]["max_open"] == 3
 
-    stubs = {}
-    if "flask_cors" not in sys.modules:
-        stubs["flask_cors"] = SimpleNamespace(CORS=lambda *a, **k: None)
-    if "dotenv" not in sys.modules:
-        stubs["dotenv"] = SimpleNamespace(load_dotenv=lambda *a, **k: None)
-
-    with patch.dict(sys.modules, stubs):
+    with _stub_optional_quant_server_deps(monkeypatch):
         import quant_server as qs
         import core.strategy_registry as reg
         monkeypatch.setattr(reg, "STRATEGIES_FILE", tmp_path / "strategies.json")

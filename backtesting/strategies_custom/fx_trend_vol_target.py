@@ -1,11 +1,9 @@
 """
 Multi-Horizon Trend + Volatility-Targeted Sizing Strategy
 =========================================================
-Combines fast/slow EMA trend alignment with ADX-like directional persistence
+Combines fast/slow EMA trend alignment with directional persistence
 and continuous inverse-volatility sizing (`size_mult = target_vol / realized_vol`).
 """
-from __future__ import annotations
-
 import numpy as np
 import pandas as pd
 
@@ -22,8 +20,13 @@ class FxTrendVolTargetStrategy(Strategy):
     key = "fx_trend_vol_target"
     label = "Multi-Horizon Trend (Vol-Targeted)"
     TIMEFRAME = "1h"
+    MARKET = "forex"
+    INSTRUMENTS = ["EURUSD=X", "GBPUSD=X", "XAUUSD=X"]
+    RISK_PER_TRADE = 1.0
+    MAX_POSITIONS = 1
     GATE_POLICY = "agnostic"
     ALLOW_REVERSAL = False
+    EOD_FLATTEN = False
     PARTIAL_STAGES = []
     EXECUTION_RULES = {
         "use_bias": False,
@@ -71,7 +74,6 @@ class FxTrendVolTargetStrategy(Strategy):
         ema_s = cl_s.ewm(span=es_n, adjust=False).mean().to_numpy(dtype=float)
         roc = cl_s.pct_change(roc_n).to_numpy(dtype=float)
 
-        # Realized bar volatility for inverse-volatility sizing
         log_ret = np.log(cl_s / cl_s.shift(1).replace(0.0, np.nan))
         rvol = log_ret.rolling(48, min_periods=20).std(ddof=1).to_numpy(dtype=float)
 
@@ -87,7 +89,6 @@ class FxTrendVolTargetStrategy(Strategy):
             bull_prev = ema_f[j - 1] > ema_s[j - 1] and cl[j - 1] > ema_f[j - 1] and roc[j - 1] > 0
             bear_prev = ema_f[j - 1] < ema_s[j - 1] and cl[j - 1] < ema_f[j - 1] and roc[j - 1] < 0
 
-            # Exit on EMA cross against open direction
             if ema_f[j] < ema_s[j] and ema_f[j - 1] >= ema_s[j - 1]:
                 out.exit_signal[j] = 1
             elif ema_f[j] > ema_s[j] and ema_f[j - 1] <= ema_s[j - 1]:

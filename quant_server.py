@@ -1221,6 +1221,7 @@ def api_strategies_upload_code():
                             "TIMEFRAME", "GATE_POLICY", "EXECUTION_RULES",
                             "PARTIAL_STAGES", "ALLOW_REVERSAL", "EOD_FLATTEN",
                             "INSTRUMENTS", "MARKET", "RISK_PER_TRADE", "MAX_POSITIONS",
+                            "AUX_SYMBOLS",
                         ):
                             try:
                                 ast_meta[attr] = _ast.literal_eval(stmt.value)

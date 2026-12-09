@@ -15,8 +15,7 @@ d:\Desktop\engine
 │                                # StrategyHealth (auto-demotion), BacktestEndpoints, PropFirmGuard, ProcessSupervisor
 ├── backtesting/
 │   ├── pipeline/                # Causal backtest engine (data -> backtest -> Monte Carlo -> WFO -> sensitivity/DSR/PBO)
-│   ├── strategies_quant/        # Built-in quantitative strategies (vol_breakout_squeeze, cross_asset_pairs, fx_trend_vol_target)
-│   ├── strategies_custom/       # Uploaded / custom Strategy subclasses (AST-validated via code_validator.py)
+│   ├── strategies_custom/       # Unified Strategy modules (uploaded + built-in quant strategies, AST-validated)
 │   ├── mt5_replay_export.py     # Exports crave_replay.csv for MT5 CraveReplayEA
 │   └── mt5_tester.py            # Launches MetaTrader 5 Strategy Tester
 ├── brokers/                     # BrokerRouter + MT5, Binance (open & close), Alpaca, Zerodha adapters
@@ -58,9 +57,9 @@ python run_bot.py
 python quant_server.py
 
 # 5. Run a causal backtest via CLI (defaults to ECN friction profile)
-python -m backtesting.pipeline.runner --run --strategy adapter:vol_breakout_squeeze --symbol EURUSD=X --days 180
-python -m backtesting.pipeline.runner --run --strategy adapter:cross_asset_pairs --symbol XAUUSD=X --days 180
-python -m backtesting.pipeline.runner --run --strategy adapter:fx_trend_vol_target --symbols EURUSD=X,XAUUSD=X --days 180
+python -m backtesting.pipeline.runner --run --strategy vol_breakout_squeeze --symbol EURUSD=X --days 180
+python -m backtesting.pipeline.runner --run --strategy cross_asset_pairs --symbol XAUUSD=X --days 180
+python -m backtesting.pipeline.runner --run --strategy fx_trend_vol_target --symbols EURUSD=X,XAUUSD=X --days 180
 
 # 6. Run tests
 python -m pytest tests/test_quant_upgrades.py tests/test_strategy_parity_and_sweep.py tests/test_account_risk_and_multistrategy.py tests/test_backtest_p1_correctness.py tests/test_backtest_p2_agnostic_scaling.py tests/test_backtest_p3_provenance_metrics.py tests/test_backtest_p4_execution_parity.py tests/test_backtest_p5_data_loader.py tests/test_backtest_p6_validation_dsr_pbo.py tests/test_backtest_p7_equity_portfolio.py tests/test_backtest_regression.py -v
