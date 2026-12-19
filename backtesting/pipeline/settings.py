@@ -129,6 +129,8 @@ WFO = dict(IS_DAYS=60, OOS_DAYS=20, MIN_WINDOWS=3, MAX_TRIALS=30, MIN_IS_TRADES=
            EMBARGO_BARS=_i("WFO_EMBARGO_BARS", 5))
 HOLDOUT_ISOLATE   = _b("HOLDOUT_ISOLATE", True)     # isolate Phases 2-4 to IS bars + gate verdict on holdout
 HOLDOUT_MAX_EVALS = _i("HOLDOUT_MAX_EVALS", 1)        # single-use holdout enforcement per (lineage, holdout_hash)
+HOLDOUT_ALPHA     = _f("HOLDOUT_ALPHA", 0.10)         # one-sided Bonferroni alpha for holdout t-stat bar
+HOLDOUT_MIN_TRADES = _i("HOLDOUT_MIN_TRADES", 30)     # minimum trades required for a decisive holdout verdict
 ENABLE_DSR_PBO_GATES = _b("ENABLE_DSR_PBO_GATES", True)   # compute and gate verdict on DSR + PBO
 DSR_MIN           = _f("DSR_MIN", 0.95)
 PBO_MAX           = _f("PBO_MAX", 0.50)
