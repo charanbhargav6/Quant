@@ -4,10 +4,12 @@ A 'check' = {"name","value","op","threshold","ok","note"}.  Status rule: any fai
 too few trades -> INCONCLUSIVE (never silently PASS).
 """
 import itertools
+import logging
 import math
 import numpy as np
 import pandas as pd
 from . import settings as S
+_log = logging.getLogger("bt.phases")
 from .engine import BacktestContext, summarize, UNIVERSAL
 from .strategies import ParamSpec
 
@@ -89,7 +91,7 @@ def run_sizing_comparison(sim_r_paths: np.ndarray, base_r: np.ndarray, risk: flo
     mean_r = float(np.mean(base_r))
     # Fractional Kelly expressed as a risk multiplier relative to baseline R (1.0 == risk_per_trade)
     kelly_raw = (0.5 * mean_r / var_r) if var_r > 1e-12 else 0.0
-    kelly_mult = float(np.clip(kelly_raw * (0.01 / max(risk, 1e-4)), 0.0, 2.5))
+    kelly_mult = float(np.clip(kelly_raw / max(risk, 1e-4), 0.0, 2.5))   # f*/risk (was f*·0.01/risk: 100x too small)
     vol_scale = np.ones_like(sim_r_paths, dtype=float)
     if N > window + 2:
         base_sd = float(np.std(base_r, ddof=1))
@@ -276,7 +278,7 @@ def _wfo_param_stability(rows: list, specs: list, base: dict) -> float:
 
 def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: None,
             clip_is_exits: bool = None, purge_bars: int = None, embargo_bars: int = None,
-            trial_hook=None, plateau_selection: bool = False):
+            trial_hook=None, plateau_selection: bool = False, return_oos_trades: bool = False):
     G = S.WFO; day = 86_400 * 10**9
     eff_clip = bool(G.get("CLIP_IS_EXITS", False) if clip_is_exits is None else clip_is_exits)
     eff_purge = int(G.get("PURGE_BARS", 0) if purge_bars is None else purge_bars)
@@ -322,8 +324,9 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
             if trial_hook:
                 try:
                     trial_hook(window=wi + 1, split="is", params=tr, metrics=m, trades=res["trades"])
-                except Exception:
-                    pass
+                except Exception as _hx:
+                    _log.exception("trial registry write failed (window %s)", wi + 1)
+                    raise RuntimeError(f"trial registry write failed: {_hx}") from _hx
             score = m["expectancy_r"] * np.sqrt(min(m["trades"], 100)) if m["trades"] >= G["MIN_IS_TRADES"] else -1e9
             trial_records.append((tr, score, m))
             if not plateau_selection and score > best_score:
@@ -363,15 +366,18 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
     ]
     inc = O["trades"] < G["MIN_OOS_TRADES"]
     progress(1.0, "done")
-    return {"status": _status(checks, inc), "checks": checks, "windows": rows,
-            "reason": f"only {O['trades']} OOS trades (< {G['MIN_OOS_TRADES']})" if inc else None,
-            "metrics": {"oos": {k2: O[k2] for k2 in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct", "equity")},
-                        "oos_default_params": {k2: D[k2] for k2 in ("trades", "expectancy_r", "profit_factor")},
-                        "is_expectancy_r": round(is_exp, 4), "wfe": round(wfe, 3), "windows": len(rows),
-                        "param_stability": _wfo_param_stability(rows, specs, base),
-                        "plateau_selection": bool(plateau_selection),
-                        "trials_per_window": len(trials), "params_optimised": len(specs),
-                        "selection_note": f"{len(trials)} trials x {len(rows)} windows were searched in-sample; OOS numbers are after that selection."}}
+    out = {"status": _status(checks, inc), "checks": checks, "windows": rows,
+           "reason": f"only {O['trades']} OOS trades (< {G['MIN_OOS_TRADES']})" if inc else None,
+           "metrics": {"oos": {k2: O[k2] for k2 in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct", "equity")},
+                       "oos_default_params": {k2: D[k2] for k2 in ("trades", "expectancy_r", "profit_factor")},
+                       "is_expectancy_r": round(is_exp, 4), "wfe": round(wfe, 3), "windows": len(rows),
+                       "param_stability": _wfo_param_stability(rows, specs, base),
+                       "plateau_selection": bool(plateau_selection),
+                       "trials_per_window": len(trials), "params_optimised": len(specs),
+                       "selection_note": f"{len(trials)} trials x {len(rows)} windows were searched in-sample; OOS numbers are after that selection."}}
+    if return_oos_trades:
+        out["oos_trades_list"] = oos_all
+    return out
 
 # ══ Phase 4 · Sensitivity ════════════════════════════════════════════════════
 def classify(e0, em2, em1, ep1, ep2, spike_ret=None, plateau_ret=None):
@@ -420,13 +426,14 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
         cls = classify(e0, vals[-2], vals[-1], vals[1], vals[2])
         rows.append({"param": sp.name, "internal": sp in internal, "base": base[sp.name], "class": cls, "neighbours": shown})
     # joint nudge
-    rng = np.random.default_rng(G["SEED"]); joint = []
+    rng = np.random.default_rng(G["SEED"]); joint = []; joint_dead = 0
     for di in range(G["JOINT_DRAWS"]):
         cancel(); progress((len(specs) + di / G["JOINT_DRAWS"]) / (len(specs) + 1), "joint nudge of all parameters")
         p = {s.name: s.at(base[s.name], int(rng.choice([-1, 0, 1]))) for s in specs}
         ex, nn = _exp(ctx.run(p)); 
         if ex is not None: joint.append(ex)
-    jpos = float(np.mean([x > 0 for x in joint])) if joint else 0.0
+        else: joint_dead += 1          # strategy stops trading under this nudge = no edge, not "skip"
+    jpos = float(sum(x > 0 for x in joint) / max(1, len(joint) + joint_dead)) if (joint or joint_dead) else 0.0
     jmed = float(np.median(joint) / e0) if joint and e0 else 0.0
     # regime survival
     regime_rows, surv, evaluable, blow = [], 0, 0, False
@@ -455,7 +462,7 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
     progress(1.0, "done")
     return {"status": _status(checks, inc), "checks": checks, "params": rows, "regimes": regime_rows,
             "reason": "fewer than 2 regimes had enough trades" if inc else None,
-            "metrics": {"baseline_expectancy_r": round(e0, 4), "class_counts": cls_n, "joint_positive_share": round(jpos, 3),
+            "metrics": {"baseline_expectancy_r": round(e0, 4), "class_counts": cls_n, "joint_positive_share": round(jpos, 3), "joint_inactive_draws": joint_dead,
                         "joint_median_retention": round(jmed, 3), "coverage": coverage, "internal_params": len(internal),
                         "universal_params": len(uni),
                         "coverage_note": None if internal else
@@ -650,59 +657,57 @@ def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8, purge_ba
             "median_logit": round(float(np.median(logits)), 4)}
 
 def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_trials: list = None,
-                               n_candidates: int = 12, seed: int = 909) -> dict:
-    """Compute DSR (using cumulative Trial Registry count & per-trade Sharpe variance) + CSCV PBO."""
+                               n_candidates: int = 24, seed: int = 909, code_hash: str = "") -> dict:
+    """DSR (trial count from the registry, Sharpe variance from per-trade returns) + CSCV PBO.
+    Trial identity = (code_hash, params_hash): the same parameters evaluated in several WFO windows are ONE trial,
+    while every code revision (e.g. an AI-council child) is a new trial family. The registry's `sharpe` column is
+    annualised by trades/year (engine.summarize) and is never mixed into per-trade units."""
     import json as _json
+    from . import store as _store
     lineage_trials = lineage_trials or []
     base_rets = [float(t["r"]) for t in base_trades]
-    # Deduplicate historical trials by (code_hash, params_hash, window_key, split) for independent trial count
-    dedup_trials = {}
+    best_rec = {}
     for r in lineage_trials:
-        if r.get("split") == "is" and str(r.get("window_key") or "").startswith("wfo_"):
-            continue
-        tk = (r.get("code_hash"), r.get("params_hash"), r.get("window_key"), r.get("split"))
-        if tk not in dedup_trials:
-            dedup_trials[tk] = r
-    hist_per_trade_sharpes = []
-    hist_fallback_sharpes = []
-    for r in dedup_trials.values():
+        k = (r.get("code_hash") or "", r.get("params_hash") or "")
+        if k not in best_rec or (r.get("trades") or 0) > (best_rec[k].get("trades") or 0):
+            best_rec[k] = r
+    reg_sharpes = []
+    for r in best_rec.values():
         rjson = r.get("returns_json")
-        if rjson:
-            try:
-                rv = np.asarray(_json.loads(rjson) if isinstance(rjson, str) else rjson, dtype=float)
-                rv = rv[np.isfinite(rv)]
-                if len(rv) >= 5:
-                    sd_rv = float(np.std(rv, ddof=1))
-                    if sd_rv > 1e-12:
-                        hist_per_trade_sharpes.append(float(np.mean(rv) / sd_rv))
-                        continue
-            except Exception:
-                pass
-        if r.get("sharpe") is not None:
-            hist_fallback_sharpes.append(float(r["sharpe"]))
-    total_n = max(1, len(dedup_trials))
-    # Build aligned bar-return matrix across perturbed candidate trials for PBO + cross-trial DSR variance
+        if not rjson:
+            continue
+        try:
+            rv = np.asarray(_json.loads(rjson) if isinstance(rjson, str) else rjson, dtype=float)
+            rv = rv[np.isfinite(rv)]
+            sd_rv = float(np.std(rv, ddof=1)) if len(rv) >= 5 else 0.0
+            if sd_rv > 1e-12:
+                reg_sharpes.append(float(np.mean(rv) / sd_rv))
+        except Exception:
+            continue
     internal, uni = param_space(ctx)
     specs = internal + uni
     base = _base(ctx, specs)
     rng = np.random.default_rng(seed)
-    cands = [dict(base)]
-    for _ in range(max(1, n_candidates - 1)):
+    cands, seen = [dict(base)], {_store._hash_obj(base)}
+    guard = 0
+    while len(cands) < max(2, n_candidates) and guard < n_candidates * 20:
+        guard += 1
         p = dict(base)
         for sp in specs:
             if rng.random() < 0.35:
                 p[sp.name] = sp.at(base[sp.name], int(rng.choice([-2, -1, 1, 2])))
-        cands.append(p)
-    col_returns = []
-    cand_sharpes = []
+        h = _store._hash_obj(p)
+        if h not in seen:
+            seen.add(h); cands.append(p)
+    col_returns, cand_sharpes, holds = [], [], []
     for tr in cands:
         res = ctx.run(tr)
-        # Distribute MTM bar returns across holding period so PBO isn't distorted by single-bar exit spikes
         realized = np.zeros(ctx.n, dtype=float)
         flt = np.zeros(ctx.n, dtype=float)
         for t in res["trades"]:
             eb = min(ctx.n - 1, max(0, int(t.get("e", int(t["i"]) + 1))))
             xb = min(ctx.n - 1, max(eb, int(t.get("xb", t["i"]))))
+            holds.append(xb - eb)
             realized[xb] += float(t["r"])
             rd = float(t.get("sl_dist") or 0.0)
             ep = float(t.get("ep") or ctx.O[eb])
@@ -714,28 +719,29 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
         vec[0] = eq_vec[0]
         vec[1:] = np.diff(eq_vec)
         col_returns.append(vec)
-        m = summarize(res["trades"], curve_points=2)
-        if m["trades"] >= 5:
+        if len(res["trades"]) >= 5:
             tr_r = [float(x["r"]) for x in res["trades"]]
             sd_tr = float(np.std(tr_r, ddof=1))
             if sd_tr > 1e-12:
                 cand_sharpes.append(float(np.mean(tr_r) / sd_tr))
-    # Keep variance strictly in per-trade non-annualized Sharpe units matching compute_deflated_sharpe
-    all_sr = [s for s in hist_per_trade_sharpes if np.isfinite(s)] + cand_sharpes
-    if len(all_sr) < 2 and hist_fallback_sharpes:
-        all_sr = all_sr + [s for s in hist_fallback_sharpes if np.isfinite(s)]
-    var_sr = float(np.var(all_sr, ddof=1)) if len(all_sr) > 1 else None
-    n_total = max(total_n, len(cands))
+    cand_keys = {(code_hash or "", _store._hash_obj(p)) for p in cands}
+    n_total = max(1, len(set(best_rec) | cand_keys))
+    all_sr = reg_sharpes + cand_sharpes
+    var_sr = float(np.var(all_sr, ddof=1)) if len(all_sr) >= 5 else None   # else 1/(T-1) default in compute_deflated_sharpe
     dsr = compute_deflated_sharpe(base_rets, n_trials=n_total, var_sharpe_trials=var_sr)
     mat = np.column_stack(col_returns) if len(col_returns) >= 2 else np.zeros((ctx.n, 1))
-    pbo = compute_pbo_cscv(mat, purge_bars=int(S.WFO.get("PURGE_BARS", 5)))
+    purge = max(int(S.WFO.get("PURGE_BARS", 5)), int(np.percentile(holds, 90)) if holds else 0)
+    purge = int(min(purge, max(1, ctx.n // 16)))    # MTM returns are serially correlated across the holding period
+    pbo = compute_pbo_cscv(mat, purge_bars=purge)
     checks = []
     if S.ENABLE_DSR_PBO_GATES:
         checks.append(check("Deflated Sharpe Ratio (DSR)", dsr["dsr"], ">=", S.DSR_MIN))
         if pbo.get("pbo") is not None:
             checks.append(check("Probability of Backtest Overfitting (PBO)", pbo["pbo"], "<=", S.PBO_MAX))
-    return {"dsr": dsr, "pbo": pbo, "checks": checks,
-            "status": _status(checks) if checks else "INFO"}
+    dsr.update(registry_trials=len(best_rec), candidate_trials=len(cand_keys - set(best_rec)),
+               sharpe_obs=len(all_sr), var_source="registry+candidates" if var_sr else "default 1/(T-1)")
+    pbo["purge_bars"] = purge
+    return {"dsr": dsr, "pbo": pbo, "checks": checks, "status": _status(checks) if checks else "INFO"}
 
 
 def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int = 20, seed: int = 101,
@@ -846,7 +852,7 @@ def compute_robustness_scorecard(bt_metrics: dict, mc_res: dict, wfo_res: dict, 
     mt_score = dsr_val if pbo_val is None else (0.6 * dsr_val + 0.4 * float(np.clip(1.0 - float(pbo_val), 0.0, 1.0)))
 
     be_mult = cs.get("breakeven_cost_multiple")
-    cost_score = 1.0 if be_mult is None else float(np.clip((float(be_mult) - 1.0) / 2.0, 0.0, 1.0))
+    cost_score = None if be_mult is None else float(np.clip((float(be_mult) - 1.0) / 2.0, 0.0, 1.0))   # None = zero modelled cost: unassessed, NOT a pass
 
     raw = [
         ("Walk-Forward Efficiency & Folds", wfo_eff, 15.0),
@@ -859,12 +865,17 @@ def compute_robustness_scorecard(bt_metrics: dict, mc_res: dict, wfo_res: dict, 
     ]
     if price_path_res and not price_path_res.get("skipped") and price_path_res.get("n_paths", 0) > 0:
         pp_score = float(np.clip((float(price_path_res.get("real_percentile") or 0.0) - 0.5) * 2.0, 0.0, 1.0))
-        raw.append(("Beats Price-Path Null Worlds", pp_score, 10.0))
+    else:
+        pp_score = None
+    raw.append(("Beats Price-Path Null Worlds", pp_score, 10.0))
 
-    total_w = sum(w for _, _, w in raw) or 100.0
+    full_w = sum(w for _, _, w in raw) or 100.0
+    assessed = [(n, s, w) for n, s, w in raw if s is not None]
+    unassessed = [n for n, s, w in raw if s is None]
+    total_w = sum(w for _, _, w in assessed) or 100.0
     components = {}
     total_score = 0.0
-    for name, s, w in raw:
+    for name, s, w in assessed:
         norm_w = round((w / total_w) * 100.0, 1)
         s_clean = float(np.clip(np.nan_to_num(s), 0.0, 1.0))
         total_score += s_clean * norm_w
@@ -876,4 +887,7 @@ def compute_robustness_scorecard(bt_metrics: dict, mc_res: dict, wfo_res: dict, 
         else "C (Needs Work)" if total_score >= 50.0
         else "D (Likely Overfit)"
     )
-    return {"total": total_score, "grade": grade, "components": components}
+    if unassessed and grade.startswith("A"):
+        grade = "B (Promising - capped: unassessed components)"
+    return {"total": total_score, "grade": grade, "components": components,
+            "unassessed": unassessed, "coverage": round(total_w / full_w, 3)}
