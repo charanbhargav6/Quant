@@ -317,39 +317,75 @@ def _sig_tuple(sig: Signals, j: int) -> tuple:
         base.append(_norm_val(getattr(sig, fn, None), j))
     return tuple(base)
 
+def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=None):
+    """Copy of df where every bar AFTER j is randomly rescaled. A causal signal at j cannot notice."""
+    p = df.copy()
+    m = len(p) - (j + 1)
+    if m > 0:
+        for c in ("open", "high", "low", "close", "volume", "spread", "spread_max", "slippage"):
+            if c in p.columns:
+                v = p[c].to_numpy(float).copy()
+                v[j + 1:] = v[j + 1:] * rng.uniform(0.5, 2.0, m)
+                p[c] = v
+    aux_p = aux_data
+    if aux_data and cutoff is not None:
+        aux_p = {}
+        for k, v in aux_data.items():
+            v2 = v.copy(); late = (pd.to_datetime(v2["time"], utc=True) > cutoff).to_numpy()
+            for c in ("open", "high", "low", "close", "volume"):
+                if c in v2.columns and late.any():
+                    a = v2[c].to_numpy(float).copy(); a[late] = a[late] * rng.uniform(0.5, 2.0, int(late.sum())); v2[c] = a
+            aux_p[k] = v2
+    return p, aux_p
+
+
 def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, bar_minutes: int = None,
-                    aux_data: dict = None):
-    """Look-ahead guard: ALL signal fields at bar j computed from df[:j+1] (and causal aux_data<=t[j]) must equal full df."""
+                    aux_data: dict = None, signal_samples: int = 24, poison_samples: int = 12):
+    """Look-ahead guard. For every sampled bar j the signal tuple (ALL signal fields) must be identical when
+      (a) the strategy only sees df[:j+1] (+ aux data <= t[j])      -> truncation test
+      (b) bars after j are replaced by random rescaled values       -> poison test (same length, no slicing artefacts)
+    Sampling is stratified: `n_samples` random bars + up to `signal_samples` bars where the full-data run FIRES a signal
+    (random bars are almost always signal-free, which makes the comparison vacuous) + the bar before some of them
+    (a leak can also suppress or delay a signal). Pass a per-job `seed`; the default seed makes the same bars repeat."""
     n = len(df); rng = np.random.default_rng(seed)
     base_warm = S.scale_bars_from_15m(260, bar_minutes, min_bars=15) if bar_minutes else 260
     lo = min(base_warm, max(5, n // 3))
     hi = max(lo + 1, n - 2)
-    idx = sorted(set(rng.integers(lo, hi, n_samples).tolist()))
     uses_ctx = strategy.uses_context()
     full_ctx = {"aux": aux_data or {}, "symbol": strategy.meta.get("symbol")}
     full = strategy.generate_with_context(df, full_ctx) if uses_ctx else strategy.generate(df)
-    bad = []
+    fired = np.flatnonzero(np.asarray(full.direction) != 0)
+    fired = fired[(fired >= lo) & (fired < hi)]
+    pick = rng.choice(fired, size=min(int(signal_samples), len(fired)), replace=False) if len(fired) else np.array([], dtype=int)
+    idx = sorted(set(rng.integers(lo, hi, n_samples).tolist()) | set(int(x) for x in pick)
+                 | set(int(x) - 1 for x in pick[: max(1, len(pick) // 3)] if int(x) - 1 >= lo))
     times = pd.to_datetime(df["time"], utc=True) if (aux_data and "time" in df.columns) else None
-    for j in idx:
+    bad = []
+
+    def _cmp(j, part, kind):
+        a, b = _sig_tuple(full, j), _sig_tuple(part, j)
+        if a != b:
+            diff_fields = [nm for nm, va, vb in zip(("direction", "conf", "grade") + OPTIONAL_SIGNAL_FIELDS, a, b) if va != vb]
+            bad.append({"bar": int(j), "test": kind, "fields": diff_fields, "full": a, "causal": b})
+
+    for j in idx:                                                     # (a) truncation
         df_slice = df.iloc[: j + 1].reset_index(drop=True)
         if uses_ctx:
             if times is not None and aux_data:
                 cutoff = times.iloc[j]
-                aux_slice = {
-                    k: v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True)
-                    for k, v in aux_data.items()
-                }
+                aux_slice = {k: v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True) for k, v in aux_data.items()}
             else:
                 aux_slice = aux_data or {}
             part = strategy.generate_with_context(df_slice, {"aux": aux_slice, "symbol": strategy.meta.get("symbol")})
         else:
             part = strategy.generate(df_slice)
-        a = _sig_tuple(full, j)
-        b = _sig_tuple(part, j)
-        if a != b:
-            diff_fields = [
-                nm for nm, va, vb in zip(("direction", "conf", "grade") + OPTIONAL_SIGNAL_FIELDS, a, b)
-                if va != vb
-            ]
-            bad.append({"bar": int(j), "fields": diff_fields, "full": a, "causal": b})
-    return {"samples": len(idx), "mismatches": len(bad), "details": bad[:5], "ok": not bad}
+        _cmp(j, part, "truncate")
+    poison_idx = sorted(set(int(x) for x in pick[:poison_samples]) | set(idx[: max(0, poison_samples - len(pick))]))[:poison_samples]
+    for j in poison_idx:                                              # (b) poison the future
+        cutoff = times.iloc[j] if times is not None else None
+        dfp, auxp = _poison_future(df, j, rng, aux_data, cutoff)
+        part = strategy.generate_with_context(dfp, {"aux": auxp or {}, "symbol": strategy.meta.get("symbol")}) if uses_ctx else strategy.generate(dfp)
+        _cmp(j, part, "poison")
+    return {"samples": len(idx), "signal_bars_tested": int(sum(1 for j in idx if j in set(int(x) for x in fired))),
+            "poison_tested": len(poison_idx), "vacuous": len(fired) == 0, "mismatches": len(bad),
+            "details": bad[:5], "ok": not bad}
