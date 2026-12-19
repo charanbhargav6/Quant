@@ -23,6 +23,8 @@ from . import settings as S, store, notify
 from . import PHASES
 from .store import JobState, Cancelled
 from .strategies import resolve, causality_check, StrategyNotBacktestable, ParamSpec
+from . import holdout as HO
+from .strategy_lint import lint_strategy_source, has_blocking_issues
 from .engine import BacktestContext, summarize
 from . import phases as P
 from . import mt5_downloader as dl, data_store as ds
@@ -147,7 +149,10 @@ def _child_candidate(job, strat, info, suggestions, council_resp):
                 from .code_validator import validate_strategy_code
                 cloned_code = _patch_custom_params_source(src_path.read_text(encoding="utf-8"), params)
                 vr = validate_strategy_code(cloned_code)
-                if vr.ok:
+                _lint = lint_strategy_source(cloned_code)
+                if has_blocking_issues(_lint):
+                    log.warning("child %s rejected by temporal lint: %s", cid, _lint[:3])
+                elif vr.ok:
                     custom_dir.mkdir(parents=True, exist_ok=True)
                     dest_path = custom_dir / f"{cid}.py"
                     dest_path.write_text(cloned_code, encoding="utf-8")
@@ -252,6 +257,38 @@ def _load_symbol_data(symbol: str, days: int, opts: dict, data_path: str, bar_mi
     return bars, q, meta, dsum
 
 
+def _daily_sharpe_from_trades(trades: list, all_day_ords: list) -> float:
+    """Comparable daily-return Sharpe (annualised sqrt(252)) over a shared trading-day calendar."""
+    if not all_day_ords or len(all_day_ords) < 5:
+        return 0.0
+    day_r = {d: 0.0 for d in all_day_ords}
+    for tr in trades:
+        d_ord = int(int(tr["x"]) // 86_400_000_000_000)
+        if d_ord in day_r:
+            day_r[d_ord] += float(tr["r"])
+    arr = np.asarray([day_r[d] for d in all_day_ords], dtype=float)
+    sd = float(np.std(arr, ddof=1)) if len(arr) >= 5 else 0.0
+    if sd <= 1e-12:
+        return 0.0
+    return float((np.mean(arr) / sd) * np.sqrt(252.0))
+
+
+def _legs_individually_validated(leg_info_map: dict) -> bool:
+    """Return True only if every (strategy_ref, symbol) leg has a completed ROBUST full validation job."""
+    try:
+        jobs = store.list_jobs(200)
+    except Exception:
+        return False
+    passed_pairs = {
+        (j.get("strategy_ref"), j.get("symbol"))
+        for j in jobs
+        if j.get("status") == "completed"
+        and j.get("verdict") == "ROBUST"
+        and ((j.get("summary") or {}).get("validation_level") in (None, "full"))
+    }
+    return all((v["strategy_ref"], v["symbol"]) in passed_pairs for v in leg_info_map.values())
+
+
 def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, symbols: list[str], cancel, strategy_refs: list[str] = None):
     """Execute multi-asset / multi-strategy PortfolioBacktest through the 5-phase job lifecycle."""
     from datetime import date as _date
@@ -332,7 +369,8 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             swap_short_per_day_r=fric["swap_short_r_day"],
         )
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
-        cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes)
+        _cz_seed = int(hashlib.sha256(f"{job['id']}|{sym}|{len(bars)}".encode()).hexdigest()[:8], 16) % (2 ** 31)
+        cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed, bar_minutes=bar_minutes)
         if not cz["ok"]:
             st.phase_done("data", "fail", metrics={"quality": qual_map, "causality": {leg_key: cz}})
             for p in PHASES[1:]: st.phase_done(p, "skipped")
@@ -366,16 +404,19 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
     m["ending_balance_usd"] = m.get("ending_equity", round(_deposit + m["net_profit_usd"], 2))
 
-    # Build per-strategy metrics, correlation matrix, and diversification benefit
+    # Build per-strategy metrics, correlation matrix, and comparable daily-return diversification benefit
     by_strategy = {}
     daily_by_leg = {}
-    single_leg_dds, single_leg_sh = [], []
+    single_leg_dds, leg_trades_map = [], {}
+    all_bar_days = set()
     for lkey, lctx in contexts.items():
+        if len(lctx.t):
+            all_bar_days.update(int(x) for x in np.unique(lctx.t // 86_400_000_000_000))
         linfo = leg_info_map[lkey]
         s_res = lctx.run()
+        leg_trades_map[lkey] = s_res["trades"]
         sm = summarize(s_res["trades"], ctx=lctx)
         single_leg_dds.append(float(sm.get("max_dd_pct") or 0.0))
-        single_leg_sh.append(float(sm.get("sharpe") or 0.0))
         by_strategy[lkey] = {**linfo, **{k: sm.get(k) for k in ("trades", "win_rate", "profit_factor", "expectancy_r", "max_dd_pct", "sharpe", "return_pct")}}
         dmap = {}
         for tr in s_res["trades"]:
@@ -388,15 +429,19 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
         if len(df_c) >= 5:
             cm = df_c.corr().fillna(0.0)
             corr_matrix = {k1: {k2: round(float(cm.loc[k1, k2]), 3) for k2 in cm.columns} for k1 in cm.columns}
+    cal_days = sorted(all_bar_days) if all_bar_days else sorted({int(int(tr["x"]) // 86_400_000_000_000) for tr in pf_res["trades"]})
+    single_leg_daily_sh = [_daily_sharpe_from_trades(leg_trades_map[lk], cal_days) for lk in contexts]
+    comb_daily_sh = _daily_sharpe_from_trades(pf_res["trades"], cal_days)
     worst_dd = max(single_leg_dds) if single_leg_dds else 0.0
-    best_sh = max(single_leg_sh) if single_leg_sh else 0.0
+    best_sh = max(single_leg_daily_sh) if single_leg_daily_sh else 0.0
     diversification = {
         "combined_max_dd_pct": round(float(m.get("max_dd_pct") or 0.0), 2),
         "worst_single_max_dd_pct": round(worst_dd, 2),
         "dd_reduction_pct": round(worst_dd - float(m.get("max_dd_pct") or 0.0), 2),
-        "combined_sharpe": round(float(m.get("sharpe") or 0.0), 2),
+        "combined_sharpe": round(comb_daily_sh, 2),
         "best_single_sharpe": round(best_sh, 2),
-        "sharpe_uplift": round(float(m.get("sharpe") or 0.0) - best_sh, 2),
+        "sharpe_uplift": round(comb_daily_sh - best_sh, 2),
+        "sharpe_basis": "daily_252",
     }
     m["by_strategy"] = by_strategy
     m["diversification"] = diversification
@@ -428,6 +473,7 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
                                  "expectancy_gross_r", "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
                                  "live_parity", "backtest_only", "unsupported_live_features") if k in m}
     summary["deployable"] = False
+    summary["validation_level"] = "portfolio_partial"
     summary["symbols"] = sorted(set(v["symbol"] for v in leg_info_map.values()))
     summary["strategy_refs"] = srefs
     if low:
@@ -455,8 +501,15 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
     failed = [k for k, v in stat.items() if v == "FAIL"]
     inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
+    legs_validated = _legs_individually_validated(leg_info_map)
+    summary["legs_validated"] = legs_validated
     if not failed and not inc:
-        verdict, text = "ROBUST", "Portfolio + primary WFO/sensitivity passed (backtest_only=True)."
+        if legs_validated:
+            verdict = "ROBUST"
+            text = "Portfolio + primary WFO/sensitivity passed and all legs individually validated (backtest_only=True)."
+        else:
+            verdict = "PORTFOLIO_PARTIAL"
+            text = "Portfolio MC + primary-leg WFO/sensitivity passed, but holdout/DSR/PBO/scorecard and per-leg full validations were not run (backtest_only=True)."
     elif failed:
         verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
     else:
@@ -604,9 +657,10 @@ def run_job(jid):
             st.log("contract_size missing in symbol meta; commission=0 assumed unverified for USD/lot sizing", "warn")
         st.phase_progress("data", 0.96, "look-ahead guard (signals must not change with future data)")
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
-        cz = causality_check(strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes,
-                             aux_data=aux_data or None)
-        dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars sampled"},
+        _cz_seed = int(hashlib.sha256(f"{jid}|{len(bars)}|{bars['time'].iloc[-1]}".encode()).hexdigest()[:8], 16) % (2 ** 31)
+        cz = causality_check(strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed,
+                             bar_minutes=bar_minutes, aux_data=aux_data or None)
+        dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars ({cz.get('signal_bars_tested', 0)} signal bars) + {cz.get('poison_tested', 0)} poison tests" + (" - VACUOUS: no signals fired in the checked tail" if cz.get("vacuous") else "")},
                    {"name": "data coverage", "value": q["coverage"], "op": ">=", "threshold": S.MIN_COVERAGE, "ok": True, "note": f"volume = {q['volume_kind']}"}]
         if ctx.contract_size_missing:
             dchecks.append({"name": "contract metadata", "value": 1, "op": "==", "threshold": 1, "ok": True,
@@ -625,8 +679,16 @@ def run_job(jid):
         mt5_trigger_result = None
 
         # ── Phase 1 · backtest (strict IS holdout isolation when enabled) ──
-        split_idx = max(1, int(len(bars) * _is_pct / 100))
-        _holdout_bars = bars.iloc[split_idx:].reset_index(drop=True) if (_holdout_isolate and split_idx < len(bars) - 20) else None
+        _ho_plan = HO.plan_split(symbol, tf_label, bars, _is_pct, S.WFO.get("EMBARGO_BARS", 5), jid) if _holdout_isolate else None
+        if _ho_plan and _ho_plan.get("available"):
+            # frozen once per (symbol, timeframe); in-sample = everything before it; later bars are reserved for forward testing
+            split_idx = _ho_plan["is_end_idx"]
+            _holdout_bars = bars.iloc[_ho_plan["ho_start_idx"]:_ho_plan["ho_end_idx"]].reset_index(drop=True)
+        else:
+            split_idx = max(1, int(len(bars) * _is_pct / 100))
+            _holdout_bars = None
+            if _holdout_isolate:
+                st.log("WARNING: frozen holdout unavailable (%s): holdout verdict will be INCONCLUSIVE" % ((_ho_plan or {}).get("reason")), "warn")
         _is_ctx = ctx
         if _holdout_bars is not None:
             _is_bars = bars.iloc[:split_idx].reset_index(drop=True)
@@ -695,7 +757,8 @@ def run_job(jid):
                 returns=[t["r"] for t in res["trades"]],
             )
         except Exception as _tex:
-            log.warning("trial_registry full record failed: %s", _tex)
+            log.exception("trial registry write failed (full)")
+            raise RuntimeError(f"trial registry write failed: {_tex}") from _tex
         checks = _gate_backtest(m); low = m["trades"] < S.MIN_TRADES
         positive = (not low) and all(c["ok"] for c in checks)
         st.set_live(trades=m["trades"], cum_r=m["total_r"], equity=m["equity"], progress=1.0)
@@ -748,58 +811,13 @@ def run_job(jid):
                 mt5_trigger_result = {"ok": False, "error": str(_ex)}
                 st.snap["mt5_trigger"] = mt5_trigger_result; st.flush(True)
 
-        # ── IS / OOS split & Single-Use Holdout Evaluation Audit ──────────
-        is_oos = {}
-        _holdout_audit = None
-        try:
-            is_bars = bars.iloc[:split_idx].reset_index(drop=True)
-            oos_bars = bars.iloc[split_idx:].reset_index(drop=True)
-            if len(is_bars) >= 50 and len(oos_bars) >= 20:
-                ctx_is = _is_ctx if _holdout_bars is not None else BacktestContext(
-                    is_bars, symbol, strat, contract_size=ctx.contract_size,
-                    deposit=_deposit, leverage=_leverage,
-                    commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
-                    bar_minutes=bar_minutes, d1_mode=_d1_mode,
-                )
-                ctx_oos = BacktestContext(
-                    oos_bars, symbol, strat, contract_size=ctx.contract_size,
-                    deposit=_deposit, leverage=_leverage,
-                    commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
-                    bar_minutes=bar_minutes, d1_mode=_d1_mode,
-                )
-                ctx_oos.base_cfg = ctx_oos.config(
-                    swap_long_per_day_r=_fric["swap_long_r_day"],
-                    swap_short_per_day_r=_fric["swap_short_r_day"],
-                )
-                res_is = res if _holdout_bars is not None else ctx_is.run(cancel=cancel)
-                m_is = m if _holdout_bars is not None else summarize(res_is["trades"], ctx=ctx_is)
-                res_oos = ctx_oos.run(cancel=cancel); m_oos = summarize(res_oos["trades"], ctx=ctx_oos)
-                wfe = round(m_oos["expectancy_r"] / m_is["expectancy_r"], 3) if m_is.get("expectancy_r") else 0.0
-                _h_hash = hashlib.sha256(
-                    f"{symbol}|{bar_minutes}|{oos_bars['time'].iloc[0]}|{oos_bars['time'].iloc[-1]}|{ds.compute_dataset_hash(oos_bars)}".encode()
-                ).hexdigest()[:16]
-                _eval_idx = store.record_holdout_eval(
-                    job_id=jid, lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],
-                    code_hash=_code_hash, holdout_hash=_h_hash, symbol=symbol, timeframe=tf_label,
-                    start_ts=str(oos_bars["time"].iloc[0]), end_ts=str(oos_bars["time"].iloc[-1]),
-                    metrics={k: m_oos[k] for k in ("trades", "expectancy_r", "profit_factor", "sharpe", "return_pct") if k in m_oos},
-                )
-                _tainted = _eval_idx > S.HOLDOUT_MAX_EVALS
-                _holdout_audit = {
-                    "isolated": _holdout_bars is not None, "holdout_hash": _h_hash,
-                    "eval_index": _eval_idx, "max_evals": S.HOLDOUT_MAX_EVALS, "tainted": _tainted,
-                }
-                if _tainted:
-                    st.log(f"WARNING: holdout {_h_hash} evaluated {_eval_idx} times (max={S.HOLDOUT_MAX_EVALS}); repeated peeking invalidates holdout independence.", "warn")
-                is_oos = {
-                    "is_pct": _is_pct, "split_idx": split_idx, "holdout_audit": _holdout_audit,
-                    "is_metrics": {k: m_is[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct") if k in m_is},
-                    "oos_metrics": {k: m_oos[k] for k in ("trades","expectancy_r","profit_factor","win_rate","return_pct","max_dd_pct","sharpe") if k in m_oos},
-                    "wfe": wfe,
-                }
-        except Exception as _ex:
-            log.warning("IS/OOS split failed: %s", _ex)
-            is_oos = {"error": str(_ex)}
+        # ── In-sample descriptive block only. The frozen holdout is evaluated ONCE, after Phases 2-4 pass (see below). ──
+        _holdout_audit = None; _holdout_res = None
+        is_oos = {"is_pct": _is_pct, "split_idx": split_idx,
+                  "is_metrics": {k: m[k] for k in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct") if k in m}}
+        if _holdout_isolate:
+            is_oos["holdout_plan"] = ({k: _ho_plan[k] for k in ("holdout_start", "holdout_end", "frozen_now", "key")}
+                                      if (_ho_plan and _ho_plan.get("available")) else {"available": False, "reason": (_ho_plan or {}).get("reason")})
 
         st.phase_done("backtest", bt_status, checks=checks, metrics=m,
                       detail={"skipped": res["skipped"], "data_period": [q["first"], q["last"]],
@@ -809,6 +827,7 @@ def run_job(jid):
                                      "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
                                      "live_parity", "backtest_only", "unsupported_live_features") if k in m}
         summary["deployable"] = _live_parity
+        summary["validation_level"] = "full"
         summary.update(period_first=q["first"][:10], period_last=q["last"][:10], volume_kind=q["volume_kind"])
         diag = _diagnostics(ctx, res, m)
 
@@ -839,6 +858,7 @@ def run_job(jid):
                 data_hash=_data_hash, window_key=f"wfo_{window}", split=split,
                 is_sharpe=metrics.get("sharpe"), expectancy_r=metrics.get("expectancy_r"),
                 trades=metrics.get("trades", 0), sharpe=metrics.get("sharpe"),
+                returns=[float(t["r"]) for t in trades],
             )
         wf = P.run_wfo(
             _is_ctx, notify_progress("wfo"), cancel,
@@ -855,7 +875,7 @@ def run_job(jid):
         except Exception as _hex:
             log.warning("Sensitivity heatmap failed: %s", _hex)
             heatmap = {"ok": False, "error": str(_hex)}
-        _mt_audit = P.run_multiple_testing_audit(_is_ctx, res["trades"], lineage_trials=store.get_lineage_trials(job["lineage_id"]))
+        _mt_audit = P.run_multiple_testing_audit(_is_ctx, res["trades"], lineage_trials=store.get_lineage_trials(job["lineage_id"]), code_hash=_code_hash)
         _price_path = None
         if opts.get("price_path_mc", True):
             try:
@@ -876,18 +896,29 @@ def run_job(jid):
         stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
         if _mt_audit.get("status") == "FAIL":
             stat["multiple_testing"] = "FAIL"
-        if _holdout_audit and _holdout_audit.get("isolated"):
-            om = is_oos.get("oos_metrics") or {}
-            if _holdout_audit.get("tainted"):
-                stat["holdout"] = "FAIL"
-            elif om.get("trades", 0) < S.WFO["MIN_OOS_TRADES"]:
+        _is_pass = all(stat.get(k) == "PASS" for k in ("monte_carlo", "wfo", "sensitivity")) and stat.get("multiple_testing") != "FAIL"
+        if _holdout_isolate:
+            if _holdout_bars is None:
                 stat["holdout"] = "INCONCLUSIVE"
-            elif om.get("expectancy_r", 0.0) <= 0.0 or om.get("profit_factor", 0.0) <= 1.0:
-                stat["holdout"] = "FAIL"
+                st.snap["holdout"] = {"status": "INCONCLUSIVE", "reason": (_ho_plan or {}).get("reason") or "frozen holdout unavailable"}
+            elif not _is_pass:
+                stat["holdout"] = "NOT_EVALUATED"     # never spend the single look on a strategy that already failed in-sample
+                st.snap["holdout"] = {"status": "NOT_EVALUATED", "reason": "in-sample phases did not all pass; holdout left untouched"}
             else:
-                stat["holdout"] = "PASS"
-        elif _holdout_bars is not None:
-            stat["holdout"] = "INCONCLUSIVE"
+                st.phase_progress("sensitivity", 1.0, "evaluating frozen holdout (single use)")
+                _full_ctx = BacktestContext(
+                    bars.iloc[:_ho_plan["ho_end_idx"]].reset_index(drop=True), symbol, strat, contract_size=ctx.contract_size,
+                    deposit=_deposit, leverage=_leverage, commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
+                    bar_minutes=bar_minutes, d1_mode=_d1_mode, aux_data=aux_data or None)
+                _full_ctx.base_cfg = _full_ctx.config(swap_long_per_day_r=_fric["swap_long_r_day"],
+                                                      swap_short_per_day_r=_fric["swap_short_r_day"], **_econ_over)
+                _holdout_res = HO.run_holdout(_full_ctx, _ho_plan, job=job, code_hash=_code_hash, symbol=symbol, timeframe=tf_label)
+                _holdout_audit = _holdout_res["audit"]
+                stat["holdout"] = _holdout_res["status"]
+                st.snap["holdout"] = {k: _holdout_res[k] for k in ("status", "checks", "metrics", "audit", "reason")}
+                if _holdout_audit["tainted"]:
+                    st.log(f"WARNING: holdout {_holdout_audit['holdout_hash']} already used by this lineage (peek #{_holdout_audit['eval_index']})", "warn")
+            st.flush(True)
         failed = [k for k, v in stat.items() if v == "FAIL"]; inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
         if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
         elif failed: verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
@@ -904,13 +935,13 @@ def run_job(jid):
                        perm_p_value=(mc.get("metrics", {}).get("permutation") or {}).get("p_value"),
                        cost_breakeven_mult=(mc.get("metrics", {}).get("cost_stress_curve") or {}).get("breakeven_cost_multiple"),
                        price_path_percentile=(_price_path or {}).get("real_percentile") if (_price_path and not _price_path.get("skipped")) else None,
-                       holdout_tainted=bool(_holdout_audit and _holdout_audit.get("tainted")))
+                       holdout_tainted=bool(_holdout_audit and _holdout_audit.get("tainted")), holdout_status=stat.get("holdout"))
         st.finish("completed", verdict, text, summary)
         head = {"ROBUST": "✅ <b>Backtest ROBUST - all 4 phases passed</b>"}.get(verdict, "⚠️ <b>Backtest finished: " + notify.e(verdict) + "</b>")
         notify.send_telegram(notify.fmt_result(info["name"], symbol, m, head) + f"\nMC {mc['status']} · WFO {wf['status']} · Sens {se['status']}" +
                              ("\n<i>Sensitivity covered universal parameters only.</i>" if se.get("metrics", {}).get("coverage") == "universal_only" else ""))
         _council_on_fail = bool(opts.get("council_review")) if ("council_review" in opts) else S.COUNCIL_ON_PHASE_FAILURE
-        if failed and _council_on_fail:
+        if [k for k in failed if k != "holdout"] and _council_on_fail:   # never iterate on a holdout failure
             pf = {k: [c for c in r["checks"] if not c["ok"]] for k, r in (("monte_carlo", mc), ("wfo", wf), ("sensitivity", se)) if k in failed}
             _council_flow(st, job, info, strat, summary, {**diag, "phase_failures": pf}, m)
     except Cancelled:
