@@ -36,18 +36,33 @@ CREATE TABLE IF NOT EXISTS holdout_evals(
   code_hash TEXT, holdout_hash TEXT, symbol TEXT, timeframe TEXT, start_ts TEXT, end_ts TEXT,
   eval_index INTEGER, metrics_json TEXT);
 CREATE INDEX IF NOT EXISTS ix_holdout_key ON holdout_evals(lineage_id, holdout_hash);
+CREATE TABLE IF NOT EXISTS holdout_registry(
+  symbol TEXT, timeframe TEXT, holdout_start TEXT, holdout_end TEXT, created_at TEXT, job_id TEXT,
+  PRIMARY KEY(symbol, timeframe));
 """
 _lock = threading.Lock()
+class _Conn(sqlite3.Connection):
+    """`with conn() as c:` must commit/rollback AND close (plain sqlite3 only commits -> leaked handles)."""
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.close()
+
+_schema_ready = set()
 def conn():
     S.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(S.DB_PATH), timeout=15, check_same_thread=False)
+    c = sqlite3.connect(str(S.DB_PATH), timeout=15, check_same_thread=False, factory=_Conn)
     c.row_factory = sqlite3.Row
-    c.execute("PRAGMA journal_mode=WAL"); c.execute("PRAGMA busy_timeout=15000")
-    c.executescript(_SCHEMA)
-    # Migrate existing DBs smoothly if provenance column doesn't exist yet
-    cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
-    if "provenance" not in cols:
-        c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
+    c.execute("PRAGMA busy_timeout=15000")
+    key = str(S.DB_PATH)
+    if key not in _schema_ready:                 # schema/migrations once per process, not on every call
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript(_SCHEMA)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
+        if "provenance" not in cols:
+            c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
+        _schema_ready.add(key)
     return c
 
 def create_job(strategy_ref, symbol, days, params=None, name=None, lineage_id=None) -> str:
@@ -163,6 +178,27 @@ def record_holdout_eval(*, job_id: str, lineage_id: str, strategy_ref: str, code
              str(symbol), str(timeframe), str(start_ts), str(end_ts), eval_idx, json.dumps(metrics or {}, default=str)),
         )
         return eval_idx
+
+def get_frozen_holdout(symbol: str, timeframe: str):
+    with conn() as c:
+        r = c.execute("SELECT holdout_start, holdout_end, created_at FROM holdout_registry WHERE symbol=? AND timeframe=?",
+                      (str(symbol), str(timeframe))).fetchone()
+    return dict(r) if r else None
+
+def freeze_holdout(symbol: str, timeframe: str, holdout_start: str, holdout_end: str, job_id: str = "") -> dict:
+    """First writer wins: the first run for (symbol, timeframe) defines the holdout for every lineage and every later run."""
+    with _lock, conn() as c:
+        c.execute("INSERT OR IGNORE INTO holdout_registry(symbol,timeframe,holdout_start,holdout_end,created_at,job_id) VALUES(?,?,?,?,?,?)",
+                  (str(symbol), str(timeframe), str(holdout_start), str(holdout_end), now(), str(job_id)))
+        r = c.execute("SELECT holdout_start, holdout_end, created_at FROM holdout_registry WHERE symbol=? AND timeframe=?",
+                      (str(symbol), str(timeframe))).fetchone()
+    return dict(r)
+
+def count_holdout_peeks_global(symbol: str, timeframe: str, holdout_hash: str) -> int:
+    """Peeks at this holdout across ALL lineages (every strategy that looked at it adds multiplicity)."""
+    with conn() as c:
+        return int(c.execute("SELECT COUNT(*) FROM holdout_evals WHERE symbol=? AND timeframe=? AND holdout_hash=?",
+                             (str(symbol), str(timeframe), str(holdout_hash))).fetchone()[0])
 
 def delete_job(jid: str) -> dict:
     """Delete a non-running backtest job from SQLite (jobs/trials/holdout_evals) and State/backtests/<jid>."""
