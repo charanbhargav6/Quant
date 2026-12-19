@@ -254,12 +254,13 @@
     box.innerHTML = `<div class="panel" style="margin-top:14px">
       <div class="panel-header">
         <div>
-          <div class="panel-title">${esc(prof.name || j.profile_name)} · Prop Firm Report</div>
+          <div class="panel-title">Prop Firm Report · ${esc(prof.name || j.profile_name)} <span class="bt-pill ${r.trade_scope === 'all' || !r.trade_scope ? 'inconclusive' : 'pass'}">${esc(r.estimate_scope || 'in-sample estimate')}</span></div>
           <div class="panel-subtitle">${esc((j.strategy_names || []).join(' + '))} · ${esc((r.config && r.config.symbols || []).join(', '))} · ${esc(j.start_date)} → ${esc(j.end_date)} (${esc(r.config && r.config.timeline_trading_days)} trading days)</div>
         </div>
         <span class="bt-pill ${pillClass(r.verdict, 'completed')}">${esc(r.verdict)}</span>
       </div>
       <div class="panel-body">
+        ${r.in_sample_warning ? `<div class="bt-banner warn" style="margin-bottom:8px">ℹ ${esc(r.in_sample_warning)}</div>` : ''}
         ${warns}
         <div class="bt-tiles">
           <div class="bt-tile"><div class="l">Funded Pass Rate</div><div class="v ${s.funded_pass_rate_pct >= 50 ? 'pos' : s.funded_pass_rate_pct < 25 ? 'neg' : ''}">${num(s.funded_pass_rate_pct, 1)}% <small class="bt-note">(${s.funded_count}/${s.accounts_tested})</small></div></div>
@@ -400,6 +401,7 @@
                 <div class="bt-field"><label for="pe-sym">Symbols (blank = strategy default)</label><input id="pe-sym" type="text" placeholder="Auto or e.g. XAUUSD=X,EURUSD=X"></div>
                 <div class="bt-field"><label for="pe-tf">Timeframe</label><select id="pe-tf"><option value="auto" selected>auto (per strategy)</option><option value="5m">5m</option><option value="15m">15m</option><option value="30m">30m</option><option value="1h">1h</option><option value="4h">4h</option><option value="1d">1d</option></select></div>
                 <div class="bt-field"><label for="pe-sim-mode">Simulation Mode</label><select id="pe-sim-mode"><option value="mc_bootstrap" selected>5-Day Block Bootstrap + Stress</option><option value="historical_windows">Exact Historical Windows</option></select></div>
+                <div class="bt-field"><label for="pe-trade-scope">Trade Scope</label><select id="pe-trade-scope"><option value="all" selected>Full Range (In-Sample Estimate)</option><option value="wfo_oos">WFO Out-of-Sample Only</option><option value="holdout">Frozen Holdout Only</option></select></div>
                 <div class="bt-field"><label for="pe-from">From</label><input id="pe-from" type="date" value="${isoOffset(730)}" max="${isoToday()}"></div>
                 <div class="bt-field"><label for="pe-to">To</label><input id="pe-to" type="date" value="${isoToday()}" max="${isoToday()}"></div>
                 <div class="bt-field"><label for="pe-accounts">Random Accounts</label><input id="pe-accounts" type="number" value="100" min="10" max="1000" step="10"></div>
@@ -610,6 +612,7 @@
         end_date: q('#pe-to').value,
         num_accounts: parseInt(q('#pe-accounts').value) || 100,
         sim_mode: q('#pe-sim-mode')?.value || 'mc_bootstrap',
+        trade_scope: q('#pe-trade-scope')?.value || 'all',
         risk_per_trade_pct: q('#pe-risk').value === '' ? null : parseFloat(q('#pe-risk').value),
         run_risk_sweep: q('#pe-sweep').checked,
       };

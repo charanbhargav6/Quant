@@ -208,6 +208,9 @@ def register_prop_eval_routes(app, log=None) -> None:
         max_corr = float(body.get("max_corr") or 0.85)
         run_risk_sweep = bool(body.get("run_risk_sweep", True))
         sim_mode = str(body.get("sim_mode") or "mc_bootstrap").strip().lower()
+        trade_scope = str(body.get("trade_scope") or "all").strip().lower()
+        if trade_scope not in ("all", "holdout", "wfo_oos"):
+            return jsonify({"ok": False, "error": "trade_scope must be 'all', 'wfo_oos', or 'holdout'"}), 400
         cache_only = bool(body.get("cache_only", False))
         seed = int(body.get("seed") or 42)
         run_sync = bool(body.get("sync", False))
@@ -240,6 +243,7 @@ def register_prop_eval_routes(app, log=None) -> None:
             "start_date": str(start_d),
             "end_date": str(end_d),
             "num_accounts": num_accounts,
+            "trade_scope": trade_scope,
             "verdict": None,
             "summary": None,
             "report": None,
@@ -270,6 +274,7 @@ def register_prop_eval_routes(app, log=None) -> None:
                     max_corr=max_corr,
                     run_risk_sweep=run_risk_sweep,
                     sim_mode=sim_mode,
+                    trade_scope=trade_scope,
                     cache_only=cache_only,
                     seed=seed,
                     progress_cb=_on_prog,

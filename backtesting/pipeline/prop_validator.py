@@ -145,6 +145,29 @@ def _flatten_before_weekend(tr: dict, ctx: BacktestContext) -> Tuple[dict, bool]
     return new_tr, True
 
 
+def _daily_sharpe_from_trades(
+    trades: List[dict],
+    all_day_ords: List[int],
+    risk_by_leg: Optional[Dict[str, float]] = None,
+    default_risk: float = 0.01,
+) -> float:
+    """Compute annualised (252d) Sharpe from a common daily-return calendar across legs."""
+    if not all_day_ords or len(all_day_ords) < 5:
+        return 0.0
+    day_ret: Dict[int, float] = {d: 0.0 for d in all_day_ords}
+    for tr in trades:
+        d_ord = int(int(tr["x"]) // 86_400_000_000_000)
+        if d_ord in day_ret:
+            lk = str(tr.get("leg_key") or tr.get("sym") or "")
+            rf = float((risk_by_leg or {}).get(lk, default_risk))
+            day_ret[d_ord] += float(tr["r"]) * rf
+    arr = np.asarray([day_ret[d] for d in all_day_ords], dtype=float)
+    sd = float(np.std(arr, ddof=1)) if len(arr) >= 5 else 0.0
+    if sd <= 1e-12:
+        return 0.0
+    return float((np.mean(arr) / sd) * np.sqrt(252.0))
+
+
 def _prepare_legs_and_trades(
     *,
     strategy_refs: List[str],
@@ -156,9 +179,13 @@ def _prepare_legs_and_trades(
     deposit: float,
     max_corr: float,
     cache_only: bool,
+    trade_scope: str = "all",
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
     """Run causal leg backtests once over [start_date, end_date] and gather normalized portfolio trades."""
+    trade_scope = str(trade_scope or "all").strip().lower()
+    if trade_scope not in ("all", "holdout", "wfo_oos"):
+        raise ValueError(f"Unsupported trade_scope '{trade_scope}' (expected 'all', 'holdout', or 'wfo_oos').")
     days = max(30, (end_date - start_date).days)
     legs_spec: List[Tuple[str, str, Any, dict]] = []
     for sref in strategy_refs:
@@ -249,17 +276,58 @@ def _prepare_legs_and_trades(
     )
     pf_res = pf.run()
     raw_trades = pf_res.get("trades") or []
-    if len(raw_trades) < 10:
-        raise ValueError(f"Only {len(raw_trades)} trades generated in {start_date} -> {end_date} (need >= 10 for prop simulation).")
 
-    # Compute strategy-level daily R series for correlation & single-strategy vs portfolio comparison
+    # Scope trades when caller requests out-of-sample only ("holdout" or "wfo_oos")
+    if trade_scope == "holdout":
+        from . import holdout as HO, store as _store
+        ho_bounds: Dict[str, Tuple[int, int]] = {}
+        for lkey, ctx in contexts.items():
+            sym_l = leg_meta[lkey]["symbol"]
+            tf_l = leg_meta[lkey]["timeframe"]
+            if _store.get_frozen_holdout(sym_l, tf_l) is None:
+                raise ValueError(
+                    f"No frozen holdout registered for ({sym_l}, {tf_l}). Freeze holdout first or use trade_scope='wfo_oos'/'all'."
+                )
+            plan = HO.plan_split(sym_l, tf_l, ctx.df, 70.0, S.WFO.get("EMBARGO_BARS", 5))
+            if not plan.get("available"):
+                raise ValueError(f"Frozen holdout unavailable for ({sym_l}, {tf_l}): {plan.get('reason')}")
+            t0_ns = int(ctx.t[plan["ho_start_idx"]])
+            t1_ns = int(ctx.t[plan["ho_end_idx"] - 1])
+            ho_bounds[lkey] = (t0_ns, t1_ns)
+        raw_trades = [
+            tr for tr in raw_trades
+            if ho_bounds[str(tr["sym"])][0] <= int(tr["t"]) and int(tr["x"]) <= ho_bounds[str(tr["sym"])][1]
+        ]
+    elif trade_scope == "wfo_oos":
+        from . import phases as P
+        wfo_trades: List[dict] = []
+        for lkey, ctx in contexts.items():
+            wf = P.run_wfo(ctx, return_oos_trades=True)
+            for tr in (wf.get("oos_trades_list") or []):
+                wfo_trades.append({**tr, "sym": lkey})
+        wfo_trades.sort(key=lambda t: (int(t.get("x", 0)), int(t.get("t", 0))))
+        raw_trades = wfo_trades
+
+    if len(raw_trades) < 10:
+        raise ValueError(f"Only {len(raw_trades)} trades generated in {start_date} -> {end_date} (scope={trade_scope}; need >= 10 for prop simulation).")
+
+    # Compute strategy-level daily R series for correlation & comparable daily Sharpe across legs
     leg_single_metrics = {}
     leg_daily_r: Dict[str, pd.Series] = {}
+    leg_single_trades: Dict[str, List[dict]] = {}
+    all_bar_days: set[int] = set()
     for lkey, ctx in contexts.items():
-        r_single = ctx.run()
-        leg_single_metrics[lkey] = summarize(r_single["trades"], ctx=ctx)
+        if len(ctx.t):
+            all_bar_days.update(int(x) for x in np.unique(ctx.t // 86_400_000_000_000))
+        if trade_scope == "all":
+            r_single = ctx.run()
+            s_trs = r_single["trades"]
+        else:
+            s_trs = [tr for tr in raw_trades if str(tr["sym"]) == lkey]
+        leg_single_trades[lkey] = s_trs
+        leg_single_metrics[lkey] = summarize(s_trs, ctx=ctx)
         ser_map: Dict[int, float] = {}
-        for tr in r_single["trades"]:
+        for tr in s_trs:
             d_ord = int(int(tr["x"]) // 86_400_000_000_000)
             ser_map[d_ord] = ser_map.get(d_ord, 0.0) + float(tr["r"])
         leg_daily_r[lkey] = pd.Series(ser_map, dtype=float)
@@ -364,11 +432,17 @@ def _prepare_legs_and_trades(
             cm = df_daily.corr().fillna(0.0)
             for k1 in cm.columns:
                 corr_matrix[k1] = {k2: round(float(cm.loc[k1, k2]), 3) for k2 in cm.columns}
-        comb_m = pf_res["metrics"]
+        comb_m = pf_res["metrics"] if trade_scope == "all" else summarize(raw_trades)
         worst_single_dd = max((float(m.get("max_dd_pct") or 0.0) for m in leg_single_metrics.values()), default=0.0)
-        best_single_sh = max((float(m.get("sharpe") or 0.0) for m in leg_single_metrics.values()), default=0.0)
+        cal_days = sorted(all_bar_days) if all_bar_days else sorted({int(int(tr["x"]) // 86_400_000_000_000) for tr in raw_trades})
+        risk_by_leg = {lk: float(meta_l["risk_per_trade_pct"]) / 100.0 for lk, meta_l in leg_meta.items()}
+        single_daily_sh = [
+            _daily_sharpe_from_trades(leg_single_trades[lk], cal_days, {lk: risk_by_leg[lk]})
+            for lk in contexts
+        ]
+        best_single_sh = max(single_daily_sh, default=0.0)
         comb_dd = float(comb_m.get("max_dd_pct") or 0.0)
-        comb_sh = float(comb_m.get("sharpe") or 0.0)
+        comb_sh = _daily_sharpe_from_trades(raw_trades, cal_days, risk_by_leg)
         diversification = {
             "combined_max_dd_pct": round(comb_dd, 2),
             "worst_single_max_dd_pct": round(worst_single_dd, 2),
@@ -376,6 +450,7 @@ def _prepare_legs_and_trades(
             "combined_sharpe": round(comb_sh, 2),
             "best_single_sharpe": round(best_single_sh, 2),
             "sharpe_uplift": round(comb_sh - best_single_sh, 2),
+            "sharpe_basis": "daily_252",
         }
 
     warnings = []
@@ -824,6 +899,7 @@ def run_prop_validation(
     max_corr: float = 0.85,
     run_risk_sweep: bool = True,
     sim_mode: str = "mc_bootstrap",
+    trade_scope: str = "all",
     cache_only: bool = False,
     seed: int = 42,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -833,6 +909,13 @@ def run_prop_validation(
     sim_mode = str(sim_mode or "mc_bootstrap").strip().lower()
     if sim_mode not in ("mc_bootstrap", "historical_windows"):
         sim_mode = "mc_bootstrap"
+    trade_scope = str(trade_scope or "all").strip().lower()
+    if trade_scope not in ("all", "holdout", "wfo_oos"):
+        raise ValueError(f"Unsupported trade_scope '{trade_scope}' (expected 'all', 'holdout', or 'wfo_oos').")
+    estimate_scope = (
+        "in-sample estimate" if trade_scope == "all"
+        else ("wfo out-of-sample" if trade_scope == "wfo_oos" else "frozen-holdout out-of-sample")
+    )
     deposit = float(profile.get("account_size") or 100000.0)
 
     prep = _prepare_legs_and_trades(
@@ -845,6 +928,7 @@ def run_prop_validation(
         deposit=deposit,
         max_corr=max_corr,
         cache_only=cache_only,
+        trade_scope=trade_scope,
         progress_cb=progress_cb,
     )
 
@@ -1001,6 +1085,13 @@ def run_prop_validation(
     return {
         "ok": True,
         "verdict": verdict,
+        "estimate_scope": estimate_scope,
+        "trade_scope": trade_scope,
+        "in_sample_warning": (
+            "Simulated over the full requested date range (in-sample estimate for tuned strategies). "
+            "Use trade_scope='wfo_oos' or 'holdout' for out-of-sample prop validation."
+            if trade_scope == "all" else None
+        ),
         "profile": profile,
         "config": {
             "strategy_refs": strategy_refs,
@@ -1011,6 +1102,8 @@ def run_prop_validation(
             "end_date": str(end_date),
             "num_accounts": num_accounts,
             "sim_mode": sim_mode,
+            "trade_scope": trade_scope,
+            "estimate_scope": estimate_scope,
             "risk_per_trade_pct": risk_per_trade_pct,
             "timeline_trading_days": len(all_days),
             "total_filtered_trades": len(trades),
@@ -1031,6 +1124,8 @@ def run_prop_validation(
             "most_suited_instrument": most_suited,
             "wrapped_accounts": base_res["wrapped_accounts"],
             "consistency_delays": base_res["consistency_delays"],
+            "estimate_scope": estimate_scope,
+            "trade_scope": trade_scope,
         },
         "phase_pass_rates": base_res["phase_pass_rates"],
         "failure_breakdown": {
