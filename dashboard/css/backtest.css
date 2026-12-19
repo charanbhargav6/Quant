@@ -217,6 +217,66 @@
   color: var(--text-secondary);
   cursor: pointer;
 }
+.bt-check-inline input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.bt-mode-switch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+.bt-mode-pills {
+  display: inline-flex;
+  gap: 4px;
+  background: #080d16;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border-default);
+}
+.bt-mode-pill {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.bt-mode-pill.active {
+  background: var(--accent-secondary, #3b82f6);
+  color: #fff;
+  box-shadow: 0 2px 8px rgba(59, 130, 246, 0.35);
+}
+.bt-strat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: #0b1220;
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.bt-strat-chip input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent-secondary, #3b82f6);
+  cursor: pointer;
+}
 
 /* ── Action footer bar ───────────────────────────────────── */
 .bt-action-bar {
@@ -670,3 +730,26 @@
   color: #93c5fd;
 }
 .bt-pill.succeeded { background: var(--green-dim); color: var(--green-text); }
+
+/* ── Robustness Scorecard breakdown rows ────────────────── */
+.bt-sc-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bt-sc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+.bt-sc-row > span {
+  min-width: 210px;
+  color: var(--text-secondary);
+}
+.bt-sc-row > span small { color: var(--text-muted); }
+.bt-sc-row > b {
+  min-width: 36px;
+  text-align: right;
+  font-family: var(--font-mono);
+}

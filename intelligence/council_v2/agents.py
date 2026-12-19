@@ -28,16 +28,42 @@ ROLE_PROVIDERS = {
 
 
 def _safe_json(text: str) -> dict:
-    """Extract first JSON object from LLM response (handles markdown code fences)."""
-    # Strip markdown fences
-    cleaned = re.sub(r"```(?:json)?", "", text).strip()
+    """Extract JSON object from LLM response (handles <think> blocks, code fences, trailing commas, and truncated JSON)."""
+    raw_txt = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL).strip()
+    cleaned = re.sub(r"```(?:json)?", "", raw_txt).strip()
     start = cleaned.find("{")
-    end   = cleaned.rfind("}") + 1
+    end = cleaned.rfind("}") + 1
     if start >= 0 and end > start:
+        candidate = cleaned[start:end]
         try:
-            return json.loads(cleaned[start:end])
+            return json.loads(candidate)
         except json.JSONDecodeError:
-            pass
+            fixed = re.sub(r",\s*([}\]])", r"\1", candidate)
+            try:
+                return json.loads(fixed)
+            except json.JSONDecodeError:
+                pass
+    # Recover key fields when LLM response was truncated before closing '}'
+    if start >= 0:
+        partial = cleaned[start:]
+        recovered: dict = {}
+        for key in ("recommendation", "stance", "summary", "analysis", "dissent", "reasoning"):
+            m = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|$)', partial, flags=re.DOTALL)
+            if m:
+                val = m.group(1).replace('\\"', '"').replace("\\n", "\n").strip()
+                if val:
+                    recovered[key] = val
+        mc = re.search(r'"confidence"\s*:\s*(\d+)', partial)
+        if mc:
+            recovered["confidence"] = max(0, min(100, int(mc.group(1))))
+        ms = re.search(r'"suggested_changes"\s*:\s*(\[.*\])', partial, flags=re.DOTALL)
+        if ms:
+            try:
+                recovered["suggested_changes"] = json.loads(re.sub(r",\s*([}\]])", r"\1", ms.group(1)))
+            except Exception:
+                pass
+        if recovered:
+            return recovered
     return {}
 
 
@@ -482,7 +508,7 @@ class Director(BaseSpecialist):
             f'"dissent": "...", "watch_levels": {{"support": 0.0, "resistance": 0.0}}}}'
         )
         try:
-            raw, provider = self._call(self.SYSTEM, user, max_tokens=900)
+            raw, provider = self._call(self.SYSTEM, user, max_tokens=1400)
             data = _safe_json(raw)
             return {
                 "agent":          self.name,

@@ -215,8 +215,13 @@ def run_full_bot(node: str, mode: str):
     except Exception as e:
         logger.warning(f"[Main] News Trader failed: {e}")
 
-    # Universal Scanner — opt-in dynamic asset universe (disabled by default to avoid unused fetches)
-    if os.environ.get("ENABLE_UNIVERSAL_SCANNER", "false").lower() == "true":
+    # Universal Scanner — opt-in dynamic asset universe (env flag OR UI market_scan checkbox)
+    try:
+        from core.feature_toggles import is_enabled as _ft_enabled
+        _scan_enabled = _ft_enabled("market_scan", False)
+    except Exception:
+        _scan_enabled = False
+    if _scan_enabled or os.environ.get("ENABLE_UNIVERSAL_SCANNER", "false").lower() == "true":
         try:
             from engines.universal_scanner import get_universal_scanner
             get_universal_scanner().start()

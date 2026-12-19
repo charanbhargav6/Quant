@@ -326,6 +326,23 @@ class DatabaseManager:
     # GENERIC HELPERS
     # ─────────────────────────────────────────────────────────────────────────
 
+    def _mirror_cloud(self, method_name: str, *args):
+        """Best-effort async mirror of DB writes into Supabase (skipped during unit tests)."""
+        if os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("CRAVE_DISABLE_CLOUD_MIRROR"):
+            return
+        if not (os.environ.get("SUPABASE_URL") and (os.environ.get("SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_KEY"))):
+            return
+        def _bg():
+            try:
+                from dashboard.supabase_pusher import get_pusher
+                p = get_pusher()
+                fn = getattr(p, method_name, None)
+                if fn:
+                    fn(*args)
+            except Exception:
+                pass
+        threading.Thread(target=_bg, daemon=True).start()
+
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         """Execute a write statement."""
         conn = self._get_conn()
@@ -375,6 +392,7 @@ class DatabaseManager:
                 INSERT INTO accounts (account_type, login, password, server, capital, status, strategies_enabled, peak_equity, day_start_equity)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (acc_type, login, password, server, cap, status, strategies, cap, cap))
+            self._mirror_cloud("push_accounts_snapshot", self.get_accounts())
             return True
         except Exception as e:
             logger.error(f"[DB] add_account failed: {e}")
@@ -393,6 +411,7 @@ class DatabaseManager:
         try:
             ref = str(account_id)
             self.execute("UPDATE accounts SET strategies_enabled=? WHERE CAST(id AS TEXT)=? OR login=?", (strategies, ref, ref))
+            self._mirror_cloud("push_accounts_snapshot", self.get_accounts())
             return True
         except Exception as e:
             logger.error(f"[DB] update_account_strategies failed: {e}")
@@ -422,7 +441,9 @@ class DatabaseManager:
                 "UPDATE accounts SET daily_dd_limit_pct=?, max_dd_limit_pct=? WHERE id=?",
                 (d_lim, m_lim, acc["id"]),
             )
-        return self.get_account(acc["id"])
+        updated = self.get_account(acc["id"])
+        self._mirror_cloud("push_accounts_snapshot", self.get_accounts())
+        return updated
 
     def check_and_update_account_dd(self, account_id: Any, current_equity: float,
                                     session_day: Optional[str] = None) -> tuple[bool, str, Dict]:
@@ -581,6 +602,7 @@ class DatabaseManager:
                 trade.get("strategy_id"),
                 json.dumps(notes_blob),
             ))
+            self._mirror_cloud("push_trade", trade)
             return True
         except Exception as e:
             logger.error(f"[DB] save_trade failed: {e}")
@@ -896,6 +918,7 @@ class DatabaseManager:
                 VALUES (?,?,?,?,?,?,?)
             """, (date, symbol, bias, strength, reason,
                   invalidation_level, json.dumps(key_levels)))
+            self._mirror_cloud("push_daily_bias", symbol, bias, strength, reason, date)
             return True
         except Exception as e:
             logger.error(f"[DB] save_daily_bias failed: {e}")
@@ -1114,6 +1137,33 @@ class DatabaseManager:
             "by_symbol": by_symbol_out,
             "recent": rows[:20],
         }
+
+    def get_calibrated_slippage_frac(
+        self,
+        symbol: str,
+        default_frac: float = 0.25,
+        days: int = 30,
+        min_samples: int = 10,
+    ) -> Dict[str, Any]:
+        """Calibrate backtest slippage_frac from median live TCA slippage / expected_spread."""
+        rows = self.query(
+            "SELECT slippage_px, expected_spread FROM tca_records "
+            "WHERE symbol = ? AND side = 'entry' AND expected_spread IS NOT NULL "
+            "AND expected_spread > 0 AND slippage_px IS NOT NULL "
+            "AND created_at >= datetime('now', ?) ORDER BY id DESC LIMIT 200",
+            (symbol, f"-{max(1, int(days))} days"),
+        )
+        ratios = sorted(
+            max(0.0, float(r["slippage_px"]) / float(r["expected_spread"]))
+            for r in rows
+            if float(r["expected_spread"]) > 0
+        )
+        if len(ratios) < int(min_samples):
+            return {"calibrated": False, "samples": len(ratios), "slippage_frac": float(default_frac)}
+        mid = len(ratios) // 2
+        med = ratios[mid] if len(ratios) % 2 == 1 else 0.5 * (ratios[mid - 1] + ratios[mid])
+        clamped = round(min(2.0, max(0.05, float(med))), 4)
+        return {"calibrated": True, "samples": len(ratios), "slippage_frac": clamped}
 
     # ── Unified Economic & Breaking Event Store ──────────────────────────────
 

@@ -12,16 +12,20 @@ STRATEGY A — DIRECTIONAL (Sentiment-Driven)
 
 STRATEGY B — STRADDLE (Pure Volatility Capture)
   When a red-folder event fires AND sentiment is unclear:
-  - Place BUY LIMIT 15 pips above current price
-  - Place SELL LIMIT 15 pips below current price
+  - Place BUY STOP above current Ask
+  - Place SELL STOP below current Bid
   - First one to trigger cancels the other (OCO)
-  - Risk: 1% per leg, TP: 45 pips (3x the trigger distance)
-  - Captures the directional spike regardless of direction
+  - Risk: 1% per leg, TP: 3x the trigger distance
+  - Captures the directional breakout regardless of direction
 
 STRATEGY C — X SIGNAL TRADE
   When Trump/Musk/major figure posts about a specific asset:
   - Signal strength >= 0.5 → trade in direction of sentiment
   - Smaller size (0.5% risk), tight TP (quick scalp)
+
+SAFETY & OPERATOR CONTROLS:
+  - Respects `core.feature_toggles`: `news_trading_mode` ("off" | "paper" | "live"),
+    `news_blackout` (5m pre-event pause), and `spread_spike_guard` (blocks extreme spreads).
 """
 
 import os
@@ -47,8 +51,20 @@ EVENT_TRADE_MAP = {
         "straddle_pips": 20,
     },
     "CPI": {
-        "beat":  [("EURUSD=X", "sell"), ("XAUUSD=X", "buy")],   # hot CPI = hawkish = USD up, gold up
-        "miss":  [("EURUSD=X", "buy"),  ("XAUUSD=X", "sell")],
+        "beat":  [("EURUSD=X", "sell"), ("XAUUSD=X", "sell"), ("USDJPY=X", "buy")],   # hot CPI = hawkish USD
+        "miss":  [("EURUSD=X", "buy"),  ("XAUUSD=X", "buy"),  ("USDJPY=X", "sell")],
+        "straddle_symbol": "XAUUSD=X",
+        "straddle_pips": 25,
+    },
+    "PPI": {
+        "beat":  [("EURUSD=X", "sell"), ("XAUUSD=X", "sell"), ("USDJPY=X", "buy")],
+        "miss":  [("EURUSD=X", "buy"),  ("XAUUSD=X", "buy"),  ("USDJPY=X", "sell")],
+        "straddle_symbol": "XAUUSD=X",
+        "straddle_pips": 20,
+    },
+    "PCE": {
+        "beat":  [("EURUSD=X", "sell"), ("XAUUSD=X", "sell")],
+        "miss":  [("EURUSD=X", "buy"),  ("XAUUSD=X", "buy")],
         "straddle_symbol": "EURUSD=X",
         "straddle_pips": 15,
     },
@@ -115,7 +131,41 @@ class NewsTrader:
         self._running = False
         self._active_straddles: Dict[str, dict] = {}   # symbol → straddle state
         self._fired_events: set = set()                  # prevent duplicate fires
+        self._signal_log: List[dict] = []                # recent simulated/live news & X signals
         self._lock = threading.Lock()
+
+    def _get_mode(self) -> str:
+        try:
+            from core.feature_toggles import get_toggle
+            mode = str(get_toggle("news_trading_mode", "off") or "off").strip().lower()
+            return mode if mode in ("off", "paper", "live") else "off"
+        except Exception:
+            return "off"
+
+    def _blackout_enabled(self) -> bool:
+        try:
+            from core.feature_toggles import is_enabled
+            return is_enabled("news_blackout", True)
+        except Exception:
+            return True
+
+    def _record_signal(self, entry: dict):
+        with self._lock:
+            self._signal_log.append({
+                "ts": datetime.now(timezone.utc).isoformat(),
+                **entry,
+            })
+            self._signal_log = self._signal_log[-50:]
+
+    def get_status(self) -> dict:
+        with self._lock:
+            return {
+                "running": self._running,
+                "mode": self._get_mode(),
+                "news_blackout": self._blackout_enabled(),
+                "active_straddles": list(self._active_straddles.values()),
+                "recent_signals": list(reversed(self._signal_log[-20:])),
+            }
 
     # ─────────────────────────────────────────────────────────────────────────
     # CONTROL
@@ -171,20 +221,24 @@ class NewsTrader:
 
                 # PRE-EVENT BLACKOUT: 5 min before — warn main loop to halt
                 if 0 < mins_to_event <= PRE_EVENT_BLACKOUT_MINS:
-                    logger.info(
-                        f"[NewsTrader] 🚨 RED FOLDER in {mins_to_event:.1f}min: "
-                        f"{event_name} ({currency}) — BLACKOUT ACTIVE"
-                    )
-                    self._activate_blackout(event)
+                    if self._blackout_enabled():
+                        logger.info(
+                            f"[NewsTrader] 🚨 RED FOLDER in {mins_to_event:.1f}min: "
+                            f"{event_name} ({currency}) — BLACKOUT ACTIVE"
+                        )
+                        self._activate_blackout(event)
 
                 # EVENT JUST FIRED: within 3 min after event time
                 elif -POST_EVENT_ENTRY_WINDOW_MINS <= mins_to_event <= 0:
+                    mode = self._get_mode()
+                    if mode == "off":
+                        continue
                     actual   = event.get("actual", "")
                     forecast = event.get("forecast", "")
 
                     if actual:  # event has released actual data
                         logger.info(
-                            f"[NewsTrader] 🔥 EVENT FIRED: {event_name} "
+                            f"[NewsTrader] 🔥 EVENT FIRED ({mode.upper()}): {event_name} "
                             f"Actual={actual} Forecast={forecast}"
                         )
                         self._fire_news_trade(event, actual, forecast)
@@ -198,6 +252,9 @@ class NewsTrader:
 
     def _check_x_signals(self):
         """Check for high-urgency X/Twitter signals."""
+        mode = self._get_mode()
+        if mode == "off":
+            return
         try:
             from intelligence.x_scraper import get_x_scraper
             scraper = get_x_scraper()
@@ -343,8 +400,8 @@ class NewsTrader:
     def _manage_active_straddles(self):
         """
         Monitor active straddles:
-        - If one leg fills, cancel the other
-        - If event passes without fill, cancel both
+        - If one leg fills, immediately cancel the opposite pending leg (true OCO)
+        - If event passes without fill (15m), cancel both pending legs
         """
         now = datetime.now(timezone.utc)
         keys_to_remove = []
@@ -355,6 +412,29 @@ class NewsTrader:
         for key, straddle in straddles.items():
             deployed_at = self._parse_ts(straddle.get("deployed_at", ""))
             age_mins = (now - deployed_at).total_seconds() / 60
+
+            # Check live OCO status in MT5 when tickets were placed
+            if straddle.get("mode") == "live" and (straddle.get("buy_ticket") or straddle.get("sell_ticket")):
+                try:
+                    import MetaTrader5 as mt5
+                    orders = mt5.orders_get() or []
+                    open_tickets = {int(o.ticket) for o in orders}
+                    bt = straddle.get("buy_ticket")
+                    st_tk = straddle.get("sell_ticket")
+                    buy_gone = bt is not None and int(bt) not in open_tickets
+                    sell_gone = st_tk is not None and int(st_tk) not in open_tickets
+                    if buy_gone and not sell_gone:
+                        mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": int(st_tk)})
+                        straddle["buy_filled"] = True
+                        keys_to_remove.append(key)
+                        continue
+                    if sell_gone and not buy_gone:
+                        mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": int(bt)})
+                        straddle["sell_filled"] = True
+                        keys_to_remove.append(key)
+                        continue
+                except Exception:
+                    pass
 
             # Auto-cancel after 15 minutes if neither leg filled
             if age_mins > 15 and not straddle.get("buy_filled") and not straddle.get("sell_filled"):
@@ -418,11 +498,32 @@ class NewsTrader:
         Fire a news trade through RiskAgent + PortfolioRiskEngine + PropFirmGuard + PositionTracker
         so news trades obey all portfolio heat, correlation, and DD limits.
         """
+        mode = self._get_mode()
+        if mode == "off":
+            return
         try:
             from risk.portfolio_risk_engine import get_portfolio_risk
             from core.prop_firm_guard import PropFirmGuard
             from config.config import PROP_FIRM, ACCOUNT_SIZE
             from brokers.mt5_agent import get_mt5
+
+            atr_sl_pips = {
+                "EURUSD=X": 0.0025,  "GBPUSD=X": 0.0030,
+                "USDJPY=X": 0.25,    "XAUUSD=X": 6.00,
+                "BTCUSDT":  250.0,
+            }.get(symbol, 0.0025)
+
+            if mode == "paper":
+                px = self._get_current_price(symbol)
+                sl = round(px - atr_sl_pips, 5) if (px and direction == "buy") else (round(px + atr_sl_pips, 5) if px else None)
+                tp = round(px + atr_sl_pips * rr, 5) if (px and direction == "buy") else (round(px - atr_sl_pips * rr, 5) if px else None)
+                self._record_signal({
+                    "mode": "paper", "trade_type": trade_type, "symbol": symbol,
+                    "direction": direction, "price": px, "sl": sl, "tp": tp,
+                    "risk_pct": risk_pct, "reason": reason, "status": "simulated",
+                })
+                logger.info(f"[NewsTrader] [PAPER] {trade_type.upper()}: {symbol} {direction.upper()} @ {px} | {reason}")
+                return
 
             pr_ok, pr_reason = get_portfolio_risk().can_add_position(symbol, risk_pct, direction)
             if not pr_ok:
@@ -434,6 +535,24 @@ class NewsTrader:
             if not agent.ensure_connected():
                 logger.warning("[NewsTrader] MT5 not connected — skipping news trade")
                 return
+
+            # Spread-spike safety guard: block news market execution if spread eats > 35% of SL
+            try:
+                from core.feature_toggles import is_enabled as _ft_on
+                if _ft_on("spread_spike_guard", True):
+                    import MetaTrader5 as mt5
+                    tick = mt5.symbol_info_tick(agent._map_symbol(symbol))
+                    if tick and tick.ask > tick.bid:
+                        sp_now = float(tick.ask - tick.bid)
+                        if sp_now > 0.35 * atr_sl_pips:
+                            logger.info(f"[NewsTrader] Spread spike blocked {symbol}: spread={sp_now:.5f} > 35% of SL ({atr_sl_pips:.5f})")
+                            self._record_signal({
+                                "mode": "live", "trade_type": trade_type, "symbol": symbol,
+                                "direction": direction, "reason": reason, "status": f"blocked_spread:{sp_now:.5f}",
+                            })
+                            return
+            except Exception:
+                pass
 
             account_info = agent.get_account_info()
             equity = float(account_info["equity"]) if account_info else float(ACCOUNT_SIZE)
@@ -447,12 +566,6 @@ class NewsTrader:
             price = self._get_current_price(symbol)
             if not price:
                 return
-
-            atr_sl_pips = {
-                "EURUSD=X": 0.0020,  "GBPUSD=X": 0.0025,
-                "USDJPY=X": 0.20,    "XAUUSD=X": 3.00,
-                "BTCUSDT":  200.0,
-            }.get(symbol, 0.0020)
 
             if direction == "buy":
                 sl = round(price - atr_sl_pips, 5)
@@ -482,6 +595,26 @@ class NewsTrader:
             )
 
             if result.get("status") == "filled":
+                self._record_signal({
+                    "mode": "live", "trade_type": trade_type, "symbol": symbol,
+                    "direction": direction, "price": result.get("fill_price", price),
+                    "sl": sl, "tp": tp, "risk_pct": eff_risk_pct, "reason": reason, "status": "filled",
+                })
+                fill_px = float(result.get("fill_price", price) or price)
+                try:
+                    from core.database_manager import db as _tca_db
+                    _tca_db.record_tca(
+                        symbol=symbol,
+                        direction=direction,
+                        expected_price=float(price),
+                        fill_price=fill_px,
+                        side="entry",
+                        strategy_id=f"news_{trade_type}",
+                        risk_dist=float(atr_sl_pips),
+                        exchange="mt5",
+                    )
+                except Exception:
+                    pass
                 try:
                     import uuid
                     from core.position_tracker import positions
@@ -529,7 +662,20 @@ class NewsTrader:
             logger.error(f"[NewsTrader] Execute error: {e}")
 
     def _place_straddle_orders(self, straddle: dict):
-        """Place risk-gated buy limit and sell limit orders for a straddle."""
+        """Place risk-gated BUY STOP + SELL STOP breakout orders for a straddle (or record in paper mode)."""
+        mode = self._get_mode()
+        if mode == "off":
+            return
+        if mode == "paper":
+            straddle["mode"] = "paper"
+            self._record_signal({
+                "mode": "paper", "trade_type": "straddle", "symbol": straddle["symbol"],
+                "direction": "buy_stop+sell_stop", "price": straddle["price"],
+                "reason": straddle["event"], "status": "simulated",
+            })
+            logger.info(f"[NewsTrader] [PAPER] Straddle simulated for {straddle['symbol']}: BUY_STOP@{straddle['buy_entry']} SELL_STOP@{straddle['sell_entry']}")
+            return
+        straddle["mode"] = "live"
         try:
             from brokers.mt5_agent import get_mt5
             from risk.portfolio_risk_engine import get_portfolio_risk
@@ -541,12 +687,31 @@ class NewsTrader:
             if not pr_ok:
                 logger.info(f"[NewsTrader] Straddle portfolio gate blocked {straddle['symbol']}: {pr_reason}")
                 return
+            pr_sell_ok, pr_sell_reason = get_portfolio_risk().can_add_position(straddle["symbol"], 1.0, "sell")
+            if not pr_sell_ok:
+                logger.info(f"[NewsTrader] Straddle sell-leg portfolio gate blocked {straddle['symbol']}: {pr_sell_reason}")
+                return
 
             agent = get_mt5()
             if not agent.ensure_connected():
                 return
 
             mt5_sym = agent._map_symbol(straddle["symbol"])
+            sinfo = mt5.symbol_info(mt5_sym)
+            tick = mt5.symbol_info_tick(mt5_sym)
+            if not tick or not sinfo:
+                return
+            min_stop_dist = max(float(getattr(sinfo, "trade_stops_level", 0) or 0) * float(getattr(sinfo, "point", 0.0001) or 0.0001), straddle["pip_dist"])
+            buy_entry = round(float(tick.ask) + min_stop_dist, int(getattr(sinfo, "digits", 5) or 5))
+            sell_entry = round(float(tick.bid) - min_stop_dist, int(getattr(sinfo, "digits", 5) or 5))
+            sl_d = min_stop_dist * 2.0
+            tp_d = min_stop_dist * 3.0
+            digits = int(getattr(sinfo, "digits", 5) or 5)
+            buy_sl = round(buy_entry - sl_d, digits)
+            buy_tp = round(buy_entry + tp_d, digits)
+            sell_sl = round(sell_entry + sl_d, digits)
+            sell_tp = round(sell_entry - tp_d, digits)
+
             account = agent.get_account_info()
             equity  = float(account["equity"]) if account else float(ACCOUNT_SIZE)
 
@@ -562,19 +727,21 @@ class NewsTrader:
                 crave_symbol=straddle["symbol"],
                 equity=equity,
                 risk_pct=eff_risk_pct,
-                entry=straddle["buy_entry"],
-                sl=straddle["buy_sl"],
+                entry=buy_entry,
+                sl=buy_sl,
             )
+            if lot <= 0:
+                return
 
-            # BUY LIMIT
-            mt5.order_send({
+            # BUY STOP above Ask (breakout upward)
+            r_buy = mt5.order_send({
                 "action":    mt5.TRADE_ACTION_PENDING,
                 "symbol":    mt5_sym,
                 "volume":    lot,
-                "type":      mt5.ORDER_TYPE_BUY_LIMIT,
-                "price":     straddle["buy_entry"],
-                "sl":        straddle["buy_sl"],
-                "tp":        straddle["buy_tp"],
+                "type":      mt5.ORDER_TYPE_BUY_STOP,
+                "price":     buy_entry,
+                "sl":        buy_sl,
+                "tp":        buy_tp,
                 "deviation": 20,
                 "magic":     654321,
                 "comment":   "CRAVE STRADDLE BUY",
@@ -582,23 +749,32 @@ class NewsTrader:
                 "type_filling": mt5.ORDER_FILLING_IOC,
             })
 
-            # SELL LIMIT
-            mt5.order_send({
+            # SELL STOP below Bid (breakout downward)
+            r_sell = mt5.order_send({
                 "action":    mt5.TRADE_ACTION_PENDING,
                 "symbol":    mt5_sym,
                 "volume":    lot,
-                "type":      mt5.ORDER_TYPE_SELL_LIMIT,
-                "price":     straddle["sell_entry"],
-                "sl":        straddle["sell_sl"],
-                "tp":        straddle["sell_tp"],
+                "type":      mt5.ORDER_TYPE_SELL_STOP,
+                "price":     sell_entry,
+                "sl":        sell_sl,
+                "tp":        sell_tp,
                 "deviation": 20,
                 "magic":     654321,
                 "comment":   "CRAVE STRADDLE SELL",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             })
+            if r_buy and getattr(r_buy, "order", 0):
+                straddle["buy_ticket"] = int(r_buy.order)
+            if r_sell and getattr(r_sell, "order", 0):
+                straddle["sell_ticket"] = int(r_sell.order)
 
-            logger.info(f"[NewsTrader] Straddle orders placed for {straddle['symbol']}")
+            self._record_signal({
+                "mode": "live", "trade_type": "straddle", "symbol": straddle["symbol"],
+                "direction": "buy_stop+sell_stop", "price": straddle["price"],
+                "reason": straddle["event"], "status": "placed",
+            })
+            logger.info(f"[NewsTrader] Breakout straddle orders placed for {straddle['symbol']}: BUY_STOP@{buy_entry} SELL_STOP@{sell_entry}")
 
         except Exception as e:
             logger.error(f"[NewsTrader] Straddle order placement failed: {e}")

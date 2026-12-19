@@ -61,7 +61,8 @@ class PortfolioRiskEngine:
 
     def can_add_position(self, symbol: str,
                           risk_pct: float,
-                          direction: str) -> tuple:
+                          direction: str,
+                          strategy_id: Optional[str] = None) -> tuple:
         """
         Master pre-trade check. Returns (allowed: bool, reason: str).
         Call this from trading_loop BEFORE risk_agent.validate_trade_signal().
@@ -106,7 +107,7 @@ class PortfolioRiskEngine:
 
         # ── 4. Correlation guard ───────────────────────────────────────────
         corr_ok, corr_reason = self._check_correlation(
-            symbol, risk_pct, direction
+            symbol, risk_pct, direction, strategy_id=strategy_id
         )
         if not corr_ok:
             return False, corr_reason
@@ -248,7 +249,15 @@ class PortfolioRiskEngine:
             pass
         return None
 
-    def get_size_adjustment(self, symbol: str, direction: str) -> tuple[float, str]:
+    @staticmethod
+    def _is_distinct_same_symbol_strategy(pos: dict, symbol: str, strategy_id: Optional[str]) -> bool:
+        """True when an open position on the same symbol belongs to a different strategy_id."""
+        if not strategy_id or pos.get("symbol") != symbol:
+            return False
+        pos_sid = pos.get("strategy_id")
+        return bool(pos_sid and pos_sid != strategy_id)
+
+    def get_size_adjustment(self, symbol: str, direction: str, strategy_id: Optional[str] = None) -> tuple[float, str]:
         """Return (size_multiplier, reason) based on empirical correlation with open positions."""
         from core.position_tracker import positions
         open_pos = positions.get_all()
@@ -264,6 +273,12 @@ class PortfolioRiskEngine:
         for pos in open_pos:
             psym = pos["symbol"]
             p_sign = 1.0 if pos.get("direction") in ("buy", "long") else -1.0
+            if self._is_distinct_same_symbol_strategy(pos, symbol, strategy_id):
+                # Orthogonal strategies on the same symbol scale down on same-direction overlap instead of blocking
+                if dir_sign * p_sign > 0 and worst_mult > 0.7:
+                    worst_mult = 0.7
+                    reason = f"Same-symbol multi-strategy overlap ({pos.get('strategy_id')}, 0.7x size)"
+                continue
             corr = self._empirical_corr(symbol, psym)
             if corr is None:
                 continue
@@ -277,7 +292,8 @@ class PortfolioRiskEngine:
 
     def _check_correlation(self, symbol: str,
                             risk_pct: float,
-                            direction: str) -> tuple:
+                            direction: str,
+                            strategy_id: Optional[str] = None) -> tuple:
         """
         Enforce max correlated exposure using BOTH empirical rolling 1H return
         correlation (blocking effective correlation > 0.85) AND static currency/
@@ -316,6 +332,13 @@ class PortfolioRiskEngine:
             pos_sign = 1.0 if pos_dir == "long" else -1.0
             pos_asset = get_asset_class(psym)
             pos_group = CORR_GROUPS.get((pos_asset, pos_dir), set())
+
+            if self._is_distinct_same_symbol_strategy(pos, symbol, strategy_id):
+                # Distinct strategies on the same symbol share the directional exposure budget (max_corr_pct)
+                # rather than being hard-blocked by asset self-correlation == 1.0.
+                if dir_sign * pos_sign > 0:
+                    total_corr += pos.get("risk_pct", 1.0)
+                continue
 
             emp_c = self._empirical_corr(symbol, psym)
             if emp_c is not None:

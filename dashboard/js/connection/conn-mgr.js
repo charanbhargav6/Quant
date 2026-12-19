@@ -217,6 +217,16 @@ const ConnMgr = (() => {
       try { emit('broker_status', JSON.parse(e.data)); } catch (_) {}
     });
 
+    _es.addEventListener('optimizer_event', e => {
+      _lastHeartbeat = Date.now();
+      try { emit('optimizer_event', JSON.parse(e.data)); } catch (_) {}
+    });
+
+    _es.addEventListener('feature_toggles', e => {
+      _lastHeartbeat = Date.now();
+      try { emit('feature_toggles', JSON.parse(e.data)); } catch (_) {}
+    });
+
     // Native EventSource error (connection dropped)
     _es.onerror = () => {
       // Debounce: ignore transient errors; only reconnect after 2 errors in 10s

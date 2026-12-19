@@ -78,25 +78,111 @@ def _diagnostics(ctx, res, m):
     out["gross_expectancy_r"] = m["expectancy_gross_r"]; out["avg_cost_r"] = m["avg_cost_r"]
     return out
 
+def _patch_custom_params_source(code: str, params: dict) -> str:
+    """Update ParamSpec defaults in a cloned custom strategy .py file."""
+    import re as _re
+    out = code
+    for pname, pval in (params or {}).items():
+        pat_pos = _re.compile(rf'(ParamSpec\(\s*["\']{_re.escape(str(pname))}["\']\s*,\s*)([-+]?\d*\.?\d+)')
+        out_new = pat_pos.sub(lambda m: f"{m.group(1)}{pval}", out, count=1)
+        if out_new == out:
+            pat_kw = _re.compile(
+                rf'(ParamSpec\(\s*(?:name\s*=\s*)?["\']{_re.escape(str(pname))}["\']\s*,[^)]*?default\s*=\s*)([-+]?\d*\.?\d+)'
+            )
+            out_new = pat_kw.sub(lambda m: f"{m.group(1)}{pval}", out, count=1)
+        out = out_new
+    return out
+
+
 def _child_candidate(job, strat, info, suggestions, council_resp):
     """Create an UNAPPROVED child candidate from validated council suggestions. Never runs automatically."""
     params, applied = dict(strat.params), []
     specs = {p.name: p for p in strat.PARAMS}
     for s in suggestions:
-        sp = specs.get(s["param"])
-        try: v = float(s["value"])
-        except Exception: continue
-        if sp is None: continue
-        v = min(sp.hi, max(sp.lo, v)); v = int(round(v)) if sp.kind == "int" else v
-        params[sp.name] = v; applied.append({**s, "value": v})
-    if not applied or not S.COUNCIL_CREATE_CHILD: return None
+        pname = str(s.get("param") or "").strip()
+        if pname not in specs:
+            low_p = pname.lower()
+            if low_p in ("risk_reward_ratio", "rr_ratio", "reward_risk_ratio", "tp_rr", "target_rr"):
+                pname = next((cand for cand in ("rr", "rr_target") if cand in specs), pname)
+        sp = specs.get(pname)
+        try:
+            v = float(s["value"])
+        except Exception:
+            continue
+        if sp is None:
+            continue
+        v = min(sp.hi, max(sp.lo, v))
+        v = int(round(v)) if sp.kind == "int" else round(float(v), 6)
+        params[sp.name] = v
+        applied.append({**s, "param": sp.name, "value": v})
+    if not applied or not S.COUNCIL_CREATE_CHILD:
+        return None
+
+    parent_ref = str(job.get("strategy_ref") or getattr(strat, "adapter_key", strat.key) or "")
+    parent_sdef = None
+    try:
+        from core.strategy_registry import get_strategy, list_strategies
+        parent_cid = parent_ref.split(":", 1)[1] if parent_ref.startswith("custom:") else parent_ref
+        parent_sdef = get_strategy(parent_cid) or get_strategy(parent_ref)
+        if not parent_sdef:
+            for item in list_strategies():
+                if item.get("adapter") == parent_ref or item.get("id") == parent_cid:
+                    parent_sdef = item
+                    break
+    except Exception:
+        parent_sdef = None
+
     cid = "strat_" + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S") + "_c"
-    entry = {"id": cid, "name": f"{info['name']} (council v{store.lineage_count(job['lineage_id']) + 1})",
-             "status": "council_suggested", "adapter": getattr(strat, "adapter_key", strat.key), "params": params,
-             "instruments": [job["symbol"]], "parent_id": job["strategy_ref"], "lineage_id": job["lineage_id"],
-             "suggested_changes": applied, "source_job": job["id"], "created_at": store.now(),
-             "enabled": True, "live_ready": False, "source": "council",
-             "note": "Advisory council suggestion. NOT approved. Must pass the full pipeline on data it has not seen."}
+    eff_adapter = str((parent_sdef or {}).get("adapter") or parent_ref or getattr(strat, "adapter_key", strat.key))
+    if eff_adapter.startswith("adapter:"):
+        eff_adapter = eff_adapter.split(":", 1)[1]
+
+    child_py_file = None
+    if eff_adapter.startswith("custom:"):
+        parent_cid = eff_adapter.split(":", 1)[1]
+        custom_dir = Path(__file__).resolve().parent.parent / "strategies_custom"
+        src_path = Path((parent_sdef or {}).get("py_file") or (custom_dir / f"{parent_cid}.py"))
+        if src_path.exists():
+            try:
+                from .code_validator import validate_strategy_code
+                cloned_code = _patch_custom_params_source(src_path.read_text(encoding="utf-8"), params)
+                vr = validate_strategy_code(cloned_code)
+                if vr.ok:
+                    custom_dir.mkdir(parents=True, exist_ok=True)
+                    dest_path = custom_dir / f"{cid}.py"
+                    dest_path.write_text(cloned_code, encoding="utf-8")
+                    eff_adapter = f"custom:{cid}"
+                    child_py_file = str(dest_path)
+            except Exception as exc:
+                log.warning("Could not clone custom strategy file for child %s: %s", cid, exc)
+
+    entry = {
+        "id": cid,
+        "name": f"{info['name']} (council v{store.lineage_count(job['lineage_id']) + 1})",
+        "status": "council_suggested",
+        "adapter": eff_adapter,
+        "params": params,
+        "instruments": [job["symbol"]],
+        "timeframe": (parent_sdef or {}).get("timeframe") or getattr(strat, "TIMEFRAME", None) or "15m",
+        "market": (parent_sdef or {}).get("market") or getattr(strat, "MARKET", "auto"),
+        "risk_per_trade": (parent_sdef or {}).get("risk_per_trade", getattr(strat, "RISK_PER_TRADE", None)),
+        "max_positions": (parent_sdef or {}).get("max_positions", getattr(strat, "MAX_POSITIONS", 1)),
+        "gate_policy": (parent_sdef or {}).get("gate_policy") or getattr(strat, "GATE_POLICY", "legacy"),
+        "execution_rules": dict((parent_sdef or {}).get("execution_rules") or getattr(strat, "EXECUTION_RULES", {}) or {}),
+        "partial_stages": (parent_sdef or {}).get("partial_stages") if (parent_sdef or {}).get("partial_stages") is not None else getattr(strat, "PARTIAL_STAGES", None),
+        "class_name": (parent_sdef or {}).get("class_name") or type(strat).__name__,
+        "parent_id": job["strategy_ref"],
+        "lineage_id": job["lineage_id"],
+        "suggested_changes": applied,
+        "source_job": job["id"],
+        "created_at": store.now(),
+        "enabled": True,
+        "live_ready": False,
+        "source": "council",
+        "note": "Advisory council suggestion. NOT approved. Must pass the full pipeline on data it has not seen.",
+    }
+    if child_py_file:
+        entry["py_file"] = child_py_file
     try:
         from core.strategy_registry import add_strategy
         add_strategy(entry)
@@ -118,6 +204,14 @@ def _resolve_friction(symbol: str, opts: dict, has_contract_size: bool) -> dict:
     slip = opts.get("slippage_frac")
     if slip is None and prof is not None:
         slip = prof["slippage_frac"]
+    if opts.get("tca_calibrate") and opts.get("slippage_frac") is None:
+        try:
+            from core.database_manager import db as _tca_db
+            cal = _tca_db.get_calibrated_slippage_frac(symbol, default_frac=float(slip or 0.25))
+            if cal.get("calibrated"):
+                slip = cal["slippage_frac"]
+        except Exception:
+            pass
     sw_l = opts.get("swap_long_r_day")
     if sw_l is None and prof is not None:
         sw_l = prof["swap_long_r_day"]
@@ -158,22 +252,24 @@ def _load_symbol_data(symbol: str, days: int, opts: dict, data_path: str, bar_mi
     return bars, q, meta, dsum
 
 
-def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, symbols: list[str], cancel):
-    """Execute multi-asset PortfolioBacktest across `symbols` through the 5-phase job lifecycle."""
+def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, symbols: list[str], cancel, strategy_refs: list[str] = None):
+    """Execute multi-asset / multi-strategy PortfolioBacktest through the 5-phase job lifecycle."""
     from datetime import date as _date
+    import pandas as _pd
     from .portfolio import PortfolioBacktest
 
     jid = job["id"]
+    srefs = [str(x).strip() for x in (strategy_refs or [job["strategy_ref"]]) if str(x).strip()]
+    multi_strat = len(srefs) >= 2
     _deposit = float(opts.get("deposit", 10000))
     _leverage = int(opts.get("leverage", 100))
     _sizing_mode = str(opts.get("sizing_mode") or "additive_r")
-    _max_open = int(opts.get("max_total_open") or 5)
-    _max_heat = float(opts.get("max_portfolio_heat_r") or 4.0)
+    _max_open = int(opts.get("max_total_open") or max(5, len(srefs) * 2))
+    _max_heat = float(opts.get("max_portfolio_heat_r") or max(4.0, float(_max_open)))
     _max_corr = float(opts.get("max_corr") or 0.85)
     _d1_mode = opts.get("d1_mode") or S.D1_ROLLOVER_MODE
     _contract_override = opts.get("contract_size")
-    tf_label = opts.get("timeframe", "15m")
-    bar_minutes = S.BAR_MINUTES_MAP.get(tf_label, S.BAR_MINUTES)
+    _tf_opt = str(opts.get("timeframe") or "").strip().lower()
     days = int(job["days"])
     _start_date = _date.fromisoformat(str(opts["start_date"])) if opts.get("start_date") else None
     _end_date = _date.fromisoformat(str(opts["end_date"])) if opts.get("end_date") else None
@@ -181,25 +277,50 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
         days = (_end_date - _start_date).days
     data_paths = opts.get("data_paths") or {}
 
-    st.phase_start("data", f"loading {len(symbols)} symbols for portfolio backtest")
-    contexts, qual_map, bars_map = {}, {}, {}
-    for idx, sym in enumerate(symbols):
+    explicit_sym = str(job.get("symbol") or "").strip()
+    legs = []
+    for sref in srefs:
+        s0, i0 = resolve(sref, symbols[0] if symbols else (None if explicit_sym in ("", "AUTO") else explicit_sym))
+        if symbols:
+            leg_syms = list(symbols)
+        elif explicit_sym and explicit_sym != "AUTO":
+            leg_syms = [explicit_sym]
+        else:
+            leg_syms = list(getattr(s0, "INSTRUMENTS", None) or [i0.get("symbol") or "EURUSD=X"])
+        for sym in leg_syms:
+            legs.append((sref, sym))
+
+    st.phase_start("data", f"loading {len(legs)} portfolio legs ({len(srefs)} strategies)")
+    contexts, qual_map, bars_map, leg_info_map = {}, {}, {}, {}
+    primary_tf_label = None
+    primary_bar_minutes = S.BAR_MINUTES
+    for idx, (sref, sym) in enumerate(legs):
         cancel()
-        st.phase_progress("data", idx / max(1, len(symbols)) * 0.85, f"loading {sym}")
+        sym_strat, sym_info = resolve(sref, sym)
+        st.phase_progress("data", idx / max(1, len(legs)) * 0.85, f"loading {sym_info['name']} · {sym}")
+        decl_tf = str(getattr(sym_strat, "TIMEFRAME", None) or sym_info.get("timeframe") or "15m").strip().lower()
+        tf_label = (decl_tf if (_tf_opt in ("", "auto")) else _tf_opt)
+        if tf_label not in S.BAR_MINUTES_MAP:
+            tf_label = decl_tf if decl_tf in S.BAR_MINUTES_MAP else "15m"
+        bar_minutes = S.BAR_MINUTES_MAP[tf_label]
+        if primary_tf_label is None:
+            primary_tf_label = tf_label
+            primary_bar_minutes = bar_minutes
+
         dp = data_paths.get(sym) if isinstance(data_paths, dict) else None
         bars, q, meta, dsum = _load_symbol_data(
             sym, days, opts, dp, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel
         )
-        qual_map[sym] = q
+        leg_key = f"{sref}::{sym}" if multi_strat else sym
+        qual_map[leg_key] = q
         if not q.get("ok"):
             st.phase_done("data", "fail", metrics={"quality": qual_map},
-                          checks=[{"name": f"{sym} coverage", "value": q.get("coverage"), "op": ">=", "threshold": S.MIN_COVERAGE, "ok": False}])
+                          checks=[{"name": f"{sym} ({tf_label}) coverage", "value": q.get("coverage"), "op": ">=", "threshold": S.MIN_COVERAGE, "ok": False}])
             for p in PHASES[1:]: st.phase_done(p, "skipped")
-            st.finish("failed", "NO_DATA", f"Insufficient data for {sym} in portfolio basket", error="insufficient data")
+            st.finish("failed", "NO_DATA", f"Insufficient data for {sym} ({tf_label}) in portfolio backtest", error="insufficient data")
             return
         eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
         fric = _resolve_friction(sym, opts, eff_csize is not None and float(eff_csize) > 0)
-        sym_strat, _ = resolve(job["strategy_ref"], sym)
         ctx = BacktestContext(
             bars, sym, sym_strat, contract_size=eff_csize,
             deposit=_deposit, leverage=_leverage,
@@ -213,21 +334,28 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
         cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=6, bar_minutes=bar_minutes)
         if not cz["ok"]:
-            st.phase_done("data", "fail", metrics={"quality": qual_map, "causality": {sym: cz}})
+            st.phase_done("data", "fail", metrics={"quality": qual_map, "causality": {leg_key: cz}})
             for p in PHASES[1:]: st.phase_done(p, "skipped")
-            st.finish("failed", "LOOKAHEAD_DETECTED", f"Look-ahead detected on {sym}", error=json.dumps(cz["details"]))
+            st.finish("failed", "LOOKAHEAD_DETECTED", f"Look-ahead detected in {sym_info['name']} on {sym}", error=json.dumps(cz["details"]))
             return
-        contexts[sym] = ctx
-        bars_map[sym] = bars
+        contexts[leg_key] = ctx
+        bars_map[leg_key] = bars
+        leg_info_map[leg_key] = {"strategy_ref": sref, "strategy_name": sym_info["name"], "symbol": sym, "timeframe": tf_label}
 
-    st.phase_done("data", "pass", metrics={"symbols": symbols, "quality": qual_map},
-                  checks=[{"name": "portfolio symbols ready", "value": len(contexts), "op": ">=", "threshold": 2, "ok": True}])
+    tf_label = primary_tf_label or "15m"
+    bar_minutes = primary_bar_minutes
+    leg_keys = list(contexts.keys())
+    primary_leg = leg_keys[0]
+    primary_sym = leg_info_map[primary_leg]["symbol"]
 
-    cancel(); st.phase_start("backtest", f"PortfolioBacktest across {', '.join(symbols)}")
+    st.phase_done("data", "pass", metrics={"legs": leg_keys, "symbols": sorted(set(v["symbol"] for v in leg_info_map.values())), "quality": qual_map},
+                  checks=[{"name": "portfolio legs ready", "value": len(contexts), "op": ">=", "threshold": 2, "ok": True}])
+
+    cancel(); st.phase_start("backtest", f"PortfolioBacktest across {len(contexts)} legs")
     pf = PortfolioBacktest(
         contexts, deposit=_deposit, leverage=_leverage,
         max_total_open=_max_open, max_portfolio_heat_r=_max_heat,
-        max_corr=_max_corr, sizing_mode=_sizing_mode,
+        max_corr=_max_corr, sizing_mode=_sizing_mode, corr_mode="auto",
     )
     pf_res = pf.run()
     m = pf_res["metrics"]
@@ -238,13 +366,47 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
     m["ending_balance_usd"] = m.get("ending_equity", round(_deposit + m["net_profit_usd"], 2))
 
-    primary_sym = symbols[0]
-    _data_hash = store._hash_obj({sym: ds.compute_dataset_hash(b) for sym, b in bars_map.items()})
+    # Build per-strategy metrics, correlation matrix, and diversification benefit
+    by_strategy = {}
+    daily_by_leg = {}
+    single_leg_dds, single_leg_sh = [], []
+    for lkey, lctx in contexts.items():
+        linfo = leg_info_map[lkey]
+        s_res = lctx.run()
+        sm = summarize(s_res["trades"], ctx=lctx)
+        single_leg_dds.append(float(sm.get("max_dd_pct") or 0.0))
+        single_leg_sh.append(float(sm.get("sharpe") or 0.0))
+        by_strategy[lkey] = {**linfo, **{k: sm.get(k) for k in ("trades", "win_rate", "profit_factor", "expectancy_r", "max_dd_pct", "sharpe", "return_pct")}}
+        dmap = {}
+        for tr in s_res["trades"]:
+            d_ord = int(int(tr["x"]) // 86_400_000_000_000)
+            dmap[d_ord] = dmap.get(d_ord, 0.0) + float(tr["r"])
+        daily_by_leg[lkey] = _pd.Series(dmap, dtype=float)
+    corr_matrix = {}
+    if len(contexts) >= 2:
+        df_c = _pd.DataFrame(daily_by_leg).sort_index().fillna(0.0)
+        if len(df_c) >= 5:
+            cm = df_c.corr().fillna(0.0)
+            corr_matrix = {k1: {k2: round(float(cm.loc[k1, k2]), 3) for k2 in cm.columns} for k1 in cm.columns}
+    worst_dd = max(single_leg_dds) if single_leg_dds else 0.0
+    best_sh = max(single_leg_sh) if single_leg_sh else 0.0
+    diversification = {
+        "combined_max_dd_pct": round(float(m.get("max_dd_pct") or 0.0), 2),
+        "worst_single_max_dd_pct": round(worst_dd, 2),
+        "dd_reduction_pct": round(worst_dd - float(m.get("max_dd_pct") or 0.0), 2),
+        "combined_sharpe": round(float(m.get("sharpe") or 0.0), 2),
+        "best_single_sharpe": round(best_sh, 2),
+        "sharpe_uplift": round(float(m.get("sharpe") or 0.0) - best_sh, 2),
+    }
+    m["by_strategy"] = by_strategy
+    m["diversification"] = diversification
+
+    _data_hash = store._hash_obj({k: ds.compute_dataset_hash(b) for k, b in bars_map.items()})
     _code_hash = _compute_code_hash(strat)
     provenance = {
-        "job_id": jid, "strategy_ref": job["strategy_ref"], "strategy_name": info["name"],
-        "lineage_id": job["lineage_id"], "symbols": symbols, "symbol": job["symbol"],
-        "timeframe": tf_label, "bar_minutes": bar_minutes, "code_hash": _code_hash,
+        "job_id": jid, "strategy_ref": job["strategy_ref"], "strategy_refs": srefs, "strategy_name": info["name"],
+        "lineage_id": job["lineage_id"], "legs": leg_keys, "symbols": sorted(set(v["symbol"] for v in leg_info_map.values())),
+        "symbol": job["symbol"], "timeframe": tf_label, "bar_minutes": bar_minutes, "code_hash": _code_hash,
         "data_hash": _data_hash, "settings": _settings_snapshot(),
         "live_parity": False, "backtest_only": True, "deployable": False,
         "unsupported_live_features": ["portfolio_simulation"],
@@ -260,12 +422,14 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     positive = (not low) and all(c["ok"] for c in checks)
     bt_status = "inconclusive" if low else ("pass" if positive else "fail")
     st.phase_done("backtest", bt_status, checks=checks, metrics=m,
-                  detail={"skipped_portfolio": pf_res["skipped_portfolio"], "by_symbol": pf_res["by_symbol"]})
+                  detail={"skipped_portfolio": pf_res["skipped_portfolio"], "by_symbol": pf_res["by_symbol"],
+                          "by_strategy": by_strategy, "correlation_matrix": corr_matrix, "diversification": diversification})
     summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r",
                                  "expectancy_gross_r", "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
                                  "live_parity", "backtest_only", "unsupported_live_features") if k in m}
     summary["deployable"] = False
-    summary["symbols"] = symbols
+    summary["symbols"] = sorted(set(v["symbol"] for v in leg_info_map.values()))
+    summary["strategy_refs"] = srefs
     if low:
         for p in PHASES[2:]: st.phase_done(p, "skipped")
         st.finish("inconclusive", "INCONCLUSIVE_LOW_SAMPLE", f"Only {m['trades']} portfolio trades (< {S.MIN_TRADES}).", summary)
@@ -279,12 +443,12 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     mc = P.run_monte_carlo(pf_res["trades"], lambda f, msg="": st.phase_progress("monte_carlo", f, msg), cancel)
     st.phase_done("monte_carlo", mc["status"].lower(), checks=mc["checks"], metrics=mc.get("metrics", {}), reason=mc.get("reason"))
 
-    p_ctx = contexts[primary_sym]
-    cancel(); st.phase_start("wfo", f"walk-forward on primary symbol ({primary_sym})")
+    p_ctx = contexts[primary_leg]
+    cancel(); st.phase_start("wfo", f"walk-forward on primary leg ({primary_leg})")
     wf = P.run_wfo(p_ctx, lambda f, msg="": st.phase_progress("wfo", f, msg), cancel)
     st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"))
 
-    cancel(); st.phase_start("sensitivity", f"parameter sensitivity on primary symbol ({primary_sym})")
+    cancel(); st.phase_start("sensitivity", f"parameter sensitivity on primary leg ({primary_leg})")
     se = P.run_sensitivity(p_ctx, lambda f, msg="": st.phase_progress("sensitivity", f, msg), cancel)
     st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"], metrics=se.get("metrics", {}), reason=se.get("reason"))
 
@@ -323,14 +487,19 @@ def run_job(jid):
         symbols = opts.get("symbols") or []
         if isinstance(symbols, str):
             symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+        strategy_refs = opts.get("strategy_refs") or []
+        if isinstance(strategy_refs, str):
+            strategy_refs = [s.strip() for s in strategy_refs.split(",") if s.strip()]
         primary_sym = symbols[0] if symbols else job["symbol"]
-        strat, info = resolve(job["strategy_ref"], primary_sym)
+        strat, info = resolve(job["strategy_ref"], None if primary_sym == "AUTO" else primary_sym)
+        if len(strategy_refs) >= 2:
+            info = dict(info, name=job.get("strategy_name") or info["name"])
         symbol, days = primary_sym, int(job["days"])
         eff_lineage = job["lineage_id"] if (job.get("lineage_id") and job["lineage_id"] != job["strategy_ref"]) else info.get("lineage_id", jid)
         st.snap["strategy_name"] = info["name"]; store.update_job(jid, strategy_name=info["name"], lineage_id=eff_lineage)
         job["strategy_name"] = info["name"]; job["lineage_id"] = eff_lineage
-        if len(symbols) >= 2:
-            _run_portfolio_job(st, job, strat, info, opts, symbols, cancel)
+        if len(symbols) >= 2 or len(strategy_refs) >= 2:
+            _run_portfolio_job(st, job, strat, info, opts, symbols, cancel, strategy_refs=strategy_refs or [job["strategy_ref"]])
             return
 
         # Date range: explicit start/end overrides days rolling window
@@ -345,8 +514,12 @@ def run_job(jid):
         if _start_date and _end_date:
             days = (_end_date - _start_date).days
 
-        # Timeframe: map label → bar_minutes
-        tf_label = opts.get("timeframe", "15m")
+        # Timeframe: map label → bar_minutes (default to strategy's declared TIMEFRAME when omitted)
+        decl_tf = str(getattr(strat, "TIMEFRAME", None) or "").strip().lower() or None
+        tf_label = str(opts.get("timeframe") or decl_tf or "15m").strip().lower()
+        tf_mismatch = bool(decl_tf and tf_label != decl_tf)
+        if tf_mismatch:
+            st.log(f"Timeframe mismatch: job runs '{tf_label}' while strategy declares TIMEFRAME='{decl_tf}'", "warn")
         bar_minutes = S.BAR_MINUTES_MAP.get(tf_label, S.BAR_MINUTES)
 
         # ── Phase 0 · data ────────────────────────────────────────────────
@@ -482,6 +655,13 @@ def run_job(jid):
         m["unsupported_live_features"] = _unsupported_live
         m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
         m["ending_balance_usd"] = round(_deposit + m["net_profit_usd"], 2)
+        _med_sp = float(np.nanmedian(ctx.SP)) if len(ctx.SP) else 0.0
+        _med_atr = float(np.nanmedian(ctx.ATR)) if len(ctx.ATR) else 0.0
+        _atr_sp_ratio = round(_med_atr / _med_sp, 2) if _med_sp > 1e-12 else None
+        if _atr_sp_ratio is not None:
+            m["atr_spread_ratio"] = _atr_sp_ratio
+            if _atr_sp_ratio < 10.0:
+                st.log(f"High cost-drag warning: median ATR/Spread ratio is {_atr_sp_ratio:.1f} (< 10x) on {symbol} {tf_label}", "warn")
 
         # ── Provenance + persistent trades.json + cumulative trial registry ──
         _data_hash = _compute_data_hash(bars)
@@ -491,6 +671,8 @@ def run_job(jid):
         provenance = {
             "job_id": jid, "strategy_ref": job["strategy_ref"], "strategy_name": info["name"],
             "lineage_id": job["lineage_id"], "symbol": symbol, "timeframe": tf_label,
+            "declared_timeframe": decl_tf, "timeframe_mismatch": tf_mismatch,
+            "atr_spread_ratio": _atr_sp_ratio,
             "bar_minutes": bar_minutes, "code_hash": _code_hash, "data_hash": _data_hash,
             "settings_hash": _settings_hash, "settings": _settings_snap,
             "friction_profile": _fric["profile"],
@@ -636,8 +818,13 @@ def run_job(jid):
             notify.send_telegram(notify.fmt_result(info["name"], symbol, m, "⚪ <b>Backtest inconclusive</b> (too few trades)")); return
         if not positive:
             for p in PHASES[2:]: st.phase_done(p, "skipped")
-            st.finish("negative", "NEGATIVE", "Net of real spread the strategy does not make money. Forwarded to the AI Council.", summary)
-            _negative_flow(st, job, info, strat, summary, diag, m); return
+            _council_on_fail = bool(opts.get("council_review")) if ("council_review" in opts) else True
+            st.finish("negative", "NEGATIVE", "Net of real spread the strategy does not make money." + (" Forwarded to the AI Council." if _council_on_fail else ""), summary)
+            if _council_on_fail:
+                _negative_flow(st, job, info, strat, summary, diag, m)
+            else:
+                notify.send_telegram(notify.fmt_result(info["name"], symbol, m, "📉 <b>Backtest NEGATIVE</b>"))
+            return
 
         # ── Phases 2-4 (use _is_ctx so final holdout stays untouched when holdout_isolate=True) ──
         notify_progress = lambda ph: (lambda f, msg="": st.phase_progress(ph, f, msg))
@@ -653,7 +840,11 @@ def run_job(jid):
                 is_sharpe=metrics.get("sharpe"), expectancy_r=metrics.get("expectancy_r"),
                 trades=metrics.get("trades", 0), sharpe=metrics.get("sharpe"),
             )
-        wf = P.run_wfo(_is_ctx, notify_progress("wfo"), cancel, trial_hook=_wfo_trial_cb)
+        wf = P.run_wfo(
+            _is_ctx, notify_progress("wfo"), cancel,
+            trial_hook=_wfo_trial_cb,
+            plateau_selection=bool(opts.get("wfo_plateau", False)),
+        )
         st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"), detail={"windows": wf.get("windows", [])})
         cancel(); st.phase_start("sensitivity", "nudging every parameter · plateau vs spike · regimes")
         se = P.run_sensitivity(_is_ctx, notify_progress("sensitivity"), cancel)
@@ -665,10 +856,23 @@ def run_job(jid):
             log.warning("Sensitivity heatmap failed: %s", _hex)
             heatmap = {"ok": False, "error": str(_hex)}
         _mt_audit = P.run_multiple_testing_audit(_is_ctx, res["trades"], lineage_trials=store.get_lineage_trials(job["lineage_id"]))
+        _price_path = None
+        if opts.get("price_path_mc", True):
+            try:
+                _pp_n = max(5, min(100, int(opts.get("price_path_n", 20))))
+                _price_path = P.run_price_path_mc(
+                    _is_ctx, n_paths=_pp_n, block_bars=20, seed=101,
+                    progress=notify_progress("sensitivity"), cancel=cancel, baseline_res=res,
+                )
+            except Exception as _ppx:
+                log.warning("Price-path MC failed: %s", _ppx)
+                _price_path = {"skipped": True, "reason": str(_ppx), "n_paths": 0}
+        _scorecard = P.compute_robustness_scorecard(m, mc, wf, se, _mt_audit, price_path_res=_price_path)
         st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"] + _mt_audit.get("checks", []),
-                      metrics={**se.get("metrics", {}), "dsr": _mt_audit["dsr"], "pbo": _mt_audit["pbo"]},
+                      metrics={**se.get("metrics", {}), "dsr": _mt_audit["dsr"], "pbo": _mt_audit["pbo"], "scorecard": _scorecard},
                       reason=se.get("reason"),
-                      detail={"params": se.get("params", []), "regimes": se.get("regimes", []), "heatmap": heatmap, "multiple_testing": _mt_audit})
+                      detail={"params": se.get("params", []), "regimes": se.get("regimes", []), "heatmap": heatmap,
+                              "multiple_testing": _mt_audit, "price_path": _price_path, "scorecard": _scorecard})
         stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
         if _mt_audit.get("status") == "FAIL":
             stat["multiple_testing"] = "FAIL"
@@ -689,16 +893,24 @@ def run_job(jid):
         elif failed: verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
         else: verdict, text = "INCONCLUSIVE", "Not enough data to judge: " + ", ".join(inc)
         summary.update(mc_p_neg=mc.get("metrics", {}).get("iid", {}).get("p_expectancy_le_0"),
-                       wfe=wf.get("metrics", {}).get("wfe"), sens_spikes=se.get("metrics", {}).get("class_counts", {}).get("SPIKE"),
+                       wfe=wf.get("metrics", {}).get("wfe"),
+                       wfo_param_stability=wf.get("metrics", {}).get("param_stability"),
+                       sens_spikes=se.get("metrics", {}).get("class_counts", {}).get("SPIKE"),
                        sens_coverage=se.get("metrics", {}).get("coverage"),
                        dsr=(_mt_audit.get("dsr") or {}).get("dsr"),
                        pbo=(_mt_audit.get("pbo") or {}).get("pbo"),
+                       robustness_score=_scorecard["total"],
+                       robustness_grade=_scorecard["grade"],
+                       perm_p_value=(mc.get("metrics", {}).get("permutation") or {}).get("p_value"),
+                       cost_breakeven_mult=(mc.get("metrics", {}).get("cost_stress_curve") or {}).get("breakeven_cost_multiple"),
+                       price_path_percentile=(_price_path or {}).get("real_percentile") if (_price_path and not _price_path.get("skipped")) else None,
                        holdout_tainted=bool(_holdout_audit and _holdout_audit.get("tainted")))
         st.finish("completed", verdict, text, summary)
         head = {"ROBUST": "✅ <b>Backtest ROBUST - all 4 phases passed</b>"}.get(verdict, "⚠️ <b>Backtest finished: " + notify.e(verdict) + "</b>")
         notify.send_telegram(notify.fmt_result(info["name"], symbol, m, head) + f"\nMC {mc['status']} · WFO {wf['status']} · Sens {se['status']}" +
                              ("\n<i>Sensitivity covered universal parameters only.</i>" if se.get("metrics", {}).get("coverage") == "universal_only" else ""))
-        if failed and S.COUNCIL_ON_PHASE_FAILURE:
+        _council_on_fail = bool(opts.get("council_review")) if ("council_review" in opts) else S.COUNCIL_ON_PHASE_FAILURE
+        if failed and _council_on_fail:
             pf = {k: [c for c in r["checks"] if not c["ok"]] for k, r in (("monte_carlo", mc), ("wfo", wf), ("sensitivity", se)) if k in failed}
             _council_flow(st, job, info, strat, summary, {**diag, "phase_failures": pf}, m)
     except Cancelled:
@@ -713,6 +925,12 @@ def run_job(jid):
         st.finish("failed", "ERROR", f"{type(ex).__name__}: {ex}", error=traceback.format_exc()[-1500:])
         notify.send_telegram(f"❌ <b>Backtest crashed</b>: {notify.e(type(ex).__name__)}: {notify.e(str(ex)[:200])}")
     finally:
+        if (not os.environ.get("PYTEST_CURRENT_TEST")) and st.snap.get("status") in ("completed", "negative", "inconclusive"):
+            try:
+                from dashboard.supabase_pusher import get_pusher
+                get_pusher().push_backtest_result(st.snap)
+            except Exception:
+                pass
         st.close()
 
 def _negative_flow(st, job, info, strat, summary, diag, m):

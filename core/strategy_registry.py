@@ -212,7 +212,7 @@ def delete_strategy(strategy_id: str) -> dict:
         remaining = [s for s in items if s.get("id") != sid]
         save_strategies(remaining)
 
-    # Clean up uploaded custom .py file if present (never delete shipped smoke file)
+    # Clean up uploaded custom .py file if present and no other strategy shares it
     deleted_file = None
     adapter = str(target.get("adapter") or "")
     cid = adapter.split(":", 1)[1] if adapter.startswith("custom:") else ""
@@ -222,10 +222,30 @@ def delete_strategy(strategy_id: str) -> dict:
     if target.get("py_file"):
         candidates_to_unlink.append(Path(target["py_file"]))
 
+    referenced_paths = set()
+    for other in remaining:
+        oad = str(other.get("adapter") or "")
+        if oad.startswith("custom:"):
+            ocid = oad.split(":", 1)[1]
+            try:
+                referenced_paths.add((CUSTOM_STRAT_DIR / f"{ocid}.py").resolve())
+            except Exception:
+                pass
+        if other.get("py_file"):
+            try:
+                referenced_paths.add(Path(other["py_file"]).resolve())
+            except Exception:
+                pass
+
     for p in candidates_to_unlink:
         try:
             rp = p.resolve()
-            if CUSTOM_STRAT_DIR.resolve() in rp.parents and rp.name != "ema_cross_smoke.py" and rp.exists():
+            if (
+                CUSTOM_STRAT_DIR.resolve() in rp.parents
+                and rp.name != "ema_cross_smoke.py"
+                and rp.exists()
+                and rp not in referenced_paths
+            ):
                 rp.unlink()
                 deleted_file = rp.name
                 break

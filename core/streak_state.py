@@ -90,6 +90,9 @@ class StreakStateTracker:
             # Manual overrides
             "manually_paused":          False,
             "pause_reason":             "",
+            # News blackout window
+            "news_blackout_until":      None,
+            "news_blackout_event":      "",
         }
 
     def _session_date(self) -> str:
@@ -238,6 +241,21 @@ class StreakStateTracker:
         if self._state["manually_paused"]:
             return False, f"Manually paused: {self._state.get('pause_reason', '')}"
 
+        # News blackout window (pre-event spike guard)
+        nb_until = self._state.get("news_blackout_until")
+        if nb_until:
+            try:
+                nb_dt = datetime.fromisoformat(nb_until)
+                if nb_dt.tzinfo is None:
+                    nb_dt = nb_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) < nb_dt:
+                    return False, f"News blackout ({self._state.get('news_blackout_event', 'high-impact')}) until {nb_until}"
+                self._state["news_blackout_until"] = None
+                self._state["news_blackout_event"] = ""
+                self._save()
+            except Exception:
+                pass
+
         # Circuit breaker
         if self._state["circuit_breaker_active"]:
             until = self._state.get("circuit_breaker_until", "unknown")
@@ -373,6 +391,14 @@ class StreakStateTracker:
         self._state["pause_reason"]    = ""
         self._save()
         logger.info("[Streak] Manually resumed.")
+
+    def set_news_blackout(self, event_name: str, duration_mins: int = 5):
+        """Pause new entries briefly around high-impact economic releases."""
+        until = datetime.now(timezone.utc) + timedelta(minutes=max(1, int(duration_mins)))
+        self._state["news_blackout_until"] = until.isoformat()
+        self._state["news_blackout_event"] = str(event_name or "High-impact news")
+        self._save()
+        logger.info(f"[Streak] News blackout active for {duration_mins}m: {event_name}")
 
     def get_status(self) -> dict:
         """Full status dict for /status Telegram command."""

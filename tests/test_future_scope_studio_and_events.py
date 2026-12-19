@@ -385,3 +385,184 @@ def test_converter_rejects_df_index_timestamps_and_resolve_keeps_registry_name(t
     finally:
         if py_file.exists():
             py_file.unlink()
+
+
+def test_converter_rejects_zero_signal_nan_strategy():
+    from intelligence.strategy_converter import verify_generated_strategy
+
+    zero_sig_code = """
+import numpy as np
+import pandas as pd
+from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
+
+class ZeroSignalBrokenStrat(Strategy):
+    key = "zero_sig_broken"
+    TIMEFRAME = "5m"
+    MARKET = "gold"
+    INSTRUMENTS = ("XAUUSD=X",)
+    GATE_POLICY = "agnostic"
+    EXECUTION_RULES = {"use_bias": False, "use_mtf": False, "use_legacy_gates": False}
+    PARAMS = (ParamSpec("period", 14, 5, 30, 1, "int"),)
+
+    def generate(self, df: pd.DataFrame) -> Signals:
+        out = Signals.empty(len(df))
+        # Broken RangeIndex vs DatetimeIndex reindex produces all NaNs -> 0 signals
+        df_dt = df.set_index(pd.to_datetime(df["time"], utc=True))
+        d15 = df_dt[["close"]].resample("15min").last().dropna()
+        broken = pd.Series(df["close"].to_numpy()).reindex(d15.index).to_numpy()
+        mask = np.isfinite(broken)
+        if np.any(mask):
+            out.direction[0] = 1
+        return out
+"""
+    ver = verify_generated_strategy(zero_sig_code, timeframe="5m")
+    assert ver["ok"] is False
+    assert "0 signals" in ver["error"]
+
+
+def test_new_strategy_council_payload_and_debate_no_truncation(monkeypatch):
+    from intelligence.council_v2.debate_engine import DebateEngine
+
+    long_code = _GOOD_CAUSAL_CODE + "\n" + ("# padding_comment_line_for_length_check\n" * 120) + "\n# TAIL_MARKER_PRESENT\n"
+    assert len(long_code) > 4500
+
+    with _stub_qs_deps(monkeypatch):
+        import quant_server as qs
+        payload = qs._build_new_strategy_council_payload({
+            "id": "custom_test1",
+            "name": "EHLR v2 Test",
+            "instruments": ["XAUUSD=X"],
+            "timeframe": "5m",
+            "market": "gold",
+            "risk_per_trade": 1.0,
+            "max_positions": 1,
+            "gate_policy": "agnostic",
+            "execution_rules": {"use_bias": False, "use_mtf": False, "use_legacy_gates": False},
+            "entry_conditions": "",
+            "exit_conditions": "",
+        }, code_snippet=long_code)
+
+    assert "TAIL_MARKER_PRESENT" in payload["code_excerpt"]
+    assert payload["risk_per_trade_pct"] == 1.0
+    assert "1.0%" in payload["risk_per_trade_note"]
+    assert "entry_conditions" not in payload
+    assert payload["strategy_schema"]["tunable_params"][0]["name"] == "fast"
+
+    captured_prompts = []
+
+    class _FakeAgent:
+        def _call(self, sys_p, user_p, max_tokens=700):
+            captured_prompts.append((sys_p, user_p, max_tokens))
+            return json.dumps({
+                "stance": "approve",
+                "recommendation": "proceed",
+                "confidence": 82,
+                "analysis": "Looks solid and causal.",
+                "summary": "Looks solid and causal.",
+                "key_points": ["Causal"],
+                "suggested_changes": [],
+            }), "mock"
+
+    eng = DebateEngine.__new__(DebateEngine)
+    eng._agents = {"QuantAnalyst": _FakeAgent(), "RiskManager": _FakeAgent(), "DevilsAdvocate": _FakeAgent()}
+    eng._director = _FakeAgent()
+    eng._last_result = None
+
+    res = eng.review_strategy(payload)
+    assert res["recommendation"] == "proceed"
+    assert len(captured_prompts) == 4
+    # Specialists receive full code beyond 4500 chars and CRAVE unit/causality grounding
+    assert any("TAIL_MARKER_PRESENT" in u and "PERCENTAGE" in u and mt == 1000 for _, u, mt in captured_prompts[:3])
+
+
+def test_converter_handles_unclosed_fence_and_keeps_source_on_syntax_repair():
+    from intelligence.strategy_converter import _extract_python_code, convert_strategy_to_crave
+
+    unclosed = "```python\nfrom backtesting.pipeline.strategies import Strategy\nclass X(Strategy):\n    pass"
+    extracted = _extract_python_code(unclosed)
+    assert not extracted.startswith("```")
+    assert extracted.startswith("from backtesting.pipeline.strategies")
+
+    repair_prompts = []
+
+    def fake_llm(sys_p, user_p):
+        repair_prompts.append(user_p)
+        if len(repair_prompts) == 1:
+            return "```python\nclass Broken(\n"
+        return _GOOD_CAUSAL_CODE
+
+    res = convert_strategy_to_crave(
+        "SOURCE_RULE_MARKER_XYZ: Buy on 5m XAUUSD",
+        name="Repair Test",
+        llm_fn=fake_llm,
+        max_repairs=1,
+    )
+    assert res["ok"] is True
+    assert res["repair_attempts"] == 1
+    assert "SOURCE_RULE_MARKER_XYZ" in repair_prompts[1]
+    assert "unclosed parentheses" in repair_prompts[1]
+
+
+def test_runner_child_candidate_clones_custom_adapter_and_delete_protects_shared_file(tmp_path, monkeypatch):
+    import core.strategy_registry as reg
+    from backtesting.pipeline import runner, strategies as strat_mod
+
+    parent_id = "custom_parenttmp1"
+    custom_dir = ROOT / "backtesting" / "strategies_custom"
+    parent_py = custom_dir / f"{parent_id}.py"
+    created_child_pys = []
+    try:
+        parent_py.write_text(_GOOD_CAUSAL_CODE, encoding="utf-8")
+        monkeypatch.setattr(reg, "STRATEGIES_FILE", tmp_path / "strategies.json")
+        monkeypatch.setattr(reg, "LEGACY_CANDIDATES_FILE", tmp_path / "cands.json")
+        monkeypatch.setattr(runner.S, "COUNCIL_CREATE_CHILD", True)
+
+        reg.add_strategy({
+            "id": parent_id,
+            "name": "Parent Custom Strat",
+            "adapter": f"custom:{parent_id}",
+            "instruments": ["XAUUSD=X"],
+            "timeframe": "5m",
+            "market": "gold",
+            "gate_policy": "agnostic",
+            "py_file": str(parent_py),
+        })
+        strat_obj, info = strat_mod.resolve(f"custom:{parent_id}", "XAUUSD=X")
+        job = {"id": "bt_test_1", "strategy_ref": f"custom:{parent_id}", "symbol": "XAUUSD=X", "lineage_id": parent_id}
+        cid = runner._child_candidate(job, strat_obj, info, [{"param": "fast", "value": 9, "rationale": "smooth"}], {})
+        assert cid is not None
+
+        child_entry = reg.get_strategy(cid)
+        assert child_entry is not None
+        assert child_entry["adapter"] == f"custom:{cid}"
+        assert child_entry["timeframe"] == "5m"
+        assert child_entry["params"]["fast"] == 9
+        child_py = custom_dir / f"{cid}.py"
+        assert child_py.exists()
+        created_child_pys.append(child_py)
+
+        # Resolved child carries tuned parameter and is backtestable
+        bt = {x["id"]: x for x in strat_mod.list_backtestable()}
+        assert bt[cid]["backtestable"] is True
+        assert bt[cid]["kind"] == "custom"
+        r_strat, _ = strat_mod.resolve(cid, "XAUUSD=X")
+        assert r_strat.params["fast"] == 9
+
+        # Shared-file protection: if a second entry references parent_py, deleting one must keep parent_py
+        reg.add_strategy({
+            "id": "shared_alias",
+            "name": "Shared Alias",
+            "adapter": f"custom:{parent_id}",
+            "py_file": str(parent_py),
+        })
+        del_res = reg.delete_strategy("shared_alias")
+        assert del_res["ok"] is True
+        assert del_res["deleted_file"] is None
+        assert parent_py.exists()
+    finally:
+        if parent_py.exists():
+            parent_py.unlink()
+        for cp in created_child_pys:
+            if cp.exists():
+                cp.unlink()
+

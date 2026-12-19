@@ -302,9 +302,191 @@ def build_firm_report(job_id: str) -> dict | None:
             "metrics": sens_phase.get("metrics") or {},
             "params": (sens_phase.get("detail") or {}).get("params") or [],
             "regimes": (sens_phase.get("detail") or {}).get("regimes") or [],
+            "heatmap": (sens_phase.get("detail") or {}).get("heatmap"),
             "multiple_testing": (sens_phase.get("detail") or {}).get("multiple_testing") or {},
+            "price_path": (sens_phase.get("detail") or {}).get("price_path") or {},
         },
+        "robustness_scorecard": (sens_phase.get("detail") or {}).get("scorecard") or (sens_phase.get("metrics") or {}).get("scorecard") or {},
         "equity_curve": eq_curve,
+    }
+
+
+def render_markdown_report(report: dict) -> str:
+    """Render a structured Markdown tear sheet (Notion / GitHub compatible)."""
+    meta = report.get("metadata") or {}
+    tb = report.get("trade_breakdown") or {}
+    ov = tb.get("overall") or {}
+    lg = tb.get("longs") or {}
+    sh = tb.get("shorts") or {}
+    sc = report.get("robustness_scorecard") or {}
+    mc = report.get("monte_carlo") or {}
+    mcm = mc.get("metrics") or {}
+    perm = mcm.get("permutation") or {}
+    cs = mcm.get("cost_stress_curve") or {}
+    sz = mcm.get("sizing_compare") or {}
+    wfo = report.get("wfo") or {}
+    wfm = wfo.get("metrics") or {}
+    sens = report.get("sensitivity") or {}
+    mt = sens.get("multiple_testing") or {}
+    pp = sens.get("price_path") or {}
+    dsr = mt.get("dsr") or {}
+    pbo = mt.get("pbo") or {}
+
+    lines = [
+        f"# CRAVE Robustness Report — {meta.get('strategy_name')} ({meta.get('symbol')})",
+        f"- **Job:** `{meta.get('job_id')}` | **TF:** `{meta.get('timeframe')}` | **Verdict:** **{meta.get('verdict')}** | **Friction:** `{meta.get('friction_profile')}`",
+    ]
+    if sc.get("total") is not None:
+        lines.append(f"- **Robustness Score:** **{sc['total']:.1f}/100 — {sc.get('grade', '')}**")
+    lines += [
+        f"- **Summary:** {ov.get('trades', 0)} trades | Net `{ov.get('return_pct', 0):+.2f}%` (`{ov.get('total_r', 0):+.2f}R`) | PF `{ov.get('profit_factor', 0)}` | Max DD `{ov.get('max_dd_pct', 0)}%` | Sharpe `{ov.get('sharpe')}`",
+        f"- **Statistical Rigor:** Perm p = `{perm.get('p_value', '–')}` | DSR = `{dsr.get('dsr', '–')}` (trials=`{dsr.get('n_trials', '–')}`) | CSCV PBO = `{pbo.get('pbo', '–')}` | Breakeven Cost = `{cs.get('breakeven_cost_multiple', '–')}x`",
+        "",
+    ]
+    if sc.get("components"):
+        lines += ["## Robustness Scorecard", "| Component | Score | Weight (%) | Points |", "|---|---:|---:|---:|"]
+        for k, v in sc["components"].items():
+            lines.append(f"| {k} | {v.get('score', 0):.2f} | {v.get('weight', 0):.1f} | {v.get('points', 0):.1f} |")
+        lines.append("")
+
+    lines += ["## Trade Breakdown", "| Segment | Trades | Win Rate | Total R | Expectancy | PF | Return % |", "|---|---:|---:|---:|---:|---:|---:|"]
+    for label, row in (("Overall", ov), ("Longs", lg), ("Shorts", sh)):
+        lines.append(
+            f"| {label} | {row.get('trades', 0)} | {row.get('win_rate_pct', 0)}% | "
+            f"{row.get('total_r', 0):+.2f}R | {row.get('expectancy_r', 0):+.3f}R | {row.get('profit_factor', 0)} | {row.get('return_pct', 0):+.2f}% |"
+        )
+    lines.append("")
+
+    if cs.get("rows"):
+        lines += ["## Cost Stress Curve", "| Multiplier | Expectancy (R) | Total (R) | PF | Max DD % |", "|---|---:|---:|---:|---:|"]
+        for k, v in cs["rows"].items():
+            lines.append(f"| {k} | {v.get('expectancy_r')} | {v.get('total_r')} | {v.get('profit_factor')} | {v.get('max_dd_pct')}% |")
+        lines.append("")
+
+    if sz:
+        lines += ["## Position Sizing Comparison (Block MC)", "| Method | Median Mult | P5 Mult | Worst-5% DD % | Ruin Prob |", "|---|---:|---:|---:|---:|"]
+        for k, v in sz.items():
+            lines.append(f"| {k} | {v.get('median_mult')}x | {v.get('p5_mult')}x | {v.get('worst5_dd_pct')}% | {round(float(v.get('ruin_prob', 0)) * 100, 2)}% |")
+        lines.append("")
+
+    if pp and not pp.get("skipped") and pp.get("n_paths"):
+        lines += [
+            "## Price-Path Null Benchmark",
+            f"- Real Expectancy: `{pp.get('real_expectancy_r')}R` vs Block-Resampled Median: `{pp.get('synth_median_r')}R` (P95: `{pp.get('synth_p95_r')}R`) — beats **{round(float(pp.get('real_percentile', 0)) * 100, 1)}%** of synthetic paths (`n={pp.get('n_paths')}`).",
+            "",
+        ]
+
+    if wfo.get("windows"):
+        lines += [f"## Walk-Forward Folds (WFE={wfm.get('wfe', '–')}, Stability={wfm.get('param_stability', '–')})", "| # | OOS Window | IS Exp (R) | OOS Exp (R) | Trades |", "|---:|---|---:|---:|---:|"]
+        for w in wfo["windows"]:
+            lines.append(f"| {w.get('window')} | {w.get('oos_start')} → {w.get('oos_end')} | {w.get('is_exp')} | {w.get('oos_exp')} | {w.get('oos_trades')} |")
+    return "\n".join(lines)
+
+
+def render_workbench_payload(report: dict) -> dict:
+    """Adapt a CRAVE firm report into the interactive schema consumed by `dashboard/robustness_desk.html`."""
+    meta = report.get("metadata") or {}
+    tb = (report.get("trade_breakdown") or {}).get("overall") or {}
+    wfo = report.get("wfo") or {}
+    wfm = wfo.get("metrics") or {}
+    mc = report.get("monte_carlo") or {}
+    mcm = mc.get("metrics") or {}
+    sens = report.get("sensitivity") or {}
+    mt = sens.get("multiple_testing") or {}
+    pp = sens.get("price_path") or {}
+    sc = report.get("robustness_scorecard") or {}
+    cap = report.get("capital_and_leverage_suitability") or {}
+    risk = float(cap.get("risk_per_trade_pct") or 1.0) / 100.0
+    trades = report.get("equity_curve") or []
+
+    folds_out = []
+    for w in wfo.get("windows") or []:
+        is_exp = float(w.get("is_exp") or 0.0)
+        oos_exp = float(w.get("oos_exp") or 0.0)
+        folds_out.append({
+            "fold": w.get("window"),
+            "is_start": w.get("is_start"),
+            "is_end": w.get("oos_start"),
+            "oos_start": w.get("oos_start"),
+            "oos_end": w.get("oos_end"),
+            "params": w.get("chosen") or {},
+            "oos_trades": w.get("oos_trades") or 0,
+            "oos_return": oos_exp * risk * max(1, int(w.get("oos_trades") or 0)),
+            "is_return": is_exp * risk * max(1, int(w.get("is_trades") or 0)),
+            "wfe": round(oos_exp / is_exp, 3) if is_exp > 0 else None,
+        })
+    oos_rets = [f["oos_return"] for f in folds_out if f["oos_trades"] > 0]
+    hm = sens.get("heatmap") or {}
+    nudge_out = None
+    if hm.get("ok") and hm.get("grid"):
+        raw_grid = hm["grid"]
+        base_r = float((hm.get("baseline") or {}).get("expectancy_r") or 0.0)
+        flat = [v for row in raw_grid for v in row if v is not None]
+        robust_sc = sum(1 for v in flat if base_r > 0 and v >= 0.5 * base_r and v > 0) / max(1, len(flat))
+        nudge_out = {
+            "center": {hm.get("param1", "p1"): (hm.get("baseline") or {}).get("p1"),
+                       hm.get("param2", "p2"): (hm.get("baseline") or {}).get("p2")},
+            "axes": [hm.get("param1", "p1"), hm.get("param2", "p2")],
+            "factors": [-0.2, -0.1, 0.0, 0.1, 0.2][:len(raw_grid)],
+            "base_return": base_r * risk,
+            "returns": [[(v * risk if v is not None else None) for v in row] for row in raw_grid],
+            "robust_score": robust_sc,
+            "verdict": "ROBUST plateau" if robust_sc >= 0.7 else ("FRAGILE" if robust_sc >= 0.4 else "SPIKE"),
+        }
+
+    cs_raw = mcm.get("cost_stress_curve") or {}
+    cs_out = None
+    if cs_raw.get("rows"):
+        cs_out = {
+            "breakeven_cost_multiple": cs_raw.get("breakeven_cost_multiple") or 1.0,
+            "rows": {
+                k: {"total": float(v.get("total_r") or 0.0) * risk, "max_dd": -abs(float(v.get("max_dd_pct") or 0.0)) / 100.0}
+                for k, v in cs_raw["rows"].items()
+            },
+        }
+    sz_raw = mcm.get("sizing_compare") or {}
+    sz_out = {
+        k: {
+            "median_final": v.get("median_mult", 1.0),
+            "p5_final": v.get("p5_mult", 1.0),
+            "worst5_dd": -abs(float(v.get("worst5_dd_pct") or 0.0)) / 100.0,
+            "ruin": v.get("ruin_prob", 0.0),
+        }
+        for k, v in sz_raw.items()
+    } if sz_raw else None
+
+    return {
+        "config": {"strategy": meta.get("strategy_name") or meta.get("strategy_ref"), "symbol": meta.get("symbol"), "timeframe": meta.get("timeframe")},
+        "folds": folds_out,
+        "oos_metrics": {
+            "n": tb.get("trades", 0),
+            "total": float(tb.get("return_pct") or 0.0) / 100.0,
+            "max_dd": -abs(float(tb.get("max_dd_pct") or 0.0)) / 100.0,
+            "sharpe": tb.get("sharpe"),
+            "win": float(tb.get("win_rate_pct") or 0.0) / 100.0,
+        },
+        "buy_hold_return": 0.0,
+        "overall_wfe": wfm.get("wfe"),
+        "pct_profitable_folds": (sum(1 for x in oos_rets if x > 0) / len(oos_rets)) if oos_rets else 0.0,
+        "stitched_trades": [
+            {"entry_time": t.get("entry_time"), "exit_time": t.get("exit_time"),
+             "pnl_pct": float(t.get("net_r") or 0.0) * risk, "mae_pct": float(t.get("mae_r") or 0.0) * risk}
+            for t in trades
+        ],
+        "nudge": nudge_out,
+        "permutation": mcm.get("permutation"),
+        "convergence": mcm.get("convergence"),
+        "cost_stress": cs_out,
+        "price_path": (
+            {"real_return": float(pp.get("real_expectancy_r") or 0.0),
+             "synth_median": float(pp.get("synth_median_r") or 0.0),
+             "synth_p95": float(pp.get("synth_p95_r") or 0.0),
+             "real_percentile": float(pp.get("real_percentile") or 0.0)}
+            if pp and not pp.get("skipped") and pp.get("n_paths") else None
+        ),
+        "sizing": sz_out,
+        "deflated_sharpe": mt.get("dsr"),
+        "scorecard": sc if sc.get("components") else None,
     }
 
 
@@ -360,6 +542,10 @@ def render_firm_html(report: dict) -> str:
     wfom = wfo.get("metrics") or {}
     sens = report.get("sensitivity") or {}
     mt = sens.get("multiple_testing") or {}
+    sc = report.get("robustness_scorecard") or {}
+    perm = mcm.get("permutation") or {}
+    cs = mcm.get("cost_stress_curve") or {}
+    pp = sens.get("price_path") or {}
 
     wfo_rows = "".join(
         f"<tr><td>{e(w.get('window'))}</td><td>{e(w.get('is_start'))}</td><td>{e(w.get('oos_start'))} &rarr; {e(w.get('oos_end'))}</td>"
@@ -432,6 +618,8 @@ Live Parity: <b>{e(meta['live_parity'])}</b> | Generated: {e(report['generated_a
   <div class="card"><div class="k">Walk-Forward (WFO)</div><div class="v">{e(wfo.get('status'))}</div><div class="meta">WFE: {e(wfom.get('wfe'))} | Windows: {e(wfom.get('windows'))}</div></div>
   <div class="card"><div class="k">Sensitivity</div><div class="v">{e(sens.get('status'))}</div><div class="meta">Classes: {e((sens.get('metrics') or {}).get('class_counts'))}</div></div>
   <div class="card"><div class="k">DSR / CSCV PBO</div><div class="v">{e((mt.get('dsr') or {}).get('dsr'))} / {e((mt.get('pbo') or {}).get('pbo'))}</div><div class="meta">Trials: {e((mt.get('dsr') or {}).get('n_trials'))}</div></div>
+  <div class="card"><div class="k">Robustness Score</div><div class="v">{e(sc.get('total', '–'))}/100</div><div class="meta">{e(sc.get('grade', ''))} · Perm p={e(perm.get('p_value', '–'))}</div></div>
+  <div class="card"><div class="k">Cost Break-Even / Price-Path</div><div class="v">{e(cs.get('breakeven_cost_multiple', '–'))}x</div><div class="meta">{f"Beats {round(float(pp.get('real_percentile', 0))*100, 1)}% null paths" if (pp and not pp.get('skipped') and pp.get('n_paths')) else 'Price-path N/A'}</div></div>
 </div>
 {f"<table><thead><tr><th>Window</th><th>IS Start</th><th>OOS Window</th><th>IS Exp R</th><th>OOS Exp R</th><th>OOS Trades</th></tr></thead><tbody>{wfo_rows}</tbody></table>" if wfo_rows else ""}
 

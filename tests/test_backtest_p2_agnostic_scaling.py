@@ -98,6 +98,8 @@ def test_daily_timeframe_scales_regime_windows_and_keeps_min_trades_strict():
     mc = run_monte_carlo(res["trades"])
     assert mc["status"] == "INCONCLUSIVE"
     assert S.wfo_window_days_for_tf(1440) == (240, 60)
+    assert S.wfo_window_days_for_tf(240) == (120, 40)
+    assert S.wfo_window_days_for_tf(60) == (90, 30)
     assert S.wfo_window_days_for_tf(15) == (S.WFO["IS_DAYS"], S.WFO["OOS_DAYS"])
 
 

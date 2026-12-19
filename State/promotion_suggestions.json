@@ -1,0 +1,11 @@
+[
+  {
+    "job_id": "bt_20261217_055914_0f0730c0",
+    "strategy_ref": "custom:custom_4c5a65eb",
+    "strategy_id": "custom_4c5a65eb",
+    "symbol": "XAUUSD=X",
+    "verdict": "ROBUST",
+    "live_ready": true,
+    "suggested_at": "2026-12-17T06:00:21.337856"
+  }
+]

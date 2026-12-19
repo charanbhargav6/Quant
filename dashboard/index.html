@@ -55,6 +55,7 @@
   <script src="js/account-selector.js"></script>
   <script src="js/pages/risk-page.js"></script>
   <script src="js/pages/backtest-page.js"></script>
+  <script src="js/pages/prop-eval-page.js"></script>
 
   <style>
     /* Page-specific inline overrides */
@@ -208,6 +209,10 @@
       <a class="nav-item" data-page="backtests" href="#">
         <span class="nav-item-icon"><i data-lucide="flask-conical" width="16" height="16"></i></span>
         <span class="nav-item-label">Backtests</span>
+      </a>
+      <a class="nav-item" data-page="prop-eval" href="#">
+        <span class="nav-item-icon"><i data-lucide="award" width="16" height="16"></i></span>
+        <span class="nav-item-label">Prop Validation</span>
       </a>
       <a class="nav-item" data-page="options" href="#" style="display:none" aria-hidden="true">
         <span class="nav-item-icon"><i data-lucide="layers" width="16" height="16"></i></span>
@@ -1287,7 +1292,7 @@
         </div>
         <div class="page-actions" style="display:flex;gap:8px;align-items:center">
           <button class="btn btn-primary btn-sm" id="opt-run-btn" onclick="runOptimizerAnalysis()">
-            <i data-lucide="sparkles" width="13" height="13"></i> Run AI Optimization
+            <i data-lucide="sparkles" width="13" height="13"></i> Run AI Optimization (Selected)
           </button>
           <button class="btn btn-secondary btn-sm" onclick="loadOptimizer()">
             <i data-lucide="refresh-cw" width="13" height="13"></i> Refresh
@@ -1295,9 +1300,60 @@
         </div>
       </div>
 
+      <!-- Feature Controls (Checkboxes) -->
+      <div class="panel" id="optimizer-controls-panel" style="margin-bottom:var(--space-4)">
+        <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title"><i data-lucide="sliders" width="14" height="14"></i> Active Automation &amp; Safety Checkboxes</div>
+          <span class="badge badge-blue" id="opt-toggles-status">Saved</span>
+        </div>
+        <div class="panel-body">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;font-size:12px">
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-strategy_stress_test" onchange="saveFeatureToggle('strategy_stress_test', this.checked)" style="margin-top:2px">
+              <div><strong>1. Strategy Stress Test</strong><div class="text-muted" style="font-size:11px">Monte Carlo + Price-Path Null on backtests</div></div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-backtest_review" onchange="saveFeatureToggle('backtest_review', this.checked)" style="margin-top:2px">
+              <div><strong>2. Backtest Review</strong><div class="text-muted" style="font-size:11px">Auto AI Council review on backtest results</div></div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-strategy_optimizer" onchange="saveFeatureToggle('strategy_optimizer', this.checked)" style="margin-top:2px">
+              <div><strong>3. Strategy Optimizer</strong><div class="text-muted" style="font-size:11px">Live multi-agent optimization workflow</div></div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-market_scan" onchange="saveFeatureToggle('market_scan', this.checked)" style="margin-top:2px">
+              <div><strong>4. Market Scan (Discovery)</strong><div class="text-muted" style="font-size:11px">80+ asset opportunity scanner (alert/backtest only)</div></div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-news_blackout" onchange="saveFeatureToggle('news_blackout', this.checked)" style="margin-top:2px">
+              <div><strong>News Blackout (5m Pre-Event)</strong><div class="text-muted" style="font-size:11px">Pause regular entries before CPI/PPI/NFP/FOMC</div></div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-spread_spike_guard" onchange="saveFeatureToggle('spread_spike_guard', this.checked)" style="margin-top:2px">
+              <div><strong>Spread-Spike Guard</strong><div class="text-muted" style="font-size:11px">Defer entries when live spread &gt; 2.5× median</div></div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;padding:8px 10px;background:var(--surface-2);border-radius:6px;cursor:pointer">
+              <input type="checkbox" id="ft-strategy_health_monitor" onchange="saveFeatureToggle('strategy_health_monitor', this.checked)" style="margin-top:2px">
+              <div><strong>Live Health Auto-Demote</strong><div class="text-muted" style="font-size:11px">Hourly CUSUM &amp; MC dd_p95 drift protection</div></div>
+            </label>
+            <div style="display:flex;flex-direction:column;gap:4px;padding:8px 10px;background:var(--surface-2);border-radius:6px">
+              <div style="display:flex;justify-content:space-between;align-items:center">
+                <strong>5. News &amp; X Trading</strong>
+                <select id="ft-news_trading_mode" onchange="saveFeatureToggle('news_trading_mode', this.value)" style="background:var(--surface-1);color:var(--text-primary);border:1px solid var(--border-subtle);border-radius:4px;padding:2px 6px;font-size:11px">
+                  <option value="off">Off</option>
+                  <option value="paper">Paper / Simulate</option>
+                  <option value="live">Live (Guarded)</option>
+                </select>
+              </div>
+              <div class="text-muted" style="font-size:11px">CPI/PPI/NFP/FOMC breakout straddle (BUY/SELL STOP) + X wire</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div id="optimizer-ai-result" class="panel" style="display:none;margin-bottom:var(--space-4)">
         <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center">
-          <div class="panel-title"><i data-lucide="brain" width="14" height="14"></i> AI Council Optimization Diagnosis</div>
+          <div class="panel-title"><i data-lucide="brain" width="14" height="14"></i> Live AI Agent Optimization Workflow</div>
           <span class="badge badge-purple" id="opt-ai-badge">Ready</span>
         </div>
         <div class="panel-body" id="optimizer-ai-body"></div>
@@ -1313,14 +1369,25 @@
       <div class="kpi-grid-4" id="optimizer-kpis">
         <div class="kpi-card"><div class="kpi-card-header"><div class="kpi-card-label">Pending Candidates</div><div class="kpi-card-icon blue"><i data-lucide="clock" width="15" height="15"></i></div></div><div class="kpi-card-value" id="opt-kpi-pending">—</div><div class="kpi-card-meta">Awaiting review</div></div>
         <div class="kpi-card"><div class="kpi-card-header"><div class="kpi-card-label">Live-Ready</div><div class="kpi-card-icon green"><i data-lucide="check-circle" width="15" height="15"></i></div></div><div class="kpi-card-value" id="opt-kpi-live">—</div><div class="kpi-card-meta">Of total strategies</div></div>
-        <div class="kpi-card"><div class="kpi-card-header"><div class="kpi-card-label">Needs Optimization</div><div class="kpi-card-icon amber"><i data-lucide="trending-down" width="15" height="15"></i></div></div><div class="kpi-card-value" id="opt-kpi-needs">—</div><div class="kpi-card-meta">Inconsistent WFO</div></div>
+        <div class="kpi-card"><div class="kpi-card-header"><div class="kpi-card-label">Needs Optimization</div><div class="kpi-card-icon amber"><i data-lucide="trending-down" width="15" height="15"></i></div></div><div class="kpi-card-value" id="opt-kpi-needs">—</div><div class="kpi-card-meta">Backtest / WFO flags</div></div>
         <div class="kpi-card"><div class="kpi-card-header"><div class="kpi-card-label">Total Strategies</div><div class="kpi-card-icon purple"><i data-lucide="cpu" width="15" height="15"></i></div></div><div class="kpi-card-value" id="opt-kpi-total">—</div><div class="kpi-card-meta">In registry</div></div>
+      </div>
+
+      <!-- Strategy Selector Checkboxes -->
+      <div class="panel" id="optimizer-strategies-panel" style="margin-bottom:var(--space-4)">
+        <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center">
+          <div class="panel-title"><i data-lucide="check-square" width="14" height="14"></i> Select Strategies to Optimize / Stress Test</div>
+          <button class="btn btn-primary btn-sm" onclick="runOptimizerAnalysis()">Optimize Checked</button>
+        </div>
+        <div class="panel-body" id="optimizer-strategies-body">
+          <div class="table-empty">Loading…</div>
+        </div>
       </div>
 
       <!-- Inconsistent strategies panel -->
       <div class="panel" id="optimizer-inconsistent-panel" style="margin-bottom:var(--space-4)">
         <div class="panel-header">
-          <div class="panel-title"><i data-lucide="alert-triangle" width="14" height="14"></i> Strategies Needing Optimization</div>
+          <div class="panel-title"><i data-lucide="alert-triangle" width="14" height="14"></i> Strategies &amp; Backtests Flagged for Optimization</div>
         </div>
         <div class="panel-body" id="optimizer-inconsistent-body">
           <div class="table-empty">Loading…</div>
@@ -1328,12 +1395,34 @@
       </div>
 
       <!-- Degrading strategies panel -->
-      <div class="panel" id="optimizer-degrading-panel">
+      <div class="panel" id="optimizer-degrading-panel" style="margin-bottom:var(--space-4)">
         <div class="panel-header">
           <div class="panel-title"><i data-lucide="trending-down" width="14" height="14"></i> Live Performance Degradation</div>
         </div>
         <div class="panel-body" id="optimizer-degrading-body">
           <div class="table-empty">Loading…</div>
+        </div>
+      </div>
+
+      <!-- Market Scan Opportunities + News Trader Feed -->
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px">
+        <div class="panel" id="optimizer-scanner-panel">
+          <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center">
+            <div class="panel-title"><i data-lucide="radar" width="14" height="14"></i> Market Scan Opportunities</div>
+            <button class="btn btn-secondary btn-sm" onclick="loadScannerOpportunities(true)">Scan Now</button>
+          </div>
+          <div class="panel-body" id="optimizer-scanner-body">
+            <div class="table-empty">Enable Market Scan or click Scan Now.</div>
+          </div>
+        </div>
+        <div class="panel" id="optimizer-news-panel">
+          <div class="panel-header" style="display:flex;justify-content:space-between;align-items:center">
+            <div class="panel-title"><i data-lucide="newspaper" width="14" height="14"></i> News &amp; X Momentum Trader</div>
+            <span class="badge badge-amber" id="opt-news-mode-badge">OFF</span>
+          </div>
+          <div class="panel-body" id="optimizer-news-body">
+            <div class="table-empty">Loading news trader status…</div>
+          </div>
         </div>
       </div>
     </div>
@@ -1347,6 +1436,17 @@
         <p class="page-subtitle">Real MT5 data · causal backtest · Monte Carlo · walk-forward · sensitivity</p>
       </div></div>
       <div id="bt-root"></div>
+    </div>
+
+    <!-- ════════════════════════════════════════════════════
+         PAGE: PROP FIRM VALIDATION
+    ════════════════════════════════════════════════════════ -->
+    <div class="page" id="page-prop-eval">
+      <div class="page-header"><div class="page-title-group">
+        <h1 class="page-title">Prop Firm Validation</h1>
+        <p class="page-subtitle">Randomized challenge simulation · FTMO, FundedNext, The5ers, TopStep, Apex &amp; custom eval types</p>
+      </div></div>
+      <div id="prop-eval-root"></div>
     </div>
 
     <!-- ════════════════════════════════════════════════════
@@ -1576,6 +1676,7 @@ const pageTitles = {
   'ai-council':  'AI Council',
   'ai-optimizer':'AI Optimizer',
   backtests:     'Backtests',
+  'prop-eval':   'Prop Validation',
   logs:          'Logs',
   'system-health':'System Health',
   settings:      'Settings',
@@ -1698,6 +1799,7 @@ async function loadPage(page) {
       case 'analytics':     await loadAnalytics();    break;
       case 'ai-council':    await loadCouncil();      break;
       case 'backtests':     await loadBacktests();    break;
+      case 'prop-eval':     await loadPropEval();     break;
       case 'logs':          await loadLogs();         break;
       case 'system-health': await loadSystemHealth(); break;
       case 'settings':      await loadSettings();     break;
@@ -3561,6 +3663,12 @@ async function loadBacktests() {
   if (!el.dataset.mounted) { el.dataset.mounted = '1'; await BacktestPage.mount(el); }
 }
 
+async function loadPropEval() {
+  const el = document.getElementById('prop-eval-root');
+  if (!el || !window.PropEvalPage) return;
+  if (!el.dataset.mounted) { el.dataset.mounted = '1'; await PropEvalPage.mount(el); }
+}
+
 // ── LOGS ─────────────────────────────────────────────────────
 async function loadLogs() {
   const data = await DS.getCompliance();
@@ -3610,14 +3718,37 @@ async function loadSystemHealth() {
     </div>
   `;
 
+  const sb = data.supabase || {};
+  const sbStatus = sb.connected
+    ? `<span style="color:var(--green)">✅ Connected</span> <span class="text-muted">(${sb.host || 'Supabase'} · ${sb.pusher_running ? 'Sync Active' : 'Idle'})</span>`
+    : (sb.configured
+        ? `<span style="color:var(--amber)">⚠️ Configured (${sb.error ? sb.error.slice(0, 40) : 'sync starting'})</span>`
+        : `<span class="text-muted">◌ Not configured (set SUPABASE_URL &amp; keys in .env)</span>`);
+
   document.getElementById('health-data-sources').innerHTML = `
     <div class="health-metric"><span class="health-metric-label">Primary Broker</span><span class="health-metric-value">${data.connection?.mt5 ? '✅ MT5 Connected' : '⚠️ MT5 Offline'}</span></div>
-    <div class="health-metric"><span class="health-metric-label">SQLite Database</span><span class="health-metric-value text-green">✅ ${(data.db_size_mb||0).toFixed(1)} MB</span></div>
-    <div class="health-metric"><span class="health-metric-label">Supabase</span><span class="health-metric-value text-muted">◌ Not connected in mock mode</span></div>
+    <div class="health-metric"><span class="health-metric-label">Local Cache (SQLite)</span><span class="health-metric-value text-green">✅ ${(data.db_size_mb||0).toFixed(1)} MB <span class="text-muted">(offline fallback)</span></span></div>
+    <div class="health-metric"><span class="health-metric-label">Supabase Cloud DB</span><span class="health-metric-value" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">${sbStatus} <button class="btn btn-secondary btn-sm" style="padding:2px 8px;font-size:11px" onclick="syncSupabaseNow(this)">Sync Now</button></span></div>
     <div class="health-metric"><span class="health-metric-label">Market Data</span><span class="health-metric-value">${DS.isMock() ? '⚠️ Mock provider' : '✅ Live prices'}</span></div>
     <div class="health-metric"><span class="health-metric-label">News Feed</span><span class="health-metric-value text-green">✅ ForexFactory calendar</span></div>
     <div class="health-metric"><span class="health-metric-label">AI (Jarvis/Council)</span><span class="health-metric-value">${DS.isMock() ? '⚠️ Mock responses' : '✅ Multi-model chain'}</span></div>
   `;
+}
+
+async function syncSupabaseNow(btn) {
+  if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
+  try {
+    const resp = await fetch('/api/supabase/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const d = await _safeJson(resp);
+    if (window._showToast) {
+      window._showToast(d.ok ? `Synced to Supabase: trades=${d.counts?.trades||0}, backtests=${d.counts?.backtests||0}, prop=${d.counts?.prop_evals||0}` : ('Supabase sync failed: ' + (d.error || 'error')), d.ok ? 'success' : 'error', 5000);
+    }
+    await loadSystemHealth();
+  } catch (e) {
+    if (window._showToast) window._showToast('Supabase sync error: ' + e.message, 'error', 5000);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Sync Now'; }
+  }
 }
 
 // ── AI OPTIMIZER ─────────────────────────────────────────────
@@ -3637,18 +3768,150 @@ function fmtISTFull(dateInput) {
   } catch(e) { return String(dateInput || '—'); }
 }
 
-// ── AI OPTIMIZER ─────────────────────────────────────────────
+// ── AI OPTIMIZER & LIVE AGENT WORKFLOW ──────────────────────
+let _activeOptRunId = null;
+let _optAgentState = {};
+let _optPollTimer = null;
+
+function _applyTogglesToUI(t) {
+  if (!t) return;
+  ['strategy_stress_test', 'backtest_review', 'strategy_optimizer', 'market_scan', 'news_blackout', 'spread_spike_guard', 'strategy_health_monitor'].forEach(k => {
+    const el = document.getElementById('ft-' + k);
+    if (el) el.checked = !!t[k];
+  });
+  const nm = document.getElementById('ft-news_trading_mode');
+  if (nm && t.news_trading_mode) nm.value = t.news_trading_mode;
+  const nBadge = document.getElementById('opt-news-mode-badge');
+  if (nBadge && t.news_trading_mode) {
+    const m = String(t.news_trading_mode).toUpperCase();
+    nBadge.textContent = m;
+    nBadge.className = 'badge ' + (m === 'LIVE' ? 'badge-red' : (m === 'PAPER' ? 'badge-amber' : 'badge-purple'));
+  }
+}
+
+async function loadFeatureToggles() {
+  try {
+    const r = await fetch('/api/features').then(x => x.json());
+    if (r && r.ok) _applyTogglesToUI(r.toggles);
+  } catch (e) { console.debug('[Toggles] load skip:', e); }
+}
+
+async function saveFeatureToggle(key, value) {
+  const st = document.getElementById('opt-toggles-status');
+  if (st) { st.className = 'badge badge-amber'; st.textContent = 'Saving…'; }
+  try {
+    const resp = await fetch('/api/features', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ [key]: value })
+    });
+    const r = await resp.json();
+    if (!resp.ok || !r.ok) throw new Error(r.error || 'Save failed');
+    _applyTogglesToUI(r.toggles);
+    if (st) { st.className = 'badge badge-green'; st.textContent = 'Saved'; }
+    if (key === 'market_scan' && value) loadScannerOpportunities(false);
+    if (key === 'news_trading_mode' || key === 'news_blackout') loadNewsTraderStatus();
+  } catch (e) {
+    if (st) { st.className = 'badge badge-red'; st.textContent = 'Error'; }
+    _showToast('Toggle save error: ' + e.message, 'error');
+  }
+}
+
+async function loadScannerOpportunities(refresh = false) {
+  const el = document.getElementById('optimizer-scanner-body');
+  if (!el) return;
+  try {
+    const r = await fetch('/api/scanner/opportunities' + (refresh ? '?refresh=1' : '')).then(x => x.json());
+    const rows = (r.universal_opportunities && r.universal_opportunities.length) ? r.universal_opportunities : (r.daily_instruments || []);
+    if (!rows.length) {
+      el.innerHTML = `<div class="table-empty">${r.market_scan_enabled ? 'Scanning market universe… click Scan Now to refresh.' : 'Market Scan checkbox is off (enable checkbox or click Scan Now).'}</div>`;
+      return;
+    }
+    el.innerHTML = rows.slice(0, 10).map(item => `
+      <div style="display:flex;align-items:center;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+        <div>
+          <strong>${_escHtml(item.symbol)}</strong>
+          ${item.direction ? `<span class="badge ${item.direction === 'bullish' ? 'badge-green' : (item.direction === 'bearish' ? 'badge-red' : 'badge-purple')}" style="margin-left:6px">${_escHtml(item.direction)}</span>` : ''}
+          <div class="text-muted" style="font-size:11px">${item.reason ? _escHtml(item.reason) : `ATR:${item.atr_score ?? 0} ADX:${item.adx_score ?? 0} Mom:${item.momentum_score ?? 0}`}</div>
+        </div>
+        <span class="badge badge-blue">${Number(item.score || 0).toFixed(1)}</span>
+      </div>
+    `).join('');
+  } catch (e) {
+    el.innerHTML = `<div class="text-muted" style="font-size:12px">Scanner unavailable: ${_escHtml(e.message)}</div>`;
+  }
+}
+
+async function loadNewsTraderStatus() {
+  const el = document.getElementById('optimizer-news-body');
+  if (!el) return;
+  try {
+    const r = await fetch('/api/news/trader_status').then(x => x.json());
+    const badge = document.getElementById('opt-news-mode-badge');
+    if (badge && r.mode) {
+      const m = String(r.mode).toUpperCase();
+      badge.textContent = m;
+      badge.className = 'badge ' + (m === 'LIVE' ? 'badge-red' : (m === 'PAPER' ? 'badge-amber' : 'badge-purple'));
+    }
+    const sigs = r.recent_signals || [];
+    const straddles = r.active_straddles || [];
+    el.innerHTML = `
+      <div style="font-size:11px;color:var(--text-muted);margin-bottom:6px">
+        Engine: <strong>${r.running ? 'Running' : 'Idle'}</strong> · Blackout: <strong>${r.news_blackout ? 'ON' : 'OFF'}</strong> · Active Straddles: <strong>${straddles.length}</strong>
+      </div>
+      ${sigs.length ? sigs.slice(0, 8).map(s => `
+        <div style="padding:6px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+          <div style="display:flex;justify-content:space-between">
+            <span><strong>${_escHtml(s.symbol || '—')}</strong> · ${_escHtml((s.direction || '').toUpperCase())} (${_escHtml(s.trade_type || '')})</span>
+            <span class="badge badge-blue">${_escHtml((s.mode || '').toUpperCase())} · ${_escHtml(s.status || '')}</span>
+          </div>
+          <div class="text-muted" style="font-size:11px">${_escHtml(s.reason || '')}</div>
+        </div>
+      `).join('') : '<div class="table-empty">No news/X signals fired yet in this session.</div>'}
+    `;
+  } catch (e) {
+    el.innerHTML = `<div class="text-muted" style="font-size:12px">NewsTrader status unavailable.</div>`;
+  }
+}
+
 async function loadOptimizer() {
   try {
+    loadFeatureToggles();
+    loadScannerOpportunities(false);
+    loadNewsTraderStatus();
     const raw = await (DS.getOptimizerProposal ? DS.getOptimizerProposal() : fetch('/api/optimizer/propose').then(r=>r.json()));
     const summary = raw?.summary || {};
 
-    // Update KPI elements
     const setKpi = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v ?? '—'; };
     setKpi('opt-kpi-pending', summary.pending_candidates ?? '—');
     setKpi('opt-kpi-live',    summary.live_ready ?? '—');
     setKpi('opt-kpi-needs',   summary.needs_optimization ?? '—');
     setKpi('opt-kpi-total',   summary.total_strategies ?? '—');
+
+    // Strategy selection checkboxes
+    const strats = raw?.strategies || [];
+    const stEl = document.getElementById('optimizer-strategies-body');
+    if (stEl) {
+      stEl.innerHTML = strats.length ? strats.map(s => `
+        <div style="display:flex;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--border-subtle);font-size:12px">
+          <input type="checkbox" class="opt-strat-chk" value="${_escHtml(s.id)}" ${s.enabled ? 'checked' : ''}>
+          <div style="flex:1">
+            <div style="font-weight:600;color:var(--text-primary)">
+              ${_escHtml(s.name)}
+              <span class="badge ${s.latest_verdict === 'ROBUST' ? 'badge-green' : (s.enabled ? 'badge-amber' : 'badge-purple')}" style="margin-left:6px">${_escHtml(s.latest_verdict || s.status)}</span>
+              ${s.live_ready ? '<span class="badge badge-green" style="margin-left:4px">LIVE READY</span>' : ''}
+            </div>
+            <div class="text-muted" style="font-size:11px;margin-top:2px">
+              ${_escHtml((s.instruments || []).join(', ') || '—')} · ${_escHtml(s.timeframe || '—')}
+              ${s.expectancy_r != null ? ` · Exp ${s.expectancy_r >= 0 ? '+' : ''}${Number(s.expectancy_r).toFixed(3)}R` : ''}
+              ${s.profit_factor != null ? ` · PF ${Number(s.profit_factor).toFixed(2)}` : ''}
+              ${s.robustness_score != null ? ` · Score ${s.robustness_score}/100` : ''}
+            </div>
+          </div>
+          <button class="btn btn-secondary btn-sm" onclick="runOptimizerAnalysis('${_escHtml(s.id)}')">Optimize</button>
+        </div>
+      `).join('') : '<div class="table-empty">No strategies in registry.</div>';
+    }
 
     // Inconsistent strategies
     const inc  = raw?.inconsistent_strategies || [];
@@ -3657,12 +3920,12 @@ async function loadOptimizer() {
       incEl.innerHTML = inc.length ? inc.map(s => `
         <div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-subtle)">
           <div style="flex:1">
-            <div style="font-size:13px;font-weight:600;color:var(--text-primary)">${s.strategy_name}</div>
-            <div style="font-size:11px;color:var(--text-muted);margin-top:2px">${s.issue}</div>
+            <div style="font-size:13px;font-weight:600;color:var(--text-primary)">${_escHtml(s.strategy_name)}</div>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:2px">${_escHtml(s.issue)}</div>
           </div>
           <div style="text-align:right;font-size:12px;font-family:monospace">
-            <span class="badge badge-amber">${s.expectancy_r ? (s.expectancy_r>0?'+':'')+s.expectancy_r+'R' : '—'}</span>
-            <span style="margin-left:6px;color:var(--text-muted)">${s.win_rate ? s.win_rate+'% WR' : ''}</span>
+            <span class="badge badge-amber">${s.expectancy_r != null ? (s.expectancy_r > 0 ? '+' : '') + s.expectancy_r + 'R' : '—'}</span>
+            <span style="margin-left:6px;color:var(--text-muted)">${s.win_rate ? s.win_rate + '% WR' : ''}</span>
           </div>
         </div>
       `).join('') : '<div class="table-empty">No strategies need optimization right now.</div>';
@@ -3675,8 +3938,8 @@ async function loadOptimizer() {
       degEl.innerHTML = deg.length ? deg.map(s => `
         <div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--border-subtle)">
           <div style="flex:1">
-            <div style="font-size:13px;font-weight:600;color:var(--text-primary)">${s.strategy_name}</div>
-            <div style="font-size:11px;color:var(--text-muted);margin-top:2px">${s.issue}</div>
+            <div style="font-size:13px;font-weight:600;color:var(--text-primary)">${_escHtml(s.strategy_name)}</div>
+            <div style="font-size:11px;color:var(--text-muted);margin-top:2px">${_escHtml(s.issue)}</div>
           </div>
           <div style="font-size:12px;font-family:monospace;text-align:right">
             <span class="text-red">${s.live_win_rate}% live</span>
@@ -3690,43 +3953,142 @@ async function loadOptimizer() {
   }
 }
 
+function _renderOptimizerWorkflow(reviewObj) {
+  const body = document.getElementById('optimizer-ai-body');
+  const badge = document.getElementById('opt-ai-badge');
+  if (!body) return;
+
+  const roles = ['QuantAnalyst', 'RiskManager', 'DevilsAdvocate', 'Director'];
+  const cards = roles.map(role => {
+    const st = _optAgentState[role] || { status: 'waiting' };
+    const isThinking = st.status === 'thinking';
+    const isDone = st.status === 'done';
+    const pill = isThinking
+      ? '<span class="badge badge-amber">🧠 Thinking…</span>'
+      : isDone
+        ? (role === 'Director'
+            ? `<span class="badge badge-green">${_escHtml((st.recommendation || 'DONE').toUpperCase())} · ${st.confidence ?? 0}%</span>`
+            : `<span class="badge ${st.stance === 'approve' ? 'badge-green' : (st.stance === 'reject' ? 'badge-red' : 'badge-amber')}">${_escHtml((st.stance || 'caution').toUpperCase())} · ${st.confidence ?? 0}%</span>`)
+        : '<span class="badge badge-purple">⏳ Queued</span>';
+    const kp = (st.key_points || []).map(k => `<li>${_escHtml(k)}</li>`).join('');
+    return `
+      <div style="padding:10px 12px;background:var(--surface-2);border-radius:8px;border:1px solid ${isThinking ? '#f59e0b' : 'var(--border-subtle)'}">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <strong style="font-size:12px">${_escHtml(role)}</strong>
+          ${pill}
+        </div>
+        ${st.provider ? `<div class="text-muted" style="font-size:10px;margin-bottom:4px">Provider: ${_escHtml(st.provider)}</div>` : ''}
+        <div style="font-size:12px;color:var(--text-secondary);line-height:1.45">
+          ${isThinking ? 'Analyzing strategy code, backtest metrics &amp; regime stability…' : _escHtml(st.analysis || st.summary || (isDone ? 'Completed.' : 'Waiting to start…'))}
+        </div>
+        ${kp ? `<ul style="margin:6px 0 0 16px;font-size:11px;color:var(--text-muted)">${kp}</ul>` : ''}
+      </div>
+    `;
+  }).join('');
+
+  const suggs = (reviewObj && reviewObj.suggested_changes) || (_optAgentState.Director && _optAgentState.Director.suggested_changes) || [];
+  const suggHtml = suggs.length ? `
+    <div style="margin-top:12px;padding:10px 12px;background:var(--surface-2);border-radius:8px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+        <strong style="font-size:12px">Recommended Parameter Nudges (${suggs.length})</strong>
+        <button class="btn btn-primary btn-sm" onclick="approveOptimizerSuggestions()">Apply &amp; Backtest</button>
+      </div>
+      ${suggs.map(s => `<div style="font-size:12px;margin-top:4px"><code>${_escHtml(s.param)} = ${_escHtml(String(s.value))}</code> — <span class="text-muted">${_escHtml(s.rationale || s.reason || '')}</span></div>`).join('')}
+    </div>
+  ` : '';
+
+  if (badge && reviewObj) {
+    badge.className = 'badge badge-green';
+    badge.textContent = (reviewObj.recommendation || 'DONE').toUpperCase() + (reviewObj.confidence != null ? ' · ' + reviewObj.confidence + '%' : '');
+  }
+  body.innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">${cards}</div>${suggHtml}`;
+}
+
+window._lastOptimizerResult = null;
+
+async function approveOptimizerSuggestions() {
+  const res = window._lastOptimizerResult;
+  if (!res || !res.review) return;
+  try {
+    const resp = await fetch('/api/optimizer/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        strategy_id: res.strategy_id,
+        suggested_changes: res.review.suggested_changes || [],
+      })
+    });
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) throw new Error(d.error || 'Approval failed');
+    _showToast(`Created child candidate & queued backtest ${d.job_id || ''}`, 'success');
+    await loadOptimizer();
+  } catch (e) {
+    _showToast('Approve failed: ' + e.message, 'error');
+  }
+}
+
 async function runOptimizerAnalysis(strategyId) {
   const btn = document.getElementById('opt-run-btn');
   const box = document.getElementById('optimizer-ai-result');
-  const body = document.getElementById('optimizer-ai-body');
   const badge = document.getElementById('opt-ai-badge');
-  if (!box || !body) return;
+  if (!box) return;
+  _activeOptRunId = null;
+  const checkedIds = strategyId ? [strategyId] : Array.from(document.querySelectorAll('.opt-strat-chk:checked')).map(el => el.value);
+  window._optTargetSid = checkedIds.length === 1 ? checkedIds[0] : '';
   box.style.display = 'block';
-  if (badge) { badge.className = 'badge badge-amber'; badge.textContent = 'Analyzing...'; }
-  body.innerHTML = '<div class="text-muted" style="font-size:12px">Running AI Council analysis across backtests &amp; closed trades...</div>';
+  if (badge) { badge.className = 'badge badge-amber'; badge.textContent = 'Running Live Agents…'; }
+  _optAgentState = {
+    QuantAnalyst: { status: 'waiting' },
+    RiskManager: { status: 'waiting' },
+    DevilsAdvocate: { status: 'waiting' },
+    Director: { status: 'waiting' },
+  };
+  _renderOptimizerWorkflow(null);
   if (btn) btn.disabled = true;
+  if (_optPollTimer) { clearInterval(_optPollTimer); _optPollTimer = null; }
+
   try {
     const resp = await fetch('/api/optimizer/run', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(strategyId ? { strategy_id: strategyId } : {})
+      body: JSON.stringify({
+        strategy_id: checkedIds.length === 1 ? checkedIds[0] : '',
+        strategy_ids: checkedIds,
+        async: true,
+      })
     });
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
-    if (badge) {
-      badge.className = 'badge badge-green';
-      badge.textContent = (d.recommendation || 'DONE').toUpperCase() + (d.confidence != null ? ' · ' + d.confidence + '%' : '');
-    }
-    const views = Object.entries((d.transcript && d.transcript.round1) || {}).map(([ag, v]) =>
-      `<div style="padding:8px 10px;background:var(--surface-2);border-radius:6px;margin-top:6px">
-        <div style="font-size:11px;font-weight:600;color:var(--text-primary)">${_escHtml(ag)} (${_escHtml((v.stance || 'neutral').toUpperCase())})</div>
-        <div style="font-size:12px;color:var(--text-secondary);margin-top:3px;line-height:1.45">${_escHtml(v.analysis || '')}</div>
-      </div>`
-    ).join('');
-    body.innerHTML = `
-      <div style="font-size:13px;line-height:1.5;color:var(--text-primary);margin-bottom:8px">${_escHtml(d.reasoning || d.summary || 'Analysis complete.')}</div>
-      ${views}
-    `;
-    await loadOptimizer();
+    _activeOptRunId = d.run_id;
+    const primarySid = checkedIds.length === 1 ? checkedIds[0] : '';
+
+    // Polling fallback alongside SSE so workflow updates even if SSE reconnects
+    _optPollTimer = setInterval(async () => {
+      if (!_activeOptRunId) return;
+      try {
+        const st = await fetch('/api/optimizer/status/' + encodeURIComponent(_activeOptRunId)).then(x => x.json());
+        if (!st || !st.ok) return;
+        if (st.agents) {
+          Object.entries(st.agents).forEach(([k, v]) => { _optAgentState[k] = v; });
+        }
+        _renderOptimizerWorkflow(st.review || null);
+        if (st.status === 'completed' || st.status === 'failed') {
+          clearInterval(_optPollTimer); _optPollTimer = null;
+          if (btn) btn.disabled = false;
+          if (st.status === 'completed' && st.review) {
+            window._lastOptimizerResult = { strategy_id: primarySid, review: st.review };
+            _renderOptimizerWorkflow(st.review);
+            await loadOptimizer();
+          } else if (st.error && badge) {
+            badge.className = 'badge badge-red'; badge.textContent = 'Error: ' + st.error;
+          }
+        }
+      } catch (_) {}
+    }, 1200);
   } catch (e) {
     if (badge) { badge.className = 'badge badge-red'; badge.textContent = 'Error'; }
-    body.innerHTML = `<div style="color:#f87171;font-size:12px">Optimizer error: ${_escHtml(e.message)}</div>`;
-  } finally {
+    const body = document.getElementById('optimizer-ai-body');
+    if (body) body.innerHTML = `<div style="color:#f87171;font-size:12px">Optimizer error: ${_escHtml(e.message)}</div>`;
     if (btn) btn.disabled = false;
   }
 }
@@ -3946,6 +4308,36 @@ ConnMgr.on('risk', (d) => {
     DS.invalidate('getRisk');
     loadRisk();
   }
+});
+
+// ── Live AI Optimizer SSE updates ────────────────────────────
+ConnMgr.on('optimizer_event', (ev) => {
+  if (!ev || !_activeOptRunId || ev.run_id !== _activeOptRunId) return;
+  if (ev.stage === 'agent_start') {
+    _optAgentState[ev.agent] = { status: 'thinking', provider: ev.provider };
+    _renderOptimizerWorkflow(null);
+  } else if (ev.stage === 'agent_done') {
+    _optAgentState[ev.agent] = { status: 'done', ...(ev.data || {}) };
+    _renderOptimizerWorkflow(null);
+  } else if (ev.stage === 'director_start') {
+    _optAgentState.Director = { status: 'thinking' };
+    _renderOptimizerWorkflow(null);
+  } else if (ev.stage === 'director_done' && ev.result) {
+    _optAgentState.Director = { status: 'done', ...ev.result };
+    _renderOptimizerWorkflow(ev.result);
+  } else if (ev.stage === 'completed') {
+    const btn = document.getElementById('opt-run-btn');
+    if (btn) btn.disabled = false;
+    if (_optPollTimer) { clearInterval(_optPollTimer); _optPollTimer = null; }
+    if (ev.review) {
+      window._lastOptimizerResult = { strategy_id: window._optTargetSid || '', review: ev.review };
+      _renderOptimizerWorkflow(ev.review);
+    }
+  }
+});
+
+ConnMgr.on('feature_toggles', (t) => {
+  _applyTogglesToUI(t);
 });
 
 // ── Toast notification system ────────────────────────────────
@@ -4214,6 +4606,27 @@ function renderStrategyDetail(s) {
       ${row('Trades/Fold',    bt.trades_per_fold || bt.sample_trades || null)}
     </div>
     <div style="margin-bottom:var(--space-4)">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-2)">
+        <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted)">Accounts Enabled</div>
+        <span class="badge ${(s.enabled_accounts||[]).length ? 'badge-green' : 'badge-amber'}">${(s.enabled_accounts||[]).length} / ${(s.account_assignments||[]).length} enabled</span>
+      </div>
+      ${(s.account_assignments && s.account_assignments.length) ? s.account_assignments.map(a => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;margin-bottom:6px;background:var(--surface-2);border:1px solid var(--border-subtle);border-radius:var(--radius)">
+          <div style="min-width:0">
+            <div style="font-size:12px;font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span>${_escHtml(a.name || a.id)}</span>
+              <span class="badge ${a.running ? 'badge-green' : 'badge-amber'}" style="font-size:10px">${a.running ? 'Running' : 'Idle'}</span>
+              <span style="font-size:10px;color:var(--text-muted)">${_escHtml(String(a.type || '').toUpperCase())}${a.via_all ? ' · All' : ''}</span>
+            </div>
+            <div style="font-size:11px;color:var(--text-muted)">Login: ${_escHtml(a.id)}${a.capital != null ? ' · $' + Number(a.capital).toLocaleString() : ''}</div>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:11px;cursor:pointer;flex-shrink:0">
+            <input type="checkbox" ${a.enabled ? 'checked' : ''} onchange="toggleAccountStrategyFromDetail('${_escHtml(a.id)}', '${_escHtml(s.id)}', this.checked, this)">
+            <span>${a.enabled ? 'Enabled' : 'Disabled'}</span>
+          </label>
+        </div>`).join('') : `<div style="font-size:12px;color:var(--text-muted);padding:8px 10px;background:var(--surface-2);border-radius:var(--radius)">No trading accounts configured yet.</div>`}
+    </div>
+    <div style="margin-bottom:var(--space-4)">
       <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Live Performance</div>
       ${row('Live Trades', s.trades_db != null ? s.trades_db : 0)}
       ${row('Today P&L',   fmt.currency(s.today_pnl || 0), (s.today_pnl||0) >= 0 ? 'var(--success)' : 'var(--danger)')}
@@ -4316,6 +4729,29 @@ async function toggleStrategyLiveReady(sid, makeLive) {
     if (typeof loadStrategies === 'function') loadStrategies();
     showStrategyDetail(sid, '');
   } catch (e) { _sdMsg(false, e.message); }
+}
+
+async function toggleAccountStrategyFromDetail(accId, sid, makeEnabled, checkboxEl) {
+  try {
+    const resp = await fetch('/api/accounts/' + encodeURIComponent(accId) + '/strategies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ strategy_id: sid, enabled: !!makeEnabled }),
+    });
+    const d = await _safeJson(resp);
+    if (!resp.ok || d.status === 'error') {
+      if (checkboxEl) checkboxEl.checked = !makeEnabled;
+      _sdMsg(false, d.reason || d.error || 'Could not update account assignment');
+      return;
+    }
+    _sdMsg(true, `Account ${accId}: strategy ${makeEnabled ? 'enabled' : 'disabled'}.`);
+    DS.invalidate('getStrategies');
+    if (DS.invalidate) try { DS.invalidate('getAccounts'); } catch (_) {}
+    showStrategyDetail(sid, '');
+  } catch (e) {
+    if (checkboxEl) checkboxEl.checked = !makeEnabled;
+    _sdMsg(false, e.message);
+  }
 }
 
 // ── Account Change → Re-fetch current page ─────────────────────────────────

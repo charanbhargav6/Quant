@@ -207,15 +207,19 @@ def ai_review_strategy_code(source: str, class_name: str = "") -> dict:
         from intelligence.agent_council import BaseAgent
         agent = BaseAgent()
         sys_prompt = (
-            "You are a quantitative security and trading logic reviewer. "
+            "You are a quantitative security and trading logic reviewer for the CRAVE platform. "
             "Analyze the Python trading strategy class below for: "
             "(1) any hidden unsafe behavior, resource exhaustion/infinite loops, or obfuscation; "
-            "(2) look-ahead bias (e.g. df['close'].shift(-1), centering rolling windows, future leakage); "
-            "(3) obvious strategy logic issues. "
+            "(2) true look-ahead bias (e.g. .shift(-1), rolling(..., center=True), unshifted HTF resample().ffill() peeking at unfinished bars); "
+            "(3) obvious strategy logic bugs (such as RangeIndex vs DatetimeIndex reindexing producing all NaNs or 0 signals). "
+            "IMPORTANT CRAVE CONVENTIONS (NOT bugs): "
+            "(a) Swing detection using confirmation bar c with centre p = c - lb and window [p - lb : p + lb + 1] ending at c is STRICTLY CAUSAL; "
+            "(b) Mapping HTF values via pd.merge_asof(..., direction='backward') on closed bar timestamps (open + step) is STRICTLY CAUSAL; "
+            "(c) RISK_PER_TRADE = 1.0 means 1.0% equity in CRAVE (percentage units). "
             'Respond ONLY with compact JSON: {"safe": true/false, "lookahead_risk": true/false, "summary": "1-2 sentences", "concerns": ["..."]}.'
         )
         prompt = f"Strategy class: {class_name or 'Unknown'}\n\n```python\n{source[:12000]}\n```"
-        raw = agent._call_llm(prompt, sys_prompt)
+        raw = agent._call_llm(prompt, sys_prompt, max_tokens=700)
         if not raw:
             return {"reviewed": False, "safe": True, "summary": "AI Council offline — passed Layer 1 AST gate.", "concerns": []}
         import json as _json, re as _re

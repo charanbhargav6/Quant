@@ -77,11 +77,13 @@ def build_live_contract_snapshot() -> str:
         `['time', 'open', 'high', 'low', 'close', 'volume', 'spread']`.
       * `df["time"]` holds UTC timestamps (`datetime64[ns, UTC]`).
       * CRITICAL RULE: NEVER use `df.index` for dates, `.hour`, or `.resample(...)` (`pd.to_datetime(df.index)` converts `0, 1, 2...` into 1970-01-01 nanoseconds!).
-      * Instead ALWAYS set index from `df["time"]` cleanly before any resampling or indicator calculation, and read `.hour` from `df_dt.index` (NEVER mix RangeIndex `ts.dt.hour` with DatetimeIndex `df_dt.index`!):
-          df_dt = df.set_index(pd.to_datetime(df["time"], utc=True))
-          hour = df_dt.index.hour  # Series/Index aligned to df_dt.index!
-          # Compute ATR, bodies, kill-zones on df_dt so ALL Series share df_dt.index before &= / |=!
-      * Also preserve ALL strategy filters/rules from the source (kill zones, HTF/4H bias, clustering, stops, targets, max_hold_bars) without dropping any rule.
+      * CRITICAL RULE: NEVER reindex an unindexed `pd.Series(arr)` (which has a numeric RangeIndex 0..n-1) against a DatetimeIndex (`d15.index`) — that produces ALL `NaN`s and zero signals!
+      * Instead ALWAYS set index from `df["time"]` cleanly before any resampling or indicator calculation, and map HTF values causally using `pd.merge_asof(..., direction="backward")` on closed-bar timestamps (`avail_ns = htf.index.as_unit("ns").asi8 + step_ns`):
+          t_idx = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)).as_unit("ns")
+          m5 = pd.DataFrame({{"open": o, "high": h, "low": l, "close": c, "atr": atr_arr}}, index=t_idx)
+          d15 = m5.resample("15min").agg({{"open": "first", "high": "max", "low": "min", "close": "last", "atr": "last"}}).dropna()
+          # Map confirmed 15m/4h values to m5 via merge_asof on avail_ns = htf_open_ns + step_ns (strictly causal!).
+      * Preserve ALL strategy rules AND target metadata from the source (exact `TIMEFRAME` e.g. `"5m"` if 5-minute strategy, `MARKET` e.g. `"gold"`, `INSTRUMENTS` e.g. `("XAUUSD=X",)`, kill zones, HTF/4H bias, clustering, stops, targets, max_hold_bars).
     - Imports to use:
       import numpy as np
       import pandas as pd
@@ -125,6 +127,10 @@ def _extract_python_code(raw: str) -> str:
     m = re.search(r"```(?:python|py)?\s*\n(.*?)```", text, re.S | re.I)
     if m:
         return textwrap.dedent(m.group(1)).strip()
+    # Handle unclosed opening fence if output hit token limit
+    m_open = re.match(r"^\s*```(?:python|py)?\s*\n(.*)$", text, re.S | re.I)
+    if m_open:
+        return textwrap.dedent(m_open.group(1)).strip()
     # If text starts with explanatory lines before import/class/docstring, trim safely
     lines = text.splitlines()
     for idx, ln in enumerate(lines):
@@ -275,6 +281,63 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
             out["error"] = "When GATE_POLICY='agnostic' and strategy implements its own bias/filters, set EXECUTION_RULES use_bias=False, use_mtf=False, use_legacy_gates=False."
             return out
 
+    sig_count = int(np.count_nonzero(sig.direction))
+    if sig_count == 0:
+        # Sparse MTF / kill-zone / level-age strategies may fire 0 times in 300 bars; check longer deterministic samples
+        probe_sizes = (3000, 12000) if bar_minutes <= 15 else (1200, 2400)
+        long_df = None
+        long_aux = None
+        long_sig = None
+        long_count = 0
+        used_bars = probe_sizes[0]
+        for long_bars in probe_sizes:
+            used_bars = long_bars
+            long_df = _synthetic_ohlcv(bars=long_bars, timeframe=eff_tf, seed=42)
+            long_aux = {asym: _synthetic_ohlcv(bars=long_bars, timeframe=eff_tf, seed=100 + idx)
+                        for idx, asym in enumerate(aux_syms) if asym} or None
+            try:
+                if strat.uses_context():
+                    long_ctx = engine.BacktestContext(
+                        long_df, "EURUSD=X", strat, contract_size=100_000.0,
+                        bar_minutes=bar_minutes, aux_data=long_aux,
+                    )
+                    long_sig = strat.generate_with_context(long_df, {"aux": long_aux or {}, "htf": long_ctx.htf, "symbol": "EURUSD=X"})
+                else:
+                    long_sig = strat.generate(long_df)
+                long_count = int(np.count_nonzero(long_sig.direction))
+            except Exception as exc:
+                out["error"] = f"Extended signal check ({long_bars} bars) failed: {type(exc).__name__}: {exc}"
+                return out
+            if long_count > 0:
+                break
+        if long_count == 0:
+            out["error"] = (
+                f"Strategy generated 0 signals across {used_bars} synthetic {eff_tf} bars. "
+                "Check for all-NaN series from reindexing a RangeIndex pd.Series against a DatetimeIndex, "
+                "missing method='ffill' on HTF mapping, or unreachable entry conditions."
+            )
+            return out
+        # Also verify causality directly on the first active signal bar of long_df
+        act_j = int(np.flatnonzero(long_sig.direction != 0)[0])
+        if act_j >= 10:
+            df_slice = long_df.iloc[: act_j + 1].reset_index(drop=True)
+            if strat.uses_context():
+                cutoff = pd.to_datetime(long_df["time"], utc=True).iloc[act_j]
+                aux_slice = {
+                    ak: av[pd.to_datetime(av["time"], utc=True) <= cutoff].reset_index(drop=True)
+                    for ak, av in (long_aux or {}).items()
+                }
+                part_sig = strat.generate_with_context(df_slice, {"aux": aux_slice, "symbol": "EURUSD=X"})
+            else:
+                part_sig = strat.generate(df_slice)
+            if strat_mod._sig_tuple(long_sig, act_j) != strat_mod._sig_tuple(part_sig, act_j):
+                out["error"] = (
+                    f"Look-ahead / causality failure on active signal bar {act_j} of {used_bars}-bar sample. "
+                    "Remove negative shifts, centered windows, or future indexing."
+                )
+                return out
+        sig_count = long_count
+
     try:
         cz = strat_mod.causality_check(
             strat, synth_df, n_samples=4, bar_minutes=bar_minutes, aux_data=aux_data
@@ -284,6 +347,7 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         return out
 
     out["causality"] = cz
+    out["signal_count"] = sig_count
     if not cz.get("ok"):
         out["error"] = (
             f"Look-ahead / causality failure: {cz.get('mismatches', '?')} mismatch(es) across "
@@ -315,8 +379,8 @@ def _default_llm_call(system_prompt: str, user_prompt: str) -> str:
     text, _prov, _model = router.chat_simple(
         user_prompt,
         system=system_prompt,
-        timeout=45.0,
-        max_tokens=2800,
+        timeout=60.0,
+        max_tokens=6000,
         temperature=0.2,
     )
     return text
@@ -355,11 +419,15 @@ def convert_strategy_to_crave(
 
     user_prompt = textwrap.dedent(f"""
     Convert the following {source_kind} trading strategy into a single self-contained CRAVE Python Strategy module.
+    Keep docstrings/comments brief so the entire class and generate() method remain compact and syntactically complete.
+    If the SOURCE INPUT explicitly specifies a bar timeframe (e.g. 5-minute / M5) or instrument/market (e.g. XAUUSD / gold),
+    prefer the SOURCE INPUT's exact TIMEFRAME, MARKET, and INSTRUMENTS over the generic UI defaults below.
 
-    Target Strategy Name: {name or 'AI Converted Strategy'}
-    Target TIMEFRAME: {eff_tf!r}
-    Target MARKET: {(market or 'auto')!r}
-    Target INSTRUMENTS: {tuple(inst_list)!r}
+    UI Defaults (override if SOURCE INPUT specifies otherwise):
+    - Strategy Name: {name or 'AI Converted Strategy'}
+    - Default TIMEFRAME: {eff_tf!r}
+    - Default MARKET: {(market or 'auto')!r}
+    - Default INSTRUMENTS: {tuple(inst_list)!r}
 
     SOURCE INPUT:
     ---
@@ -407,11 +475,23 @@ def convert_strategy_to_crave(
         if attempt + 1 < total_tries:
             attempts += 1
             extra_hint = ""
-            if "NoneType" in str(ver.get("error", "")) and "item assignment" in str(ver.get("error", "")):
+            err_txt = str(ver.get("error", ""))
+            if "NoneType" in err_txt and "item assignment" in err_txt:
                 extra_hint = (
                     "\nHINT: Signals.empty(n) sets tp_dist, trail_atr_mult, max_hold_bars, exit_signal, exit_stop_px, "
                     "eod_flatten, size_mult to None. You MUST assign a new numpy array (e.g. out.tp_dist = np.zeros(len(df))) "
                     "BEFORE doing out.<field>[...] = ... or out.<field>[:] = ...!\n"
+                )
+            elif "generated 0 signals" in err_txt:
+                extra_hint = (
+                    "\nHINT: Zero signals usually means an indicator Series with a RangeIndex was reindexed against a DatetimeIndex "
+                    "(producing all NaNs). Put ATR inside the DatetimeIndex DataFrame before resampling, and map HTF values with "
+                    "pd.merge_asof(..., direction='backward') on closed-bar timestamps.\n"
+                )
+            elif "SyntaxError" in err_txt:
+                extra_hint = (
+                    "\nHINT: Your previous output was truncated or had unclosed parentheses/brackets. "
+                    "Keep comments and docstrings minimal and return the COMPLETE valid Python file from imports through return out.\n"
                 )
             user_prompt = textwrap.dedent(f"""
             The generated CRAVE strategy failed automated verification. Fix ALL reported errors and return ONLY the complete corrected Python file.
@@ -419,7 +499,12 @@ def convert_strategy_to_crave(
             VERIFICATION FAILURE:
             {ver['error']}
             {extra_hint}
-            PREVIOUS CODE:
+            ORIGINAL SOURCE INPUT (preserve all rules & parameters):
+            ---
+            {src[:6000]}
+            ---
+
+            PREVIOUS BROKEN CODE:
             ```python
             {code[:10000]}
             ```

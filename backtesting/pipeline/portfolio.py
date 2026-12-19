@@ -27,6 +27,7 @@ class PortfolioBacktest:
         max_corr: float = 0.85,
         corr_window_bars: int = 96,
         sizing_mode: str = "additive_r",
+        corr_mode: str = "auto",
     ):
         if not contexts:
             raise ValueError("PortfolioBacktest requires at least one BacktestContext")
@@ -38,6 +39,8 @@ class PortfolioBacktest:
         self.max_corr = float(max_corr)
         self.corr_window_bars = max(10, int(corr_window_bars))
         self.sizing_mode = sizing_mode
+        self.corr_mode = str(corr_mode or "auto").lower()
+        self._base_sym = {k: getattr(c, "symbol", k) for k, c in self.contexts.items()}
         if sizing_mode == "compounding":
             for sym, c in self.contexts.items():
                 if c.contract_size is None:
@@ -47,18 +50,39 @@ class PortfolioBacktest:
         params_by_symbol = params_by_symbol or {}
         per_sym_raw = {}
         close_series = {}
+        strat_ret_series = {}
         for sym, ctx in self.contexts.items():
             run_kw = dict(over)
             # Extract pure unit-R trades; PortfolioBacktest handles shared equity, margin & lot rounding
             run_kw["sizing_mode"] = "additive_r"
             res = ctx.run(params=params_by_symbol.get(sym), **run_kw)
             per_sym_raw[sym] = res
-            s = pd.Series(ctx.C, index=pd.to_datetime(ctx.t, unit="ns", utc=True)).pct_change()
+            t_idx = pd.to_datetime(ctx.t, unit="ns", utc=True)
+            s = pd.Series(ctx.C, index=t_idx).pct_change()
             close_series[sym] = s
+            # Build causal bar-level strategy return series for same-symbol orthogonal strategy correlation
+            realized = np.zeros(ctx.n, dtype=float)
+            flt = np.zeros(ctx.n, dtype=float)
+            for tr in res["trades"]:
+                eb = min(ctx.n - 1, max(0, int(tr.get("e", int(tr["i"]) + 1))))
+                xb = min(ctx.n - 1, max(eb, int(tr.get("xb", tr["i"]))))
+                realized[xb] += float(tr["r"])
+                rd = float(tr.get("sl_dist") or 0.0)
+                ep = float(tr.get("ep") or ctx.O[eb])
+                if rd > 0 and xb > eb:
+                    sm_t = float(tr.get("size_mult", 1.0))
+                    flt[eb:xb] += (int(tr["d"]) * (ctx.C[eb:xb] - ep) / rd) * sm_t
+            eq_v = np.cumsum(realized) + flt
+            bar_r = np.empty(ctx.n, dtype=float)
+            bar_r[0] = eq_v[0]
+            bar_r[1:] = np.diff(eq_v)
+            strat_ret_series[sym] = pd.Series(bar_r, index=t_idx)
 
         ret_df = pd.DataFrame(close_series).sort_index().fillna(0.0)
         ret_ns = ret_df.index.asi8
         ret_cols = {col: ret_df[col].to_numpy(dtype=float) for col in ret_df.columns}
+        sret_df = pd.DataFrame(strat_ret_series).reindex(ret_df.index).fillna(0.0)
+        sret_cols = {col: sret_df[col].to_numpy(dtype=float) for col in sret_df.columns}
         cand = []
         for sym, res in per_sym_raw.items():
             c_sz = self.contexts[sym].contract_size
@@ -79,7 +103,8 @@ class PortfolioBacktest:
         def _quote_rate(sym: str, px: float, explicit_rate) -> float:
             if explicit_rate is not None and float(explicit_rate) > 0:
                 return float(explicit_rate)
-            su = str(sym or "").upper().replace("/", "")
+            base_s = self._base_sym.get(sym, sym)
+            su = str(base_s or "").upper().replace("/", "")
             if len(su) >= 6 and su.startswith("USD") and not su.startswith("USDT") and px > 0:
                 return 1.0 / float(px)
             return 1.0
@@ -87,14 +112,22 @@ class PortfolioBacktest:
         def _corr(sym_a: str, sym_b: str, ts_ns: int) -> float:
             if sym_a == sym_b:
                 return 1.0
-            a_arr = ret_cols.get(sym_a); b_arr = ret_cols.get(sym_b)
+            use_strat = (
+                self.corr_mode == "strategy_returns"
+                or (self.corr_mode == "auto" and self._base_sym.get(sym_a) == self._base_sym.get(sym_b))
+            )
+            cols = sret_cols if use_strat else ret_cols
+            win = max(self.corr_window_bars, 500) if use_strat else self.corr_window_bars
+            a_arr = cols.get(sym_a); b_arr = cols.get(sym_b)
             if a_arr is None or b_arr is None:
                 return 0.0
             end_i = int(np.searchsorted(ret_ns, int(ts_ns), side="right"))
-            start_i = max(0, end_i - self.corr_window_bars)
+            start_i = max(0, end_i - win)
             if end_i - start_i < 10:
                 return 0.0
             xa = a_arr[start_i:end_i]; xb = b_arr[start_i:end_i]
+            if use_strat and (int(np.count_nonzero(xa)) < 5 or int(np.count_nonzero(xb)) < 5):
+                return 0.0
             sa = float(np.std(xa, ddof=1)); sb = float(np.std(xb, ddof=1))
             if sa <= 1e-12 or sb <= 1e-12:
                 return 0.0

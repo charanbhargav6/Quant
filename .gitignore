@@ -120,3 +120,6 @@ State/closed_trade_ids.json
 State/ai_benchmark_report.json
 *.pid
 State/crave_paper_state.json
+
+# Isolated strategy research & AI council workspace (never tracked in git)
+strategy_workspace/

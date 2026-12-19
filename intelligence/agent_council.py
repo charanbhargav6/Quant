@@ -42,7 +42,7 @@ class BaseAgent:
         except ImportError:
             self.config = {}
 
-    def _call_llm(self, prompt: str, system_prompt: str = "") -> Optional[str]:
+    def _call_llm(self, prompt: str, system_prompt: str = "", max_tokens: int = 450) -> Optional[str]:
         """Route via unified LLMRouter (assigned provider -> Gemini -> Groq -> OpenRouter -> OpenAI -> Ollama)."""
         prefer = str(self.config.get(self.name, "groq")).lower()
         if prefer == "openai_compat":
@@ -50,7 +50,7 @@ class BaseAgent:
         try:
             from intelligence.llm_router import get_llm_router, LLMRouterError
             text, _prov, _mod = get_llm_router().chat_simple(
-                prompt, system=system_prompt, max_tokens=450, temperature=0.2, prefer=prefer, timeout=20.0
+                prompt, system=system_prompt, max_tokens=max_tokens, temperature=0.2, prefer=prefer, timeout=20.0
             )
             if text and len(text.strip()) > 5:
                 self._last_call_ok = True

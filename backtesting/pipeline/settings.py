@@ -108,13 +108,15 @@ def wfo_window_days_for_tf(bar_minutes: int = None) -> tuple[int, int]:
     """Return (is_days, oos_days) scaled by bar timeframe without lowering MIN_*_TRADES."""
     bm = int(bar_minutes or BAR_MINUTES)
     is_d, oos_d = int(WFO["IS_DAYS"]), int(WFO["OOS_DAYS"])
-    if not SCALE_WINDOWS_BY_TF or bm <= 60:
+    if not SCALE_WINDOWS_BY_TF or bm < 60:
         return is_d, oos_d
     if bm >= 10080:
         return max(is_d, 520), max(oos_d, 130)
     if bm >= 1440:
         return max(is_d, 240), max(oos_d, 60)
-    return max(is_d, 120), max(oos_d, 40)
+    if bm >= 240:
+        return max(is_d, 120), max(oos_d, 40)
+    return max(is_d, 90), max(oos_d, 30)
 
 # ── gates ────────────────────────────────────────────────────────────────────
 MIN_TRADES = _i("MIN_TRADES", 30)

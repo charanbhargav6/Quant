@@ -656,7 +656,34 @@ def _latest_jobs_by_ref() -> dict:
         pass
     return jobs_by_ref
 
-def _enrich_strategy_item(s: dict, db, jobs_by_ref: dict) -> dict:
+def _accounts_for_strategy(sid: str, db_accounts: list) -> list:
+    """Return per-account assignment state for strategy `sid`."""
+    import json as _json
+    out = []
+    for acc in (db_accounts or []):
+        raw = acc.get("strategies_enabled", '["all"]')
+        try:
+            enabled_list = _json.loads(raw) if isinstance(raw, str) else (raw or ["all"])
+            if not isinstance(enabled_list, list):
+                enabled_list = ["all"]
+        except Exception:
+            enabled_list = ["all"]
+        via_all = "all" in enabled_list
+        enabled = via_all or (sid in enabled_list)
+        out.append({
+            "db_id": acc.get("id"),
+            "id": str(acc.get("login") or acc.get("id") or ""),
+            "name": acc.get("server") or str(acc.get("login") or acc.get("id") or "Account"),
+            "type": acc.get("account_type") or "demo",
+            "capital": acc.get("capital"),
+            "broker": acc.get("broker") or "mt5",
+            "running": acc.get("process_status") == "running",
+            "enabled": bool(enabled),
+            "via_all": bool(via_all),
+        })
+    return out
+
+def _enrich_strategy_item(s: dict, db, jobs_by_ref: dict, db_accounts: list = None) -> dict:
     d = dict(s)
     sid = str(d.get("id") or "")
     adapter = str(d.get("adapter") or "")
@@ -713,6 +740,9 @@ def _enrich_strategy_item(s: dict, db, jobs_by_ref: dict) -> dict:
     d["trades_db"] = trades_count
     d["today_pnl"] = today_pnl
     d["overall_pnl"] = overall_pnl
+    assigns = _accounts_for_strategy(sid, db_accounts if db_accounts is not None else ((db.get_accounts() or []) if db else []))
+    d["account_assignments"] = assigns
+    d["enabled_accounts"] = [a for a in assigns if a.get("enabled")]
     return d
 
 @app.route("/api/strategies")
@@ -720,7 +750,8 @@ def api_strategies():
     """Return ALL strategies from the unified State/strategies.json store."""
     db = get_db_agent()
     jobs_by_ref = _latest_jobs_by_ref()
-    out = [_enrich_strategy_item(s, db, jobs_by_ref) for s in _list_strategies()]
+    db_accounts = (db.get_accounts() or []) if db else []
+    out = [_enrich_strategy_item(s, db, jobs_by_ref, db_accounts=db_accounts) for s in _list_strategies()]
     return jsonify({"strategies": out, "count": len(out)})
 
 @app.route("/api/strategies/candidates")
@@ -728,8 +759,9 @@ def api_strategies_candidates():
     """Return non-live / candidate strategies enriched with latest backtest job summary."""
     db = get_db_agent()
     jobs_by_ref = _latest_jobs_by_ref()
+    db_accounts = (db.get_accounts() or []) if db else []
     enriched = [
-        _enrich_strategy_item(s, db, jobs_by_ref)
+        _enrich_strategy_item(s, db, jobs_by_ref, db_accounts=db_accounts)
         for s in _list_strategies()
         if not s.get("live_ready") or s.get("source") in ("spec", "upload", "council")
     ]
@@ -972,17 +1004,26 @@ def api_strategy_detail(sid: str):
             mt5_info = mt5.get_account_info()
     except Exception:
         pass
-    accounts = []
-    if mt5_info:
+    db_accounts = (db.get_accounts() or []) if db else []
+    accounts = _accounts_for_strategy(sid, db_accounts)
+    if not accounts and mt5_info:
         server = mt5_info.get("server", "")
         is_demo = any(w in server.lower() for w in ["demo", "metaquotes", "test"])
         accounts.append({
+            "id":     str(mt5_info.get("login") or "active"),
             "name":   f"MT5 — {server}",
             "type":   "demo" if is_demo else "real",
             "active": True,
+            "enabled": True,
+            "running": True,
         })
 
-    return jsonify({"trades": trades, "news": news, "accounts": accounts})
+    return jsonify({
+        "trades": trades,
+        "news": news,
+        "accounts": accounts,
+        "enabled_accounts": [a for a in accounts if a.get("enabled")],
+    })
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -991,29 +1032,140 @@ def api_strategy_detail(sid: str):
 
 _STRATEGY_CANDIDATES_FILE = Path(__file__).parent / "State" / "strategy_candidates.json"
 
+def _extract_strategy_schema_from_code(code_snippet: str, strategy_entry: dict) -> dict:
+    """Safely AST-extract PARAMS and execution attributes for AI Council grounding (no execution)."""
+    import ast as _ast
+    t_params = []
+    class_attrs = {}
+    if code_snippet:
+        try:
+            tree = _ast.parse(code_snippet)
+            for node in tree.body:
+                if not isinstance(node, _ast.ClassDef):
+                    continue
+                bases = [b.id if isinstance(b, _ast.Name) else "" for b in node.bases]
+                if "Strategy" not in bases:
+                    continue
+                for stmt in node.body:
+                    if not (isinstance(stmt, _ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], _ast.Name)):
+                        continue
+                    attr = stmt.targets[0].id
+                    if attr == "PARAMS" and isinstance(stmt.value, (_ast.Tuple, _ast.List)):
+                        for elt in stmt.value.elts:
+                            if isinstance(elt, _ast.Call) and getattr(elt.func, "id", "") == "ParamSpec":
+                                args = []
+                                ok_args = True
+                                for a in elt.args:
+                                    try:
+                                        args.append(_ast.literal_eval(a))
+                                    except Exception:
+                                        ok_args = False
+                                        break
+                                kwargs = {}
+                                for kw in elt.keywords:
+                                    if kw.arg:
+                                        try:
+                                            kwargs[kw.arg] = _ast.literal_eval(kw.value)
+                                        except Exception:
+                                            pass
+                                if ok_args and len(args) >= 5:
+                                    t_params.append({
+                                        "name": args[0],
+                                        "current": args[1],
+                                        "lo": args[2],
+                                        "hi": args[3],
+                                        "step": args[4],
+                                        "kind": kwargs.get("kind", args[5] if len(args) > 5 else "float"),
+                                    })
+                    elif attr in ("TIMEFRAME", "GATE_POLICY", "EXECUTION_RULES", "MAX_POSITIONS", "PARTIAL_STAGES", "ALLOW_REVERSAL", "EOD_FLATTEN"):
+                        try:
+                            class_attrs[attr] = _ast.literal_eval(stmt.value)
+                        except Exception:
+                            pass
+                break
+        except Exception:
+            pass
+
+    exec_rules = strategy_entry.get("execution_rules")
+    if exec_rules is None:
+        exec_rules = class_attrs.get("EXECUTION_RULES") or {}
+    return {
+        "timeframe": strategy_entry.get("timeframe") or class_attrs.get("TIMEFRAME"),
+        "gate_policy": strategy_entry.get("gate_policy") or class_attrs.get("GATE_POLICY") or "legacy",
+        "max_positions": strategy_entry.get("max_positions") or class_attrs.get("MAX_POSITIONS"),
+        "partial_stages": strategy_entry.get("partial_stages") if strategy_entry.get("partial_stages") is not None else class_attrs.get("PARTIAL_STAGES"),
+        "tunable_params": t_params,
+        "execution_rules": exec_rules,
+        "editable_execution_keys": ["min_rr", "rr", "min_confidence", "max_open", "max_entry_drift_r", "sl_mult", "use_bias", "use_mtf"],
+    }
+
+
+def _compact_code_for_council(code_snippet: str, limit: int = 9500) -> str:
+    """Keep the full Strategy class and generate() body intact when sending code to AI Council."""
+    src = (code_snippet or "").strip()
+    if len(src) <= limit:
+        return src
+    # Drop verbose leading module docstring if needed so generate() fits cleanly
+    stripped = re.sub(r'^\s*(?:"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\')\s*', "", src, count=1).strip()
+    if len(stripped) <= limit:
+        return stripped
+    return stripped[:limit]
+
+
+def _build_new_strategy_council_payload(strategy_entry: dict, code_snippet: str = "") -> dict:
+    """Construct complete, unit-clear payload for Council v2 new_strategy_review."""
+    sid = strategy_entry.get("id", "")
+    sname = strategy_entry.get("name", sid)
+    src_code = code_snippet or ""
+    if not src_code and strategy_entry.get("py_file"):
+        try:
+            p = Path(strategy_entry["py_file"])
+            if p.exists():
+                src_code = p.read_text(encoding="utf-8")
+        except Exception:
+            pass
+
+    risk_val = strategy_entry.get("risk_per_trade")
+    payload = {
+        "type": "new_strategy_review",
+        "strategy": sname,
+        "strategy_id": sid,
+        "instruments": strategy_entry.get("instruments") or [],
+        "timeframe": strategy_entry.get("timeframe", "M15"),
+        "market": strategy_entry.get("market", "auto"),
+        "idea": strategy_entry.get("idea") or strategy_entry.get("description") or "",
+        "adapter": strategy_entry.get("adapter"),
+        "gate_policy": strategy_entry.get("gate_policy", "legacy"),
+        "max_positions": strategy_entry.get("max_positions"),
+        "risk_per_trade_pct": risk_val,
+        "risk_per_trade_note": (
+            f"CRAVE risk_per_trade={risk_val} means {risk_val}% of account equity per trade (percentage unit, NOT {float(risk_val) * 100:.0f}%)."
+            if isinstance(risk_val, (int, float)) else "Uses default streak/risk table (typically 0.5%-1.0% per trade)."
+        ),
+        "ast_warnings": strategy_entry.get("ast_warnings", []),
+        "strategy_schema": _extract_strategy_schema_from_code(src_code, strategy_entry),
+    }
+
+    for k in ("entry_conditions", "exit_conditions", "stop_loss", "take_profit"):
+        v = str(strategy_entry.get(k) or "").strip()
+        if v:
+            payload[k] = v
+
+    if strategy_entry.get("ai_review"):
+        payload["layer2_ast_ai_review"] = strategy_entry["ai_review"]
+
+    if src_code:
+        payload["logic_source"] = "Python Strategy subclass provided in full via code_excerpt and strategy_schema."
+        payload["code_excerpt"] = _compact_code_for_council(src_code, limit=9500)
+    return payload
+
+
 def _trigger_new_strategy_council_and_telegram(strategy_entry: dict, code_snippet: str = ""):
     """Background worker: analyze a newly added strategy via Council v2 and notify Telegram."""
     def _run():
         sid = strategy_entry.get("id", "")
         sname = strategy_entry.get("name", sid)
-        payload = {
-            "type": "new_strategy_review",
-            "strategy": sname,
-            "strategy_id": sid,
-            "instruments": strategy_entry.get("instruments") or [],
-            "timeframe": strategy_entry.get("timeframe", "M15"),
-            "market": strategy_entry.get("market", "auto"),
-            "idea": strategy_entry.get("idea") or strategy_entry.get("description") or "",
-            "adapter": strategy_entry.get("adapter"),
-            "entry_conditions": strategy_entry.get("entry_conditions", ""),
-            "exit_conditions": strategy_entry.get("exit_conditions", ""),
-            "stop_loss": strategy_entry.get("stop_loss", ""),
-            "take_profit": strategy_entry.get("take_profit", ""),
-            "risk_per_trade": strategy_entry.get("risk_per_trade"),
-            "ast_warnings": strategy_entry.get("ast_warnings", []),
-        }
-        if code_snippet:
-            payload["code_excerpt"] = code_snippet[:3000]
+        payload = _build_new_strategy_council_payload(strategy_entry, code_snippet=code_snippet)
 
         review_resp = None
         try:
@@ -2310,6 +2462,9 @@ register_supervisor_routes(app, get_db_agent, log)
 from core.backtest_endpoints import register_backtest_routes
 register_backtest_routes(app, get_db_agent, log)
 
+from core.prop_eval_endpoints import register_prop_eval_routes
+register_prop_eval_routes(app, log)
+
 @app.route("/api/accounts/<acc_id>/strategies", methods=["POST"])
 def api_account_strategies(acc_id):
     from core.backtest_endpoints import _guard
@@ -2502,8 +2657,99 @@ def api_chat():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# /api/optimizer — AI Strategy Optimizer
+# /api/features  &  /api/scanner/opportunities  &  /api/news/trader_status
 # ─────────────────────────────────────────────────────────────────────────────
+
+@app.route("/api/features", methods=["GET", "POST"])
+def api_features():
+    """Get or update persistent operator feature checkboxes (stress test, review, optimizer, scan, news, guards)."""
+    from core.feature_toggles import get_toggles, update_toggles
+    if request.method == "GET":
+        return jsonify({"ok": True, "toggles": get_toggles()})
+    from core.backtest_endpoints import _guard
+    _guard()
+    body = request.get_json(silent=True) or {}
+    try:
+        updated = update_toggles(body)
+    except ValueError as ve:
+        return jsonify({"ok": False, "error": str(ve)}), 400
+    # Sync runtime UniversalScanner state if market_scan toggled
+    try:
+        from engines.universal_scanner import get_universal_scanner
+        us = get_universal_scanner()
+        if updated.get("market_scan") and not getattr(us, "_running", False):
+            us.start()
+        elif not updated.get("market_scan") and getattr(us, "_running", False):
+            us.stop()
+    except Exception:
+        pass
+    try:
+        _sse_broadcast("feature_toggles", updated)
+    except Exception:
+        pass
+    push_council("Controls", f"Updated toggles: scan={updated.get('market_scan')}, news={updated.get('news_trading_mode')}, stress={updated.get('strategy_stress_test')}, review={updated.get('backtest_review')}")
+    return jsonify({"ok": True, "toggles": updated})
+
+
+@app.route("/api/scanner/opportunities", methods=["GET"])
+def api_scanner_opportunities():
+    """Return ranked opportunity scan results from UniversalScanner + InstrumentScanner (scan-only, never bypasses live_ready)."""
+    from core.feature_toggles import is_enabled
+    scan_on = is_enabled("market_scan", False)
+    refresh = request.args.get("refresh") == "1"
+    univ_rows = []
+    inst_rows = []
+    try:
+        from engines.universal_scanner import get_universal_scanner, MT5_TRADEABLE
+        us = get_universal_scanner()
+        if scan_on and (refresh or not us.get_full_rankings()):
+            us.force_scan()
+        for r in (us.get_full_rankings() or [])[:25]:
+            sym = r.get("symbol", "")
+            univ_rows.append({
+                "symbol": sym,
+                "score": r.get("composite_score", 0),
+                "atr_score": r.get("atr_score", 0),
+                "adx_score": r.get("adx_score", 0),
+                "momentum_score": r.get("momentum_score", 0),
+                "news_score": r.get("news_score", 0),
+                "direction": r.get("direction", "neutral"),
+                "mt5_tradeable": sym in MT5_TRADEABLE or sym == "XAUUSD=X",
+            })
+    except Exception as exc:
+        log.debug(f"[ScannerAPI] UniversalScanner skip: {exc}")
+    try:
+        from engines.instrument_scanner import scanner
+        if refresh and not scanner._today_ranking:
+            scanner.run_daily_scan()
+        inst_rows = list(scanner._today_ranking or [])[:15]
+    except Exception:
+        pass
+    return jsonify({
+        "ok": True,
+        "market_scan_enabled": scan_on,
+        "universal_opportunities": univ_rows,
+        "daily_instruments": inst_rows,
+    })
+
+
+@app.route("/api/news/trader_status", methods=["GET"])
+def api_news_trader_status():
+    """Return NewsTrader mode, active straddles, and recent news/X signal log."""
+    try:
+        from intelligence.news_trader import get_news_trader
+        return jsonify({"ok": True, **get_news_trader().get_status()})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# /api/optimizer — AI Strategy Optimizer (with live per-agent SSE workflow)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_opt_runs_lock = threading.Lock()
+_opt_runs: dict = {}
+
 
 @app.route("/api/optimizer/propose", methods=["GET"])
 def api_optimizer_propose():
@@ -2511,14 +2757,52 @@ def api_optimizer_propose():
     db = get_db_agent()
     all_strats = _list_strategies()
 
+    # Map latest backtest job per strategy ref/id
+    latest_bt_by_ref = {}
+    all_jobs = []
+    try:
+        from backtesting.pipeline import store as _bt_store
+        all_jobs = _bt_store.list_jobs(50)
+        for j in all_jobs:
+            ref = str(j.get("strategy_ref") or "")
+            if ref and ref not in latest_bt_by_ref:
+                latest_bt_by_ref[ref] = j
+            if ref.startswith("custom:"):
+                cid = ref.split(":", 1)[1]
+                if cid not in latest_bt_by_ref:
+                    latest_bt_by_ref[cid] = j
+    except Exception:
+        pass
+
+    strategy_rows = []
     inconsistent_strats = []
     for s in all_strats:
-        bt = s.get("static_backtest", {})
-        exp_r = bt.get("expectancy_r", 0) or 0
-        win_r = bt.get("win_rate", 0) or 0
-        if not s.get("live_ready") and exp_r > 0:
+        sid = s["id"]
+        bt = s.get("static_backtest", {}) or {}
+        lj = latest_bt_by_ref.get(sid) or latest_bt_by_ref.get(s.get("adapter", ""))
+        lj_sum = (lj or {}).get("summary") or {}
+        exp_r = bt.get("expectancy_r") if bt.get("expectancy_r") is not None else lj_sum.get("expectancy_r")
+        win_r = bt.get("win_rate") if bt.get("win_rate") is not None else lj_sum.get("win_rate")
+        verdict = (lj or {}).get("verdict") or s.get("status") or "pending_backtest"
+        strategy_rows.append({
+            "id": sid,
+            "name": s.get("name", sid),
+            "timeframe": s.get("timeframe", "15m"),
+            "instruments": s.get("instruments") or [],
+            "enabled": bool(s.get("enabled", True)),
+            "live_ready": bool(s.get("live_ready", False)),
+            "status": s.get("status", "pending_backtest"),
+            "latest_verdict": verdict,
+            "latest_job_id": (lj or {}).get("id"),
+            "expectancy_r": exp_r,
+            "win_rate": win_r,
+            "profit_factor": bt.get("profit_factor") if bt.get("profit_factor") is not None else lj_sum.get("profit_factor"),
+            "robustness_score": bt.get("robustness_score") if bt.get("robustness_score") is not None else lj_sum.get("robustness_score"),
+            "params": s.get("params") or {},
+        })
+        if not s.get("live_ready") and (exp_r or 0) > 0 and verdict != "ROBUST":
             inconsistent_strats.append({
-                "strategy_id":   s["id"],
+                "strategy_id":   sid,
                 "strategy_name": s["name"],
                 "issue":         "INCONSISTENT WFO — needs parameter optimization",
                 "expectancy_r":  exp_r,
@@ -2526,22 +2810,18 @@ def api_optimizer_propose():
             })
 
     # Also pull recent failing/negative backtests from backtest_runs.db
-    try:
-        from backtesting.pipeline import store as _bt_store
-        for j in _bt_store.list_jobs(25):
-            v = j.get("verdict") or ""
-            if v in ("NEGATIVE", "INCONCLUSIVE_LOW_SAMPLE") or v.startswith("FAILED"):
-                summ = j.get("summary") or {}
-                inconsistent_strats.append({
-                    "strategy_id":   j.get("strategy_ref"),
-                    "strategy_name": f"{j.get('strategy_name')} ({j.get('symbol')})",
-                    "issue":         f"Backtest {v} (ret={summ.get('return_pct',0):+.2f}%, exp={summ.get('expectancy_r',0):+.3f}R)",
-                    "expectancy_r":  summ.get("expectancy_r"),
-                    "win_rate":      summ.get("win_rate"),
-                    "job_id":        j.get("id"),
-                })
-    except Exception:
-        pass
+    for j in all_jobs[:25]:
+        v = j.get("verdict") or ""
+        if v in ("NEGATIVE", "INCONCLUSIVE_LOW_SAMPLE") or v.startswith("FAILED"):
+            summ = j.get("summary") or {}
+            inconsistent_strats.append({
+                "strategy_id":   j.get("strategy_ref"),
+                "strategy_name": f"{j.get('strategy_name')} ({j.get('symbol')})",
+                "issue":         f"Backtest {v} (ret={summ.get('return_pct',0):+.2f}%, exp={summ.get('expectancy_r',0):+.3f}R)",
+                "expectancy_r":  summ.get("expectancy_r"),
+                "win_rate":      summ.get("win_rate"),
+                "job_id":        j.get("id"),
+            })
 
     degrading = []
     closed_trades = []
@@ -2552,7 +2832,7 @@ def api_optimizer_propose():
                 if s.get("live_ready"):
                     rows = db.query(
                         "SELECT COUNT(*) as n, SUM(CASE WHEN r_multiple > 0 THEN 1 ELSE 0 END) as wins "
-                        "FROM trades WHERE node=? AND is_paper=0 AND close_time > datetime('now','-30 days')",
+                        "FROM trades WHERE strategy_id=? AND is_paper=0 AND close_time > datetime('now','-30 days')",
                         (s["id"],)
                     ) or []
                     if rows and (rows[0].get("n") or 0) >= 5:
@@ -2572,16 +2852,18 @@ def api_optimizer_propose():
         except Exception:
             pass
 
-    pending_count = len([s for s in all_strats if not s.get("live_ready")])
+    pending_count = len([s for s in all_strats if not s.get("live_ready") and s.get("enabled", True)])
 
     return jsonify({
         "status":            "ready",
         "proposals_pending": pending_count,
+        "strategies":        strategy_rows,
         "inconsistent_strategies": inconsistent_strats[:8],
         "degrading_strategies":    degrading[:5],
         "closed_trades_analyzed":  len(closed_trades),
         "summary": {
             "total_strategies":      len(all_strats),
+            "enabled_strategies":    sum(1 for s in all_strats if s.get("enabled", True)),
             "live_ready":            sum(1 for s in all_strats if s.get("live_ready") and s.get("enabled", True)),
             "needs_optimization":    len(inconsistent_strats),
             "degrading":             len(degrading),
@@ -2591,17 +2873,21 @@ def api_optimizer_propose():
         "_note": "Optimizer proposals based on real WFO results, backtest snapshots, and closed trades.",
     })
 
-@app.route("/api/optimizer/run", methods=["POST"])
-def api_optimizer_run():
-    """Run AI Council optimization over strategies, closed trades, and backtest results."""
-    from core.backtest_endpoints import _guard, submit_backtest
-    _guard()
-    body = request.get_json(silent=True) or {}
-    sid = (body.get("strategy_id") or "").strip()
-    run_bt = bool(body.get("run_backtest", False))
-    notify_tg = bool(body.get("notify_telegram", True))
 
-    strat = _get_strategy(sid) if sid else None
+def _build_optimizer_payload(sid: str, strategy_ids: list) -> tuple[dict, Optional[dict]]:
+    all_strats = _list_strategies()
+    selected_strats = []
+    if strategy_ids:
+        id_set = set(strategy_ids)
+        selected_strats = [s for s in all_strats if s.get("id") in id_set or s.get("adapter") in id_set]
+    elif sid:
+        st = _get_strategy(sid)
+        if st:
+            selected_strats = [st]
+    else:
+        selected_strats = [s for s in all_strats if s.get("enabled", True)]
+
+    strat = selected_strats[0] if len(selected_strats) == 1 else None
     db = get_db_agent()
     closed = db.get_recent_trades(limit=30) if db else []
     autopsies = []
@@ -2615,8 +2901,11 @@ def api_optimizer_run():
     bt_jobs = []
     try:
         from backtesting.pipeline import store as _bt_store
-        for j in _bt_store.list_jobs(15):
-            if not sid or j.get("strategy_ref") == sid or j.get("strategy_ref") == (strat or {}).get("adapter"):
+        sel_refs = {s["id"] for s in selected_strats} | {str(s.get("adapter") or "") for s in selected_strats}
+        for j in _bt_store.list_jobs(25):
+            jref = str(j.get("strategy_ref") or "")
+            jcid = jref.split(":", 1)[1] if jref.startswith("custom:") else jref
+            if not selected_strats or jref in sel_refs or jcid in sel_refs:
                 bt_jobs.append({
                     "job_id": j.get("id"),
                     "strategy": j.get("strategy_name"),
@@ -2627,12 +2916,43 @@ def api_optimizer_run():
     except Exception:
         pass
 
+    # Attach tunable ParamSpec schema & code excerpt when optimizing a single strategy
+    schema = {}
+    code_excerpt = ""
+    if strat:
+        try:
+            from backtesting.pipeline.strategies import resolve as _resolve_strat
+            sobj, _ = _resolve_strat(strat["id"], (strat.get("instruments") or [None])[0])
+            schema = {
+                "timeframe": strat.get("timeframe") or getattr(sobj, "TIMEFRAME", None),
+                "gate_policy": strat.get("gate_policy") or getattr(sobj, "GATE_POLICY", "agnostic"),
+                "max_positions": strat.get("max_positions", getattr(sobj, "MAX_POSITIONS", 1)),
+                "execution_rules": strat.get("execution_rules") or getattr(sobj, "EXECUTION_RULES", {}),
+                "tunable_params": [
+                    {"name": sp.name, "current": (strat.get("params") or {}).get(sp.name, sp.default),
+                     "lo": sp.lo, "hi": sp.hi, "kind": sp.kind}
+                    for sp in getattr(sobj, "PARAMS", ())
+                ],
+            }
+            if strat.get("py_file") and Path(strat["py_file"]).exists():
+                code_excerpt = Path(strat["py_file"]).read_text(encoding="utf-8")[:6000]
+        except Exception:
+            pass
+
+    disp_name = (
+        strat.get("name") if strat
+        else (", ".join(s.get("name", s["id"]) for s in selected_strats[:4]) or "Portfolio Strategies")
+    )
     payload = {
         "type": "strategy_optimization",
-        "strategy": (strat or {}).get("name") or sid or "Portfolio Strategies",
-        "strategy_id": sid or "all",
-        "strategy_config": strat,
-        "backtest_results": bt_jobs[:6],
+        "strategy": disp_name,
+        "strategy_id": strat["id"] if strat else (",".join(s["id"] for s in selected_strats) or "all"),
+        "strategy_config": strat or [{"id": s["id"], "name": s["name"], "timeframe": s.get("timeframe"),
+                                      "instruments": s.get("instruments"), "params": s.get("params"), "status": s.get("status")}
+                                     for s in selected_strats],
+        "strategy_schema": schema,
+        "code_excerpt": code_excerpt,
+        "backtest_results": bt_jobs[:8],
         "closed_trades_summary": [
             {"symbol": t.get("symbol"), "direction": t.get("direction"), "r": t.get("r_multiple"), "outcome": t.get("outcome"), "grade": t.get("grade")}
             for t in closed[:20]
@@ -2642,29 +2962,138 @@ def api_optimizer_run():
             for a in autopsies[:6]
         ],
     }
+    return payload, strat
 
-    from intelligence.council_v2.debate_engine import get_debate_engine
-    review = get_debate_engine().review_strategy(payload)
 
-    queued_jobs = []
-    if run_bt and sid:
+@app.route("/api/optimizer/status/<run_id>", methods=["GET"])
+def api_optimizer_status(run_id: str):
+    """Polling fallback for live AI Optimizer workflow state & per-agent progress."""
+    with _opt_runs_lock:
+        rec = _opt_runs.get(run_id)
+        if not rec:
+            return jsonify({"ok": False, "error": "run_id not found"}), 404
+        return jsonify({"ok": True, **rec})
+
+
+@app.route("/api/optimizer/run", methods=["POST"])
+def api_optimizer_run():
+    """Run AI Council optimization (streams live per-agent events via /api/stream SSE + /api/optimizer/status/<run_id>)."""
+    from core.backtest_endpoints import _guard, submit_backtest
+    from core.feature_toggles import is_enabled as _ft_on
+    import uuid as _uuid
+    _guard()
+    if not _ft_on("strategy_optimizer", True):
+        return jsonify({"ok": False, "error": "Strategy Optimizer is disabled in Feature Controls."}), 409
+
+    body = request.get_json(silent=True) or {}
+    sid = (body.get("strategy_id") or "").strip()
+    raw_ids = body.get("strategy_ids") or []
+    if isinstance(raw_ids, str):
+        raw_ids = [x.strip() for x in raw_ids.split(",") if x.strip()]
+    strategy_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
+    run_bt = bool(body.get("run_backtest", False))
+    notify_tg = bool(body.get("notify_telegram", True))
+    is_async = bool(body.get("async", False))
+
+    payload, strat = _build_optimizer_payload(sid, strategy_ids)
+    run_id = "opt_" + _uuid.uuid4().hex[:10]
+
+    def _emit_opt(stage: str, data: dict):
+        ev = {
+            "run_id": run_id,
+            "stage": stage,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            **data,
+        }
+        with _opt_runs_lock:
+            rec = _opt_runs.get(run_id)
+            if rec is not None:
+                rec["events"].append(ev)
+                rec["stage"] = stage
+                if stage == "agent_start":
+                    rec["agents"][data.get("agent", "")] = {"status": "thinking", "provider": data.get("provider")}
+                elif stage == "agent_done":
+                    ag = data.get("agent", "")
+                    rec["agents"][ag] = {"status": "done", **(data.get("data") or {})}
+                elif stage == "director_start":
+                    rec["agents"]["Director"] = {"status": "thinking"}
+                elif stage == "director_done":
+                    res_d = data.get("result") or {}
+                    rec["agents"]["Director"] = {
+                        "status": "done",
+                        "recommendation": res_d.get("recommendation"),
+                        "confidence": res_d.get("confidence"),
+                        "summary": res_d.get("summary"),
+                        "suggested_changes": res_d.get("suggested_changes"),
+                    }
         try:
-            jid = submit_backtest(sid)
-            queued_jobs.append(jid)
-        except Exception as exc:
-            log.warning(f"[Optimizer] Verification backtest submit failed: {exc}")
-
-    if notify_tg:
-        try:
-            from backtesting.pipeline import notify as _bt_notify
-            msg = _bt_notify.format_council_telegram(f"Strategy Optimizer — {payload['strategy']}", review)
-            if not _bt_notify.send_telegram(msg):
-                from interfaces.telegram_interface import tg
-                tg.send(msg, dedup=False)
+            _sse_broadcast("optimizer_event", ev)
         except Exception:
             pass
 
-    return jsonify({"ok": True, "review": review, "queued_backtests": queued_jobs})
+    def _execute_opt():
+        from intelligence.council_v2.debate_engine import get_debate_engine
+        try:
+            review = get_debate_engine().review_strategy(payload, on_event=_emit_opt)
+            queued_jobs = []
+            if run_bt:
+                targets = strategy_ids or ([sid] if sid else [])
+                for tid in targets[:3]:
+                    try:
+                        queued_jobs.append(submit_backtest(tid))
+                    except Exception as exc:
+                        log.warning(f"[Optimizer] Verification backtest submit failed for {tid}: {exc}")
+            if notify_tg:
+                try:
+                    from backtesting.pipeline import notify as _bt_notify
+                    msg = _bt_notify.format_council_telegram(f"Strategy Optimizer — {payload['strategy']}", review)
+                    if not _bt_notify.send_telegram(msg):
+                        from interfaces.telegram_interface import tg
+                        tg.send(msg, dedup=False)
+                except Exception:
+                    pass
+            with _opt_runs_lock:
+                if run_id in _opt_runs:
+                    _opt_runs[run_id]["status"] = "completed"
+                    _opt_runs[run_id]["review"] = review
+                    _opt_runs[run_id]["queued_backtests"] = queued_jobs
+            _emit_opt("completed", {"review": review, "queued_backtests": queued_jobs})
+            push_council("Optimizer", f"[{payload['strategy']}] Verdict={review.get('recommendation','?').upper()} ({review.get('confidence',0)}%)")
+            return review, queued_jobs
+        except Exception as exc:
+            with _opt_runs_lock:
+                if run_id in _opt_runs:
+                    _opt_runs[run_id]["status"] = "failed"
+                    _opt_runs[run_id]["error"] = str(exc)
+            _emit_opt("error", {"error": str(exc)})
+            raise
+
+    with _opt_runs_lock:
+        # Keep bounded history of last 12 optimizer runs
+        if len(_opt_runs) > 12:
+            oldest = list(_opt_runs.keys())[:-12]
+            for k in oldest:
+                _opt_runs.pop(k, None)
+        _opt_runs[run_id] = {
+            "run_id": run_id,
+            "strategy": payload["strategy"],
+            "strategy_id": payload["strategy_id"],
+            "status": "running",
+            "stage": "queued",
+            "agents": {},
+            "events": [],
+            "review": None,
+            "queued_backtests": [],
+            "error": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    if is_async:
+        threading.Thread(target=_execute_opt, daemon=True, name=f"Opt-{run_id}").start()
+        return jsonify({"ok": True, "async": True, "run_id": run_id, "strategy": payload["strategy"]}), 202
+
+    review, queued_jobs = _execute_opt()
+    return jsonify({"ok": True, "run_id": run_id, "review": review, "queued_backtests": queued_jobs})
 
 def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
                                           suggestions: list,
@@ -3049,8 +3478,19 @@ def api_admin():
     except Exception:
         pass
 
+    sb_health = {"configured": False, "connected": False, "pusher_running": False, "host": ""}
+    try:
+        from dashboard.supabase_pusher import get_pusher
+        p = get_pusher()
+        if (os.environ.get("SUPABASE_URL") and (os.environ.get("SUPABASE_SERVICE_KEY") or os.environ.get("SUPABASE_KEY"))) and not p._running and not os.environ.get("PYTEST_CURRENT_TEST"):
+            p.start()
+        sb_health = p.get_health()
+    except Exception as _sbe:
+        sb_health["error"] = str(_sbe)
+
     return jsonify({
         "connection":         conn,
+        "supabase":           sb_health,
         "git_hash":           git_hash,
         "db_size_mb":         db_mb,
         "nodes":              nodes,
@@ -3148,6 +3588,20 @@ def api_supabase_config():
             "crave_alerts",
         ] if configured else [],
     })
+
+@app.route("/api/supabase/sync", methods=["GET", "POST"])
+def api_supabase_sync():
+    """Return Supabase cloud health or trigger an immediate SQLite + file state sync to Supabase."""
+    from dashboard.supabase_pusher import get_pusher
+    p = get_pusher()
+    if request.method == "POST":
+        from core.backtest_endpoints import _guard
+        _guard()
+        if not p._running and not os.environ.get("PYTEST_CURRENT_TEST"):
+            p.start()
+        res = p.sync_all_local_to_cloud(get_db_agent())
+        return jsonify({**res, "health": p.get_health(force_probe=True)}), (200 if res.get("ok") else 503)
+    return jsonify({"ok": True, "health": p.get_health(force_probe=True)})
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -5043,6 +5497,16 @@ if __name__ == "__main__":
         print(f" [OK]  {sz:.1f}MB | {n} trades")
     else:
         print(" [WARN]  DB not accessible")
+
+    try:
+        from dashboard.supabase_pusher import get_pusher
+        p = get_pusher()
+        p.start()
+        sh = p.get_health()
+        if sh.get("configured"):
+            print(f"[SB]  Supabase cloud sync: {'CONNECTED' if sh.get('connected') else 'STARTING'} ({sh.get('host')})")
+    except Exception:
+        pass
 
     port = int(os.environ.get("SERVER_PORT", 8765))
     profile_str = f" (Profile: {profile})" if profile else ""

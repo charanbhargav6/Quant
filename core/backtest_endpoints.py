@@ -15,7 +15,7 @@ the GIL, the trading loop, or the live MT5 session.
 """
 import json, logging, os, re, subprocess, sys, threading, time
 from urllib.parse import urlparse
-from flask import Response, abort, jsonify, request
+from flask import Response, abort, jsonify, make_response, request, send_file
 from backtesting.pipeline import settings as S, store
 from backtesting.pipeline import strategies as strat_mod
 
@@ -96,16 +96,40 @@ def submit_backtest(strategy_ref, symbol=None, days=None, **opts):
     symbols = opts.get("symbols") or []
     if isinstance(symbols, str):
         symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    raw_srefs = opts.get("strategy_refs") or []
+    if isinstance(raw_srefs, str):
+        raw_srefs = [s.strip() for s in raw_srefs.split(",") if s.strip()]
+    strategy_refs = [str(x).strip() for x in raw_srefs if str(x).strip()]
+    if not strategy_refs and "," in str(strategy_ref or ""):
+        strategy_refs = [x.strip() for x in str(strategy_ref).split(",") if x.strip()]
+    if not strategy_refs:
+        strategy_refs = [str(strategy_ref).strip()]
+    primary_ref = strategy_refs[0]
     primary_sym = symbol or (symbols[0] if symbols else None)
-    strat, info = strat_mod.resolve(strategy_ref, primary_sym)
+    strat, info = strat_mod.resolve(primary_ref, primary_sym)
+    job_name = info["name"]
+    if len(strategy_refs) >= 2:
+        resolved_names = []
+        for sref in strategy_refs:
+            _, sinfo = strat_mod.resolve(sref, primary_sym)
+            resolved_names.append(sinfo["name"])
+        opts["strategy_refs"] = strategy_refs
+        job_name = " + ".join(resolved_names[:3]) + (f" (+{len(resolved_names) - 3})" if len(resolved_names) > 3 else "")
+        if not opts.get("timeframe"):
+            opts["timeframe"] = "auto"
+    if not opts.get("timeframe"):
+        decl_tf = str(getattr(strat, "TIMEFRAME", None) or info.get("timeframe") or "15m").strip().lower()
+        opts["timeframe"] = decl_tf if decl_tf in S.BAR_MINUTES_MAP else "15m"
     days = int(days or S.DEFAULT_DAYS)
     if not (S.MIN_DAYS <= days <= S.MAX_DAYS): raise ValueError(f"days must be {S.MIN_DAYS}-{S.MAX_DAYS}")
     if len(symbols) >= 2:
         opts["symbols"] = symbols
         display_sym = ",".join(symbols)
+    elif len(strategy_refs) >= 2:
+        display_sym = primary_sym or "AUTO"
     else:
         display_sym = primary_sym or info["symbol"]
-    jid = store.create_job(strategy_ref, display_sym, days, opts, info["name"], info.get("lineage_id"))
+    jid = store.create_job(primary_ref, display_sym, days, opts, job_name, info.get("lineage_id"))
     get_manager()
     return jid
 
@@ -187,15 +211,21 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
     @app.route("/api/backtests/run", methods=["POST"])
     def bt_run():
         _guard(); b = request.get_json(silent=True) or {}
-        ref = str(b.get("strategy_ref", "")).strip()
+        raw_srefs = b.get("strategy_refs") or []
+        if isinstance(raw_srefs, str):
+            raw_srefs = [s.strip() for s in raw_srefs.split(",") if s.strip()]
+        strategy_refs = [str(s).strip() for s in raw_srefs if str(s).strip()]
+        ref = str(b.get("strategy_ref", "")).strip() or (strategy_refs[0] if strategy_refs else "")
         if not ref: return jsonify({"error": "strategy_ref required"}), 400
         try:
             days = int(b.get("days") or S.DEFAULT_DAYS)
             if not (S.MIN_DAYS <= days <= S.MAX_DAYS): return jsonify({"error": f"days must be {S.MIN_DAYS}-{S.MAX_DAYS}"}), 400
             mode = b.get("data_mode", "ticks")
             if mode not in ("ticks", "m1"): return jsonify({"error": "data_mode must be ticks or m1"}), 400
-            tf = b.get("timeframe", "15m")
-            if tf not in S.BAR_MINUTES_MAP: return jsonify({"error": f"timeframe must be one of {list(S.BAR_MINUTES_MAP)}"}), 400
+            tf_raw = (b.get("timeframe") or "").strip().lower()
+            if tf_raw and tf_raw != "auto" and tf_raw not in S.BAR_MINUTES_MAP:
+                return jsonify({"error": f"timeframe must be 'auto' or one of {list(S.BAR_MINUTES_MAP)}"}), 400
+            tf = tf_raw or None
             # Optional explicit date range (ISO date strings YYYY-MM-DD)
             start_date = b.get("start_date") or None; end_date = b.get("end_date") or None
             if start_date or end_date:
@@ -229,8 +259,20 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             if sizing_mode not in ("additive_r", "compounding"):
                 return jsonify({"error": "sizing_mode must be additive_r or compounding"}), 400
 
+            try:
+                from core.feature_toggles import is_enabled as _ft_on
+                _stress_default = _ft_on("strategy_stress_test", True)
+                _review_default = _ft_on("backtest_review", True)
+            except Exception:
+                _stress_default = True
+                _review_default = True
+
+            if not friction_profile and _stress_default and b.get("strict_stress"):
+                friction_profile = "conservative"
+
             jid = submit_backtest(
                 ref, (b.get("symbol") or None), days,
+                strategy_refs=strategy_refs or None,
                 symbols=symbols_raw or None,
                 data_mode=mode, cache_only=bool(b.get("cache_only")),
                 timeframe=tf, start_date=start_date, end_date=end_date,
@@ -248,6 +290,9 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 spread_units=(b.get("spread_units") or "auto"),
                 point=(float(b["point"]) if b.get("point") not in (None, "") else None),
                 holdout_isolate=(bool(b["holdout_isolate"]) if "holdout_isolate" in b else S.HOLDOUT_ISOLATE),
+                wfo_plateau=bool(b.get("wfo_plateau", False)),
+                price_path_mc=(bool(b["price_path_mc"]) if "price_path_mc" in b else _stress_default),
+                council_review=(bool(b["council_review"]) if "council_review" in b else _review_default),
                 mt5_trigger=mt5_trigger, mt5_ea=mt5_ea,
                 mt5_terminal=mt5_terminal, mt5_relaunch=mt5_relaunch,
             )
@@ -280,13 +325,16 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
 
     @app.route("/api/backtests/<job_id>/export", methods=["GET"])
     def bt_export(job_id):
-        """Download or view firm-level backtest Tear Sheet (format=json|html|csv; inline=1 opens in browser)."""
+        """Download or view firm-level backtest Tear Sheet (format=json|html|csv|md|workbench; inline=1 opens in browser)."""
         _validate_job_id(job_id)
         fmt = (request.args.get("format") or "json").strip().lower()
         inline = str(request.args.get("inline") or "").lower() in ("1", "true", "yes")
-        if fmt not in ("json", "html", "csv"):
-            return jsonify({"error": "format must be json, html, or csv"}), 400
-        from backtesting.pipeline.report import build_firm_report, render_firm_html, render_trades_csv
+        if fmt not in ("json", "html", "csv", "md", "workbench"):
+            return jsonify({"error": "format must be json, html, csv, md, or workbench"}), 400
+        from backtesting.pipeline.report import (
+            build_firm_report, render_firm_html, render_trades_csv,
+            render_markdown_report, render_workbench_payload,
+        )
         rep = build_firm_report(job_id)
         if not rep:
             return jsonify({"error": "not found"}), 404
@@ -298,6 +346,14 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 render_trades_csv(rep),
                 mimetype="text/csv",
                 headers={"Content-Disposition": f'attachment; filename="CRAVE_Trades_{job_id}.csv"'},
+            )
+        if fmt == "md":
+            hdrs = {} if inline else {"Content-Disposition": f'attachment; filename="CRAVE_TearSheet_{job_id}.md"'}
+            return Response(render_markdown_report(rep), mimetype="text/markdown; charset=utf-8", headers=hdrs)
+        if fmt == "workbench":
+            return Response(
+                json.dumps(render_workbench_payload(rep), indent=1, default=str),
+                mimetype="application/json",
             )
         return Response(
             json.dumps(rep, indent=2, default=str),
@@ -430,3 +486,15 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             "terminals": terminals,
             "replay_csv": get_replay_csv_status(),
         })
+
+    @app.route("/robustness-desk", methods=["GET"])
+    def bt_robustness_desk():
+        """Serve interactive CRAVE WFO / Monte-Carlo Robustness Desk workbench."""
+        desk = S.ROOT / "dashboard" / "robustness_desk.html"
+        if not desk.exists():
+            abort(404)
+        r = make_response(send_file(str(desk)))
+        r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        r.headers["Pragma"] = "no-cache"
+        r.headers["Expires"] = "0"
+        return r

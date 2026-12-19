@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CRAVE Robustness Desk — Walk-Forward &amp; Monte Carlo</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);--bg:#0b0e13;--pn:#121722;--ln:#1f2735;--tx:#d6dde8;--mu:#7d8aa0;--up:#26c281;--dn:#ef5a5a;--ac:#f0b429;color-scheme:dark}
+@media(prefers-color-scheme:light){:root:not([data-theme=dark]){--bg:#f2f4f8;--pn:#fff;--ln:#d9dfe8;--tx:#1a2230;--mu:#5c6a80;--up:#0e9f64;--dn:#d23b3b;--ac:#b7790b;color-scheme:light}}
+:root[data-theme=dark]{--bg:#0b0e13;--pn:#121722;--ln:#1f2735;--tx:#d6dde8;--mu:#7d8aa0;--up:#26c281;--dn:#ef5a5a;--ac:#f0b429}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:13px/1.45 ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+header{display:flex;gap:16px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--ln);background:var(--pn);flex-wrap:wrap}
+header b{color:var(--ac);letter-spacing:.12em}header span{color:var(--mu)}#stat{margin-left:auto;color:var(--mu)}
+.wrap{display:grid;grid-template-columns:270px 1fr;gap:12px;padding:12px}
+aside,.card{background:var(--pn);border:1px solid var(--ln);border-radius:4px;padding:12px}
+aside label{display:block;color:var(--mu);font-size:11px;text-transform:uppercase;margin:9px 0 3px}
+input,select{width:100%;background:var(--bg);color:var(--tx);border:1px solid var(--ln);border-radius:3px;padding:6px;font:inherit}
+input[type=checkbox]{width:auto}.row{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button{width:100%;margin-top:12px;padding:9px;background:var(--ac);color:#000;border:0;border-radius:3px;font:inherit;font-weight:700;cursor:pointer}
+button.s{background:none;color:var(--ac);border:1px solid var(--ac)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:12px}
+.k{background:var(--pn);border:1px solid var(--ln);border-radius:4px;padding:8px 10px}.k i{display:block;font-style:normal;color:var(--mu);font-size:10px;text-transform:uppercase}.k b{font-size:18px}
+.g2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}.card h3{margin:0 0 8px;font-size:11px;color:var(--mu);text-transform:uppercase;letter-spacing:.08em}
+.cv{position:relative;height:240px}.sc{overflow-x:auto}table{border-collapse:collapse;width:100%;white-space:nowrap}
+th,td{padding:4px 8px;text-align:right;border-bottom:1px solid var(--ln)}th{color:var(--mu);font-weight:400}td:nth-child(2),th:nth-child(2){text-align:left}
+.up{color:var(--up)}.dn{color:var(--dn)}.tl{position:relative;width:140px;height:8px;background:var(--bg)}.tl i,.tl b{position:absolute;top:0;height:8px}.tl i{background:#4a7bd0}.tl b{background:var(--ac)}
+@media(max-width:900px){.wrap{grid-template-columns:1fr}.g2{grid-template-columns:1fr}}
+</style></head><body>
+<header><b>CRAVE ROBUSTNESS DESK</b><span>Walk-Forward · Monte Carlo · Sensitivity</span><span id="stat">idle</span></header>
+<div class="wrap"><aside>
+<label>Data</label><select id="src"><option value="sine">Synthetic: sine + trend (known edge)</option><option value="gbm">Synthetic: GBM noise (must fail)</option><option value="csv">Upload OHLCV CSV</option><option value="json">Load Exported JSON Report</option><option value="crave">CRAVE Backtest Job (API)</option></select>
+<input type="file" id="file" accept=".csv,.json" style="display:none;margin-top:6px">
+<div id="crave-box" style="display:none;margin-top:6px"><select id="crave-job"></select></div>
+<label>Strategy</label><select id="st"><option value="ma">Dual MA crossover</option><option value="rsi">RSI mean reversion</option></select>
+<div class="row"><div><label>IS bars</label><input id="isb" type="number" value="750"></div><div><label>OOS bars</label><input id="oos" type="number" value="250"></div></div>
+<div class="row"><div><label>Min trades</label><input id="mt" type="number" value="10"></div><div><label>Objective</label><select id="obj"><option>calmar</option><option>sharpe</option></select></div></div>
+<div class="row"><div><label>Cost bps/side</label><input id="cost" type="number" value="7"></div><div><label>Seed</label><input id="seed" type="number" value="1"></div></div>
+<label><input type="checkbox" id="anc"> Anchored IS window</label>
+<label><input type="checkbox" id="sp"> Show 150 raw MC paths (spaghetti)</label>
+<div class="row"><div><label>MC sims</label><input id="sims" type="number" value="5000"></div><div><label>Risk / trade</label><input id="rf" type="number" step=".1" value="1"></div></div>
+<div class="row"><div><label>Ruin DD</label><input id="ruin" type="number" step=".05" value="0.5"></div><div><label>Fan mode</label><select id="fm"><option>bootstrap</option><option>block</option><option>shuffle</option><option>skip</option></select></div></div>
+<button id="go">RUN WFO + MONTE CARLO</button><button class="s" id="chk">ENGINE INTEGRITY CHECK</button>
+<p id="note" style="color:var(--mu);font-size:11px"></p></aside>
+<main><div class="kpis" id="kpis"></div>
+<div class="g2"><div class="card"><h3>Stitched OOS equity vs buy &amp; hold</h3><div class="cv"><canvas id="c1"></canvas></div></div>
+<div class="card"><h3>Monte Carlo equity fan (5–95 / 25–75 / median)</h3><div class="cv"><canvas id="c2"></canvas></div></div></div>
+<div class="g2"><div class="card"><h3>Max drawdown distribution (%)</h3><div class="cv"><canvas id="c3"></canvas></div></div>
+<div class="card"><h3>Monte Carlo summary</h3><div class="sc" id="mct"></div><h3 style="margin-top:14px">Integrity check</h3><div id="chkout" style="color:var(--mu)">Not run.</div></div></div>
+<div class="card" style="margin-bottom:12px"><h3>Robustness Scorecard &amp; Statistical Tests</h3><div class="sc" id="sc-card">Run WFO or load results.json to inspect scorecard, DSR, permutation &amp; price-path null.</div></div>
+<div class="g2"><div class="card"><h3>Cost Stress Sweep &amp; Breakeven</h3><div class="sc" id="cs-card"></div></div>
+<div class="card"><h3>Position Sizing Comparison (Block MC)</h3><div class="sc" id="sz-card"></div></div></div>
+<div class="card" style="margin-bottom:12px"><h3>Nudge test — bump the two main parameters ±10/20/30% (OOS return)</h3><div class="sc" id="nd"></div></div>
+<div class="card"><h3>Fold audit — chosen parameters per fold</h3><div class="sc" id="ft"></div></div></main></div>
+<script id="eng">
+var rng=s=>()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296};
+var nrm=r=>Math.sqrt(-2*Math.log(r()||1e-12))*Math.cos(6.283185307179586*r());
+var dstr=i=>new Date(Date.UTC(2015,0,1+i)).toISOString().slice(0,10);
+function mk(c,r,w){var n=c.length,o=[],h=[],l=[],t=[];for(var i=0;i<n;i++){o.push(i?c[i-1]:c[0]);var wk=Math.abs(nrm(r))*w*c[i];h.push(Math.max(o[i],c[i])+wk);l.push(Math.min(o[i],c[i])-wk);t.push(dstr(i))}return{o:o,h:h,l:l,c:c,t:t}}
+function gbm(n,seed){var r=rng(seed),c=[],p=100,s=.01;for(var i=0;i<n;i++){p*=Math.exp(s*nrm(r)-.5*s*s);c.push(p)}return mk(c,r,.005)}
+function sine(n,seed){var r=rng(seed),c=[];for(var i=0;i<n;i++)c.push(100+.01*i+5*Math.sin(6.283185307179586*i/40)+.6*nrm(r));return mk(c,r,.003)}
+function parseCSV(tx){var L=tx.trim().split(/\r?\n/),H=L[0].split(',').map(s=>s.trim().toLowerCase().replace(/"/g,'')),ix=k=>H.indexOf(k),
+ ti=Math.max(ix('timestamp'),ix('date'),ix('datetime'),ix('time')),D={o:[],h:[],l:[],c:[],t:[]},I=['open','high','low','close'].map(ix);
+ if(I.some(i=>i<0))throw Error('CSV needs open,high,low,close columns');
+ L.slice(1).forEach(s=>{var f=s.split(',');var v=I.map(i=>parseFloat(f[i]));if(v.some(isNaN))return;D.o.push(v[0]);D.h.push(v[1]);D.l.push(v[2]);D.c.push(v[3]);D.t.push(ti>=0?f[ti].replace(/"/g,'').slice(0,10):dstr(D.c.length))});return D}
+function sma(x,n){var o=new Float64Array(x.length).fill(NaN),s=0;for(var i=0;i<x.length;i++){s+=x[i];if(i>=n)s-=x[i-n];if(i>=n-1)o[i]=s/n}return o}
+function rsi(c,n){var a=1/n,u=0,d=0,o=new Float64Array(c.length).fill(NaN);for(var i=1;i<c.length;i++){var x=c[i]-c[i-1];u=a*Math.max(x,0)+(1-a)*u;d=a*Math.max(-x,0)+(1-a)*d;if(i>=n)o[i]=100-100/(1+u/(d||1e-12))}return o}
+var SIG={ma:(o,h,l,c,p)=>{var f=sma(c,p.fast_ma),s=sma(c,p.slow_ma);return c.map((_,i)=>f[i]>s[i])},
+ rsi:(o,h,l,c,p)=>{var r=rsi(c,p.period),on=false;return c.map((_,i)=>{if(!isNaN(r[i])){if(!on&&r[i]<p.oversold)on=true;else if(on&&r[i]>p.exit_level)on=false}return on})}};
+var STR={ma:{grid:{fast_ma:[10,15,20,25,30,35,40,45,50],slow_ma:[50,60,70,80,90,100,110,120,130,140,150,160,170,180,190,200]},ok:p=>p.fast_ma<p.slow_ma,wu:p=>p.slow_ma+5},
+ rsi:{grid:{period:[7,9,11,14,17,21],oversold:[20,25,30,35],exit_level:[50,55,60]},ok:()=>true,wu:p=>p.period*4}};
+function bt(D,st,p,cost,lo,hi,start,off){var o=D.o.slice(lo,hi),h=D.h.slice(lo,hi),l=D.l.slice(lo,hi),c=D.c.slice(lo,hi),n=c.length,raw=SIG[st](o,h,l,c,p),T=[],e=-1,rc=2*cost/1e4;
+ for(var i=0;i<=n;i++){var pos=i<n&&i>=start&&i>0&&raw[i-1];if(pos&&e<0)e=i;else if(!pos&&e>=0){var xp=i<n?o[i]:c[n-1],m=1e9;for(var j=e;j<Math.min(i,n);j++)m=Math.min(m,l[j]);T.push({e:e+lo,x:Math.min(i,n-1)+lo,r:xp/o[e]-1-rc,m:m/o[e]-1});e=-1}}return T}
+function met(r){var n=r.length;if(!n)return{n:0,tot:0,dd:0,calmar:NaN,sharpe:NaN};var q=1,pk=1,dd=0,s=0,s2=0;r.forEach(x=>{q*=1+x;pk=Math.max(pk,q);dd=Math.min(dd,q/pk-1);s+=x;s2+=x*x});var mu=s/n,sd=n>1?Math.sqrt(Math.max(s2/n-mu*mu,0)*n/(n-1)):0;
+ return{n:n,tot:q-1,dd:dd,calmar:(q-1)/Math.max(-dd,1e-4),sharpe:sd>0?mu/sd*Math.sqrt(n):NaN}}
+function combos(dims,offs){var t=[[]];dims.forEach((d,k)=>{var nt=[];t.forEach(a=>(offs?d:Array.from({length:d},(_,i)=>i)).forEach(i=>nt.push(a.concat(i))));t=nt});return t}
+function optimize(D,cf,a,b){var S=STR[cf.st],nm=Object.keys(S.grid),dims=nm.map(k=>S.grid[k].length),M=new Map(),pr=ix=>{var p={};nm.forEach((k,i)=>p[k]=S.grid[k][ix[i]]);return p};
+ combos(dims).forEach(ix=>{var p=pr(ix);if(!S.ok(p))return;var t=bt(D,cf.st,p,cf.cost,a,b,0,a);if(t.length<cf.mt)return;var v=met(t.map(x=>x.r))[cf.obj];if(isFinite(v))M.set(ix.join(),v)});
+ if(!M.size)return null;var offs=combos(nm.map(()=>[-1,0,1]),1),best=null,bs=-1e18;
+ M.forEach((v,k)=>{var ix=k.split(',').map(Number),s=0,c=0;offs.forEach(o=>{var q=M.get(ix.map((x,i)=>x+o[i]).join());if(q!==undefined){s+=q;c++}});var sm=s/c;if(sm>bs){bs=sm;best={p:pr(ix),sc:v,sm:sm}}});return best}
+function wfo(D,cf){var n=D.c.length,F=[],TT=[],fi=null,li=0;
+ for(var c0=cf.isb;c0+cf.oos<=n;c0+=cf.oos){var a=cf.anc?0:c0-cf.isb,b=c0,c1=c0+cf.oos,bst=optimize(D,cf,a,b);if(fi===null)fi=c0;li=c1;
+  var f={k:F.length+1,is:[D.t[a],D.t[b-1]],oos:[D.t[c0],D.t[c1-1]],seg:[a,b,c0,c1],p:bst&&bst.p,ret:0,n:0,wfe:null};
+  if(bst){var it=met(bt(D,cf.st,bst.p,cf.cost,a,b,0,a).map(x=>x.r)),wu=Math.min(STR[cf.st].wu(bst.p),c0),T=bt(D,cf.st,bst.p,cf.cost,c0-wu,c1,wu,c0-wu),m=met(T.map(x=>x.r));
+   f.ret=m.tot;f.n=m.n;var gi=it.tot>-1?Math.log1p(it.tot)/(b-a):NaN,go=m.tot>-1?Math.log1p(m.tot)/(c1-c0):NaN;f.wfe=gi>0&&isFinite(go)?go/gi:null;TT=TT.concat(T)}F.push(f)}
+ var w=F.map(f=>f.wfe).filter(x=>x!==null).sort((x,y)=>x-y);
+ return{folds:F,trades:TT,r:TT.map(t=>t.r),bh:D.c[li-1]/D.c[fi]-1,wfe:w.length?w[w.length>>1]:null,pf:F.filter(f=>f.ret>0).length/F.length,D:D,span:[fi,li]}}
+function mc(r,mode,S,cap,rf,ruin,seed){var N=r.length,R=rng(seed),X=new Float32Array(S*N),fin=[],dds=[],ror=0,loss=0,b=r.map(x=>x*rf),row=new Float64Array(N);
+ for(var s=0;s<S;s++){if(mode=='block'){var L=Math.max(2,Math.round(Math.sqrt(N))),k=0;while(k<N){var st0=Math.floor(R()*N);for(var j0=0;j0<L&&k<N;j0++)row[k++]=b[(st0+j0)%N]}}else if(mode=='bootstrap')for(var i=0;i<N;i++)row[i]=b[Math.floor(R()*N)];else{row.set(b);for(var i=N-1;i>0;i--){var j=Math.floor(R()*(i+1)),t=row[i];row[i]=row[j];row[j]=t}
+  if(mode=='skip')for(var i=0;i<N;i++){if(R()<.05)row[i]=0;else row[i]-=R()*5e-4}}
+  var q=cap,pk=cap,dd=0;for(var i=0;i<N;i++){q*=1+row[i];if(q>pk)pk=q;dd=Math.min(dd,q/pk-1);X[s*N+i]=q}fin.push(q);dds.push(dd);if(dd<=-ruin)ror++;if(q<cap)loss++}
+ var qs=[5,25,50,75,95],P={},K=Math.min(N,120),cols=Array.from({length:K},(_,i)=>Math.round(i*(N-1)/Math.max(K-1,1))),col=new Float64Array(S);qs.forEach(q=>P[q]=[]);
+ cols.forEach(c=>{for(var s=0;s<S;s++)col[s]=X[s*N+c];var z=Float64Array.from(col).sort();qs.forEach(q=>P[q].push(z[Math.min(S-1,Math.floor(q/100*S))]))});
+ var PA=[];for(var s=0;s<Math.min(S,150);s++)PA.push(cols.map(c=>X[s*N+c]));var sd=dds.slice().sort((x,y)=>x-y),pc=(a,q)=>a[Math.min(S-1,Math.floor(q*S))],fs=fin.slice().sort((x,y)=>x-y),H=new Array(25).fill(0);dds.forEach(d=>H[Math.min(24,Math.floor(-d*100/2))]++);
+ return{mode:mode,P:P,cols:cols,f5:pc(fs,.05),f50:pc(fs,.5),f95:pc(fs,.95),ddw:pc(sd,.05),ddm:pc(sd,.5),loss:loss/S,ror:ror/S,H:H,paths:PA}}
+function perm(r,n,seed){var R=rng(seed),N=r.length,o=r.reduce((a,b)=>a+b,0)/N,c=0;for(var k=0;k<n;k++){var s=0;for(var i=0;i<N;i++)s+=R()<.5?r[i]:-r[i];if(s/N>=o)c++}return(c+1)/(n+1)}
+function integrity(cf,runs){var rs=[];for(var s=1;s<=runs;s++)rs.push(met(wfo(gbm(1500,s*7),Object.assign({},cf,{isb:500,oos:250})).r).tot);var m=rs.reduce((a,b)=>a+b)/runs,sd=Math.sqrt(rs.reduce((a,b)=>a+(b-m)*(b-m),0)/(runs-1)),t=m/(sd/Math.sqrt(runs));return{rs:rs,m:m,t:t,ok:t<2}}
+</script>
+<script>
+function ddCardHtml(){}
+// Cost stress, sizing comparison, and approximate DSR for browser runs
+function normCdf(x){var t=1/(1+.2316419*Math.abs(x)),d=.39894228*Math.exp(-x*x/2),p=d*t*(.31938153+t*(-.356563782+t*(1.781477937+t*(-1.821255978+t*1.330274429))));return x>0?1-p:p}
+function invNorm(p){p=Math.min(1-1e-12,Math.max(1e-12,p));var a=p<.5?p:1-p,t=Math.sqrt(-2*Math.log(a)),z=t-(2.515517+.802853*t+.010328*t*t)/(1+1.432788*t+.189269*t*t+.001308*t*t*t);return p<.5?-z:z}
+function dsrJs(r,nT){var T=r.length;if(T<5)return{dsr:0,n_trials:nT};var m=r.reduce((a,b)=>a+b,0)/T,v=r.reduce((a,b)=>a+(b-m)*(b-m),0)/(T-1),sd=Math.sqrt(v);if(sd<=1e-12)return{dsr:0,n_trials:nT};var sr=m/sd,sd0=Math.sqrt(v*(T-1)/T)||sd,sk=r.reduce((a,b)=>a+Math.pow((b-m)/sd0,3),0)/T,ku=r.reduce((a,b)=>a+Math.pow((b-m)/sd0,4),0)/T,g=.5772156649,n=Math.max(2,nT||2),sr0=Math.sqrt(1/T)*((1-g)*invNorm(1-1/n)+g*invNorm(1-1/(n*Math.E))),den=Math.sqrt(Math.max(1-sk*sr+(ku-1)/4*sr*sr,1e-9));return{dsr:normCdf((sr-sr0)*Math.sqrt(T-1)/den),sr_per_trade:sr,sr_benchmark:sr0,n_trials:n}}
+function costStressJs(r,rtBps){var mults=[1,2,3,5],rows={};mults.forEach(m=>{var rr=r.map(x=>x-(m-1)*rtBps/1e4),mm=met(rr);rows[m+'x']={total:mm.tot,max_dd:mm.dd}});var lo=0,hi=.2;for(var k=0;k<40;k++){var mid=(lo+hi)/2,q=1;for(var i=0;i<r.length;i++)q*=1+r[i]-mid;if(q>1)lo=mid;else hi=mid}return{rows:rows,breakeven_extra_bps_per_trade:lo*1e4,breakeven_cost_multiple:1+lo*1e4/Math.max(rtBps,1e-9)}}
+function sizingJs(r,seed){var N=r.length,R=rng(seed||3),S=1500,L=Math.max(2,Math.round(Math.sqrt(N))),paths=[];for(var s=0;s<S;s++){var row=new Float64Array(N),k=0;while(k<N){var st0=Math.floor(R()*N);for(var j0=0;j0<L&&k<N;j0++)row[k++]=r[(st0+j0)%N]}paths.push(row)}var m=r.reduce((a,b)=>a+b,0)/N,vr=r.reduce((a,b)=>a+(b-m)*(b-m),0)/Math.max(N-1,1),kelly=vr>1e-12?Math.min(2,Math.max(0,.5*m/vr)):0,names=[['fixed 100%',1],['fixed 50%',.5],['half-Kelly ('+kelly.toFixed(2)+'x)',kelly]],out={};names.forEach(([nm,f])=>{var fin=[],dds=[],ror=0;paths.forEach(row=>{var q=1,pk=1,dd=0;for(var i=0;i<N;i++){q*=Math.max(1+row[i]*f,0);pk=Math.max(pk,q);dd=Math.min(dd,q/pk-1)}fin.push(q);dds.push(dd);if(dd<=-.5)ror++});fin.sort((a,b)=>a-b);dds.sort((a,b)=>a-b);out[nm]={median_final:fin[Math.floor(S*.5)],p5_final:fin[Math.floor(S*.05)],worst5_dd:dds[Math.floor(S*.05)],ruin:ror/S}});return out}
+function extrasHtml(res,A,pv){
+ var sc=res.scorecard,ds=res.deflated_sharpe||dsrJs(res.r,30),pp=res.price_path,pm=res.param_mc,cs=res.cost_stress||costStressJs(res.r,2*(+$('cost').value||7)),sz=res.sizing||sizingJs(res.r,7);
+ if(!sc){
+  var b=A.find(x=>x.mode=='block')||A[0],wfe=Math.min(1,Math.max(0,(res.wfe||0)/.8)),pf=Math.max(0,Math.min(1,res.pf||0)),pvS=pv<.01?1:pv<.05?.6:0,cS=Math.min(1,Math.max(0,((cs.breakeven_cost_multiple||1)-1)/2)),ddS=Math.min(1,Math.max(0,1-Math.abs(b.ddw||0)/.35));
+  var comps={'Walk-forward efficiency':{score:wfe,weight:25},'Profitable folds':{score:pf,weight:15},'Permutation p-value':{score:pvS,weight:15},'Deflated Sharpe':{score:ds.dsr||0,weight:15},'Cost capacity (3x = full)':{score:cS,weight:15},'Block MC tail safety':{score:ddS,weight:15}};
+  var tot=Object.values(comps).reduce((s,v)=>s+v.score*v.weight,0);
+  sc={total:tot,grade:tot>=80?'A (deployable research)':tot>=65?'B (promising)':tot>=50?'C (needs work)':'D (likely overfit)',components:comps};
+ }
+ var scCls=sc.total>=80?'up':sc.total<50?'dn':'';
+ $('sc-card').innerHTML='<div style="margin-bottom:8px">Score: <b class="'+scCls+'" style="font-size:18px">'+sc.total.toFixed(0)+'/100</b> · <span>'+sc.grade+'</span></div>'+
+  '<table><tr><th>Component</th><th>Score</th><th>Wt</th></tr>'+Object.entries(sc.components||{}).map(([k,v])=>'<tr><td>'+k+'</td><td>'+v.score.toFixed(2)+'</td><td>'+v.weight+'</td></tr>').join('')+'</table>'+
+  '<p style="color:var(--mu);font-size:11px;margin:8px 0 0">DSR: <b>'+((ds.dsr!=null?ds.dsr:0).toFixed(3))+'</b> (trials='+(ds.n_trials||'–')+') · Perm p=<b>'+pv.toFixed(4)+'</b>'+
+  (pm?' · Param-MC profitable: <b>'+pc(pm.pct_profitable)+'</b>':'')+
+  (pp?' · Price-path beat: <b>'+pc(pp.real_percentile)+'</b> (real '+pc(pp.real_return)+' vs synth med '+pc(pp.synth_median)+')':'')+'</p>';
+ $('cs-card').innerHTML='<p style="color:var(--mu);font-size:11px;margin:0 0 6px">Breakeven cost multiple: <b>'+(cs.breakeven_cost_multiple||1).toFixed(2)+'x</b></p>'+
+  '<table><tr><th>Cost Mult</th><th>Net Return</th><th>Max DD</th></tr>'+Object.entries(cs.rows||{}).map(([k,v])=>'<tr><td>'+k+'</td><td class="'+cl(v.total)+'">'+pc(v.total)+'</td><td class="dn">'+pc(v.max_dd)+'</td></tr>').join('')+'</table>';
+ $('sz-card').innerHTML='<table><tr><th>Sizing</th><th>Median Mult</th><th>P5 Mult</th><th>Worst-5% DD</th><th>Ruin</th></tr>'+
+  Object.entries(sz||{}).map(([k,v])=>'<tr><td>'+k+'</td><td>'+Number(v.median_final).toFixed(2)+'x</td><td>'+Number(v.p5_final).toFixed(2)+'x</td><td class="dn">'+pc(v.worst5_dd)+'</td><td>'+pc(v.ruin)+'</td></tr>').join('')+'</table>';
+}
+var $=id=>document.getElementById(id),CH={},JD=null,CD=null,CR=null,pc=x=>x==null||!isFinite(x)?'–':(x*100).toFixed(1)+'%',cl=x=>x>0?'up':x<0?'dn':'';
+var cv=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+function cfg(){return{st:$('st').value,isb:+$('isb').value,oos:+$('oos').value,anc:$('anc').checked,mt:+$('mt').value,obj:$('obj').value,cost:+$('cost').value}}
+function ch(id,type,data,opt){if(CH[id])CH[id].destroy();var g=cv('--ln'),m=cv('--mu');Chart.defaults.color=m;Chart.defaults.font.family='ui-monospace,Menlo,monospace';
+ CH[id]=new Chart($(id),{type:type,data:data,options:Object.assign({animation:false,responsive:true,maintainAspectRatio:false,elements:{point:{radius:0}},plugins:{legend:{labels:{boxWidth:10}}},scales:{x:{grid:{color:g}},y:{grid:{color:g}}}},opt||{})})}
+async function loadCraveList(){try{var r=await fetch((location.protocol.startsWith('http')?'':'http://127.0.0.1:8765')+'/api/backtests?limit=25');var j=await r.json();var jobs=(j.jobs||[]).filter(x=>x.status==='completed');$('crave-job').innerHTML=jobs.length?jobs.map(x=>'<option value="'+x.job_id+'">'+x.strategy_name+' · '+x.symbol+' ('+x.verdict+')</option>').join(''):'<option value="">No completed backtest jobs</option>'}catch(e){$('crave-job').innerHTML='<option value="">CRAVE server unreachable</option>'}}
+$('src').onchange=()=>{var v=$('src').value;$('file').style.display=v=='csv'||v=='json'?'block':'none';$('crave-box').style.display=v=='crave'?'block':'none';$('file').value='';CD=null;JD=null;CR=null;if(v=='crave')loadCraveList()};
+$('file').onchange=e=>{var f=e.target.files[0];if(!f)return;f.text().then(t=>{try{if($('src').value=='json')JD=JSON.parse(t);else CD=parseCSV(t);$('note').textContent='Loaded '+f.name}catch(x){$('note').textContent='Error: '+x.message}})};
+var tick=()=>new Promise(r=>setTimeout(r,30));
+$('go').onclick=async()=>{try{$('stat').textContent='running WFO…';await tick();var t0=performance.now(),s=$('src').value,sd=+$('seed').value,res;
+ if(s=='crave'){var jid=$('crave-job').value;if(!jid)throw Error('select a CRAVE backtest job first');var baseApi=location.protocol.startsWith('http')?'':'http://127.0.0.1:8765';var resp=await fetch(baseApi+'/api/backtests/'+encodeURIComponent(jid)+'/export?format=workbench');if(!resp.ok)throw Error('HTTP '+resp.status);JD=await resp.json()}
+ if(s=='json'||s=='crave'){if(!JD)throw Error('choose a results.json first');res={folds:JD.folds.map(f=>({k:f.fold,is:[f.is_start,f.is_end],oos:[f.oos_start,f.oos_end],p:f.params,ret:f.oos_return,n:f.oos_trades,wfe:f.wfe})),r:JD.stitched_trades.map(t=>t.pnl_pct),trades:JD.stitched_trades.map((t,i)=>({x:i+1,t:t.entry_time})),bh:JD.buy_hold_return,wfe:JD.overall_wfe,pf:JD.pct_profitable_folds,nudge:JD.nudge,permutation:JD.permutation,cost_stress:JD.cost_stress,price_path:JD.price_path,sizing:JD.sizing,deflated_sharpe:JD.deflated_sharpe,scorecard:JD.scorecard,param_mc:JD.param_mc}}
+ else{var D=s=='gbm'?gbm(2500,sd):s=='sine'?sine(2500,sd):CD;if(!D)throw Error('upload a CSV first');if(D.c.length<$('isb').value*1+$('oos').value*1)throw Error('not enough bars for one fold');res=wfo(D,cfg())}
+ if(res.r.length<5)throw Error('fewer than 5 OOS trades — widen windows or lower min trades');
+ $('stat').textContent='Monte Carlo…';await tick();var S=Math.max(500,+$('sims').value),a=['bootstrap','block','shuffle','skip'].map(m=>mc(res.r,m,S,1e5,+$('rf').value,+$('ruin').value,sd+11));
+ render(res,a);$('stat').textContent='done in '+((performance.now()-t0)/1000).toFixed(1)+'s · '+res.r.length+' OOS trades'}catch(x){$('stat').textContent='error';$('note').textContent=x.message}};
+$('chk').onclick=async()=>{$('chkout').textContent='running 8 noise seeds…';await tick();var q=integrity(cfg(),8);
+ $('chkout').innerHTML='Random-walk OOS returns: '+q.rs.map(pc).join(', ')+'<br>mean '+pc(q.m)+' · t-stat '+q.t.toFixed(2)+' → <b class="'+(q.ok?'up':'dn')+'">'+(q.ok?'PASS: no spurious edge':'FAIL: possible look-ahead bias')+'</b>'};
+function nudge(res,cf){var D=res.D;if(!D)return null;var S=STR[cf.st],nm=Object.keys(S.grid),c={};nm.forEach(n=>{var k={};res.folds.forEach(f=>{if(f.p)k[f.p[n]]=(k[f.p[n]]||0)+1});c[n]=+Object.keys(k).sort((a,b)=>k[b]-k[a])[0]});
+ var fs=[-.3,-.2,-.1,0,.1,.2,.3],a=nm[0],b=nm[1],ev=p=>{if(!S.ok(p))return null;var wu=Math.min(S.wu(p),res.span[0]);return met(bt(D,cf.st,p,cf.cost,res.span[0]-wu,res.span[1],wu,res.span[0]-wu).map(x=>x.r)).tot},
+ G=fs.map(fa=>fs.map(fb=>{var p=Object.assign({},c);p[a]=Math.max(2,Math.round(c[a]*(1+fa)));p[b]=Math.max(2,Math.round(c[b]*(1+fb)));return{p:[p[a],p[b]],v:ev(p)}})),base=ev(c),ok=0,tot=0;
+ G.forEach(r=>r.forEach(x=>{if(x.v!==null){tot++;if(base>0&&x.v>=.5*base&&x.v>0)ok++}}));return{a:a,b:b,fs:fs,G:G,base:base,score:ok/tot,c:c}}
+function ndHtml(res){var N=nudge(res,cfg());if(!N){if(res.nudge&&res.nudge.returns&&res.nudge.returns.length){var rn=res.nudge,fs=rn.factors||[],ax=rn.axes||['p1','p2'],g=rn.returns,mx=Math.max(...g.flat().map(x=>Math.abs(x||0)),1e-9);return '<p>Centre: <b>'+JSON.stringify(rn.center)+'</b> → <b>'+rn.verdict+'</b> ('+pc(rn.robust_score)+'). Axes: '+ax.join(' × ')+'</p><table><tr><th>'+ax[0]+' \\ '+ax[1]+'</th>'+fs.map(f=>'<th>'+(f>0?'+':'')+Math.round(f*100)+'%</th>').join('')+'</tr>'+g.map((r,i)=>'<tr><td>'+(fs[i]>0?'+':'')+Math.round(fs[i]*100)+'%</td>'+r.map(x=>x==null?'<td>–</td>':'<td style="background:'+(x>0?'rgba(38,194,129,':'rgba(239,90,90,')+Math.min(.85,Math.abs(x)/mx*.85).toFixed(2)+')">'+pc(x)+'</td>').join('')+'</tr>').join('')+'</table>'}return'Needs bar data (not available when loading results.json).';}var mx=Math.max(...N.G.flat().map(x=>Math.abs(x.v||0)),1e-9),v=N.score>=.7?['ROBUST plateau','up']:N.score>=.4?['FRAGILE','']:['SPIKE — likely overfit','dn'];
+ return '<p>Centre = most-chosen parameters <b>'+N.a+'='+N.c[N.a]+'</b>, <b>'+N.b+'='+N.c[N.b]+'</b> → <b class="'+v[1]+'">'+v[0]+'</b> ('+pc(N.score)+' of neighbours keep ≥50% of the centre’s return). Rows: '+N.a+'; columns: '+N.b+'.</p><table><tr><th></th><th></th>'+N.fs.map(f=>'<th>'+(f>0?'+':'')+f*100+'%</th>').join('')+'</tr>'+N.G.map((r,i)=>'<tr><td>'+(N.fs[i]>0?'+':'')+N.fs[i]*100+'%</td><td>'+r[0].p[0]+'</td>'+r.map(x=>x.v===null?'<td>–</td>':'<td style="background:'+(x.v>0?'rgba(38,194,129,':'rgba(239,90,90,')+Math.min(.85,Math.abs(x.v)/mx*.85).toFixed(2)+')">'+pc(x.v)+'</td>').join('')+'</tr>').join('')+'</table>'}
+function render(res,A){var pv=(res.permutation&&res.permutation.p_value!=null)?res.permutation.p_value:perm(res.r,10000,5),m=met(res.r),B=A[0],k=(l,v,c)=>'<div class="k"><i>'+l+'</i><b class="'+(c||'')+'">'+v+'</b></div>';
+ $('kpis').innerHTML=k('OOS net return',pc(m.tot),cl(m.tot))+k('Buy &amp; hold',pc(res.bh),cl(res.bh))+k('WFE (median)',res.wfe==null?'–':res.wfe.toFixed(2),res.wfe>.5?'up':'dn')+k('Profitable folds',pc(res.pf))+k('OOS max DD',pc(m.dd),'dn')+k('MC worst-5% DD',pc(B.ddw),'dn')+k('P(loss)',pc(B.loss))+k('Risk of ruin',pc(B.ror),B.ror>.05?'dn':'up')+k('Edge p-value',pv.toFixed(3),pv<.05?'up':'dn');
+ var q=1,pts=[{x:0,y:1}];res.r.forEach((x,i)=>{q*=1+x;pts.push({x:res.trades&&res.trades[i]?res.trades[i].x:i+1,y:q})});var ds=[{label:'Strategy (OOS stitched)',data:pts,borderColor:cv('--ac'),borderWidth:2,stepped:true}];
+ if(res.D){var a=res.span[0],b=res.span[1],st=Math.max(1,Math.floor((b-a)/300)),bp=[];for(var i=a;i<b;i+=st)bp.push({x:i,y:res.D.c[i]/res.D.c[a]});ds.push({label:'Buy & hold',data:bp,borderColor:cv('--mu'),borderWidth:1})}
+ ch('c1','line',{datasets:ds},{scales:{x:{type:'linear',grid:{color:cv('--ln')},title:{display:true,text:res.D?'bar':'trade #'}},y:{type:'logarithmic',grid:{color:cv('--ln')}}}});
+ var sp=$('sp').checked,F=A.find(x=>x.mode==$('fm').value)||B,P=F.P,u=cv('--up'),fl=(c)=>({fill:'-1',backgroundColor:c,borderWidth:0});
+ ch('c2','line',{labels:F.cols.map(x=>x+1),datasets:(sp?F.paths.map(p=>({data:p,borderColor:'rgba(125,138,160,.22)',borderWidth:1})):[]).concat([{label:'p5',data:P[5],borderWidth:0},Object.assign({label:'p95',data:P[95]},fl('rgba(74,123,208,.18)')),{label:'p25',data:P[25],borderWidth:0},Object.assign({label:'p75',data:P[75]},fl('rgba(74,123,208,.35)')),{label:'median',data:P[50],borderColor:cv('--ac'),borderWidth:2}])},{plugins:{legend:{display:false}},scales:{x:{grid:{color:cv('--ln')}},y:{type:'logarithmic',grid:{color:cv('--ln')}}}});
+ var cs=['#4a7bd0','#26c281',cv('--ac'),'#9b6bd6'];ch('c3','bar',{labels:B.H.map((_,i)=>-(i*2)+'%'),datasets:A.map((x,i)=>({label:x.mode,data:x.H,backgroundColor:cs[i]+'aa'}))});
+ $('mct').innerHTML='<table><tr><th>mode</th><th>final p5</th><th>median</th><th>final p95</th><th>worst-5% DD</th><th>P(loss)</th><th>ruin</th></tr>'+A.map(x=>'<tr><td>'+x.mode+'</td><td>'+Math.round(x.f5).toLocaleString()+'</td><td>'+Math.round(x.f50).toLocaleString()+'</td><td>'+Math.round(x.f95).toLocaleString()+'</td><td class="dn">'+pc(x.ddw)+'</td><td>'+pc(x.loss)+'</td><td>'+pc(x.ror)+'</td></tr>').join('')+'</table>';
+ extrasHtml(res,A,pv);
+ var T=res.D?res.D.c.length:0,tl=f=>f.seg&&T?'<td><div class="tl"><i style="left:'+f.seg[0]/T*100+'%;width:'+(f.seg[1]-f.seg[0])/T*100+'%"></i><b style="left:'+f.seg[2]/T*100+'%;width:'+(f.seg[3]-f.seg[2])/T*100+'%"></b></div></td>':'<td></td>';
+ var pn=[...new Set(res.folds.flatMap(f=>f.p?Object.keys(f.p):[]))],div=pn.map(n=>new Set(res.folds.map(f=>f.p&&f.p[n])).size/Math.max(res.folds.length,1));
+ $('ft').innerHTML='<table><tr><th>#</th><th>OOS window</th><th>timeline</th>'+pn.map(n=>'<th>'+n+'</th>').join('')+'<th>trades</th><th>OOS ret</th><th>WFE</th></tr>'+res.folds.map(f=>'<tr><td>'+f.k+'</td><td>'+f.oos[0]+' → '+f.oos[1]+'</td>'+tl(f)+pn.map(n=>'<td>'+(f.p?f.p[n]:'–')+'</td>').join('')+'<td>'+f.n+'</td><td class="'+cl(f.ret)+'">'+pc(f.ret)+'</td><td>'+(f.wfe==null?'–':f.wfe.toFixed(2))+'</td></tr>').join('')+'</table>';
+ $('nd').innerHTML=ndHtml(res);var h=mc(res.r,'bootstrap',Math.max(250,Math.floor(+$('sims').value/2)),1e5,+$('rf').value,+$('ruin').value,99),d=Math.abs(h.f50-B.f50)/Math.max(Math.abs(B.f50),1e-6);$('note').innerHTML='MC convergence (half vs full sims): median Δ'+pc(d)+' → '+(d<.02?'<span class="up">converged</span>':'<span class="dn">raise sims</span>')+'<br>Edge p-value &lt; 0.05 = sign-flip test says luck is unlikely.<br>Parameter stability: '+pn.map((n,i)=>n+' '+(div[i]>.6?'<span class="dn">unstable</span>':'<span class="up">stable</span>')).join(' · ')}
+</script></body></html>

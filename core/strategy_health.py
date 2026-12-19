@@ -22,19 +22,56 @@ def _max_dd_r(r_vals: List[float]) -> float:
     return float(np.max(peak - cum))
 
 
+def _cusum_negative_drift(r_vals: List[float], ref_exp: float = 0.0, slack: float = 0.05) -> float:
+    """One-sided tabular CUSUM accumulating sustained negative expectancy drift in R."""
+    s = 0.0
+    peak = 0.0
+    for r in r_vals:
+        s = max(0.0, s + (ref_exp - slack - float(r)))
+        if s > peak:
+            peak = s
+    return float(peak)
+
+
+def _lookup_mc_dd_limit_r(strategy_id: str) -> Optional[float]:
+    """Derive dynamic R-drawdown bound from the latest completed backtest's Monte Carlo dd_p95."""
+    try:
+        from backtesting.pipeline import store as _bt_store
+        for j in _bt_store.list_jobs(50):
+            sref = str(j.get("strategy_ref") or "")
+            if j.get("status") != "completed":
+                continue
+            if strategy_id not in (sref, sref.split(":", 1)[-1]):
+                continue
+            snap = _bt_store.read_snapshot(j["id"]) or {}
+            mc_m = ((snap.get("phases") or {}).get("monte_carlo") or {}).get("metrics") or {}
+            dd95_pct = max(
+                float(((mc_m.get("iid") or {}).get("dd_p95")) or 0.0),
+                float(((mc_m.get("block") or {}).get("dd_p95")) or 0.0),
+            )
+            risk_f = float((((snap.get("provenance") or {}).get("settings") or {}).get("risk_per_trade")) or 0.01)
+            if dd95_pct > 0 and risk_f > 0:
+                return round(max(4.0, min(25.0, (dd95_pct / 100.0) / risk_f)), 2)
+    except Exception:
+        pass
+    return None
+
+
 def evaluate_strategy_health(
     strategy_id: str,
     *,
     db=None,
     min_trades: int = 15,
     min_expectancy_r: float = -0.35,
-    max_dd_r_limit: float = 8.0,
+    max_dd_r_limit: Optional[float] = None,
     auto_demote: bool = True,
 ) -> Dict[str, Any]:
     """Evaluate rolling live trades for `strategy_id` and auto-disable if degraded."""
     if db is None:
         from core.database_manager import db as _db
         db = _db
+
+    eff_dd_limit = float(max_dd_r_limit) if max_dd_r_limit is not None else (_lookup_mc_dd_limit_r(strategy_id) or 8.0)
 
     rows = db.query(
         "SELECT r_multiple, close_time FROM trades "
@@ -51,16 +88,19 @@ def evaluate_strategy_health(
             "trades": n,
             "healthy": True,
             "demoted": False,
+            "effective_max_dd_r_limit": eff_dd_limit,
         }
 
     recent = r_vals[-30:]
     exp_r = float(np.mean(recent))
     dd_r = _max_dd_r(recent)
+    cusum_neg = _cusum_negative_drift(recent)
+    early_warning = bool(cusum_neg >= 3.0)
     breach_reason = ""
     if exp_r < min_expectancy_r:
         breach_reason = f"Rolling live expectancy {exp_r:+.3f}R < {min_expectancy_r:+.3f}R over {len(recent)} trades"
-    elif dd_r > max_dd_r_limit:
-        breach_reason = f"Rolling live drawdown {dd_r:.2f}R > {max_dd_r_limit:.2f}R limit"
+    elif dd_r > eff_dd_limit:
+        breach_reason = f"Rolling live drawdown {dd_r:.2f}R > {eff_dd_limit:.2f}R limit"
 
     demoted = False
     if breach_reason and auto_demote:
@@ -83,13 +123,16 @@ def evaluate_strategy_health(
 
     return {
         "strategy_id": strategy_id,
-        "status": "degraded" if breach_reason else "healthy",
+        "status": "degraded" if breach_reason else ("warning" if early_warning else "healthy"),
         "trades": n,
         "rolling_expectancy_r": round(exp_r, 4),
         "rolling_max_dd_r": round(dd_r, 3),
+        "cusum_neg_r": round(cusum_neg, 3),
+        "early_warning": early_warning,
+        "effective_max_dd_r_limit": eff_dd_limit,
         "healthy": not bool(breach_reason),
         "demoted": demoted,
-        "reason": breach_reason or "OK",
+        "reason": breach_reason or ("Early negative drift warning" if early_warning else "OK"),
     }
 
 

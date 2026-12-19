@@ -36,7 +36,7 @@ import threading
 import time
 import psutil
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 logger = logging.getLogger("crave.supabase_pusher")
 
@@ -61,6 +61,10 @@ class SupabasePusher:
         self._synced_closed: set = set()
         self._positions_cleaned_once = False
         self._start_time  = time.time()
+        self._last_health_ts = 0.0
+        self._last_health = None
+        self._last_full_sync_ts = None
+        self._synced_counts = {"trades": 0, "backtests": 0, "prop_evals": 0, "accounts": 0, "strategies": 0}
 
     # ─────────────────────────────────────────────────────────────────────────
     # CLIENT
@@ -99,6 +103,26 @@ class SupabasePusher:
             sb.table(table).upsert(row, on_conflict=on_conflict).execute()
         except Exception as e:
             logger.debug(f"[Pusher] upsert {table} failed: {e}")
+
+    def _upsert_safe(self, table: str, row: dict, match_col: str, match_val: Any):
+        """Upsert by conflict column or fall back to select-then-update/insert when no UNIQUE index exists."""
+        sb = self._get_client()
+        if not sb:
+            return False
+        try:
+            sb.table(table).upsert(row, on_conflict=match_col).execute()
+            return True
+        except Exception:
+            try:
+                existing = sb.table(table).select("id").eq(match_col, match_val).limit(1).execute()
+                if existing.data:
+                    sb.table(table).update(row).eq(match_col, match_val).execute()
+                else:
+                    sb.table(table).insert(row).execute()
+                return True
+            except Exception as e2:
+                logger.debug(f"[Pusher] _upsert_safe {table} failed: {e2}")
+                return False
 
     def _insert(self, table: str, row: dict):
         """Insert a single row. Non-fatal on error."""
@@ -554,6 +578,270 @@ class SupabasePusher:
     # BACKGROUND LOOP
     # ─────────────────────────────────────────────────────────────────────────
 
+    def push_backtest_result(self, snap: dict):
+        """Sync a completed backtest job summary into ml_backtest_results (dataset='backtest')."""
+        try:
+            if not self._get_client() or not isinstance(snap, dict):
+                return
+            jid = str(snap.get("job_id") or snap.get("id") or "")
+            if not jid:
+                return
+            ph = snap.get("phases") or {}
+            bt_m = (ph.get("backtest") or {}).get("metrics") or snap.get("summary") or {}
+            sen = ph.get("sensitivity") or {}
+            sc = ((sen.get("detail") or {}).get("scorecard") or (sen.get("metrics") or {}).get("scorecard") or {})
+            def _num64(val: Any) -> float:
+                try:
+                    return round(max(-99.0, min(99.0, float(val or 0.0))), 4)
+                except Exception:
+                    return 0.0
+
+            row = {
+                "run_id": jid,
+                "symbol": str(snap.get("symbol") or ""),
+                "dataset": "backtest",
+                "rows": int(bt_m.get("trades") or 0),
+                "mean_acc": _num64(float(bt_m.get("win_rate") or 0.0) / 100.0),
+                "max_acc": _num64(bt_m.get("profit_factor")),
+                "min_acc": _num64(bt_m.get("expectancy_r")),
+                "degradation": _num64(float(bt_m.get("max_dd_pct") or 0.0) / 100.0),
+                "details": {
+                    "verdict": snap.get("verdict"),
+                    "status": snap.get("status"),
+                    "strategy_ref": snap.get("strategy_ref"),
+                    "strategy_name": snap.get("strategy_name"),
+                    "return_pct": bt_m.get("return_pct"),
+                    "sharpe": bt_m.get("sharpe"),
+                    "robustness_score": sc.get("total"),
+                    "robustness_grade": sc.get("grade"),
+                    "timeframe": (snap.get("provenance") or {}).get("timeframe"),
+                },
+                "created_at": snap.get("finished_at") or snap.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            }
+            if self._upsert_safe("ml_backtest_results", row, "run_id", jid):
+                self._synced_counts["backtests"] += 1
+        except Exception as e:
+            logger.debug(f"[Pusher] push_backtest_result failed: {e}")
+
+    def push_prop_eval(self, doc: dict):
+        """Sync a completed Prop Firm Validation report into ml_backtest_results (dataset='prop_eval')."""
+        try:
+            if not self._get_client() or not isinstance(doc, dict):
+                return
+            jid = str(doc.get("job_id") or "")
+            if not jid:
+                return
+            s = doc.get("summary") or {}
+            rep = doc.get("report") or {}
+            row = {
+                "run_id": jid,
+                "symbol": ",".join(doc.get("symbols") or ["auto"]),
+                "dataset": "prop_eval",
+                "rows": int(s.get("accounts_tested") or doc.get("num_accounts") or 0),
+                "mean_acc": round(max(0.0, min(1.0, float(s.get("funded_pass_rate_pct") or 0.0) / 100.0)), 4),
+                "degradation": round(max(0.0, min(1.0, float(s.get("bust_rate_pct") or 0.0) / 100.0)), 4),
+                "details": {
+                    "verdict": doc.get("verdict"),
+                    "profile_id": doc.get("profile_id"),
+                    "profile_name": doc.get("profile_name"),
+                    "strategy_refs": doc.get("strategy_refs"),
+                    "strategy_names": doc.get("strategy_names"),
+                    "start_date": doc.get("start_date"),
+                    "end_date": doc.get("end_date"),
+                    "summary": s,
+                    "economics": rep.get("economics"),
+                    "most_suited_instrument": s.get("most_suited_instrument"),
+                },
+                "created_at": doc.get("finished_at") or doc.get("created_at") or datetime.now(timezone.utc).isoformat(),
+            }
+            if self._upsert_safe("ml_backtest_results", row, "run_id", jid):
+                self._synced_counts["prop_evals"] += 1
+        except Exception as e:
+            logger.debug(f"[Pusher] push_prop_eval failed: {e}")
+
+    def push_daily_bias(self, symbol: str, bias: str, strength: float, reason: str, day_iso: str = None):
+        """Sync daily directional bias into crave_daily_bias."""
+        try:
+            if not self._get_client():
+                return
+            d_str = str(day_iso or datetime.now(timezone.utc).date().isoformat())[:10]
+            row = {
+                "date": d_str,
+                "symbol": str(symbol),
+                "bias": str(bias),
+                "strength": float(strength or 0.0),
+                "reason": str(reason or ""),
+            }
+            self._insert("crave_daily_bias", row)
+        except Exception as e:
+            logger.debug(f"[Pusher] push_daily_bias failed: {e}")
+
+    def push_accounts_snapshot(self, accounts: list):
+        """Sync sanitized trading accounts configuration to ml_backtest_results."""
+        try:
+            if not self._get_client():
+                return
+            safe = [{
+                "id": a.get("id"),
+                "login": a.get("login"),
+                "server": a.get("server"),
+                "account_type": a.get("account_type"),
+                "capital": a.get("capital"),
+                "broker": a.get("broker"),
+                "strategies_enabled": a.get("strategies_enabled"),
+                "daily_dd_limit_pct": a.get("daily_dd_limit_pct"),
+                "max_dd_limit_pct": a.get("max_dd_limit_pct"),
+                "status": a.get("process_status") or a.get("status"),
+            } for a in (accounts or [])]
+            row = {
+                "run_id": "snapshot::accounts",
+                "symbol": "ALL",
+                "dataset": "accounts_config",
+                "rows": len(safe),
+                "details": {"accounts": safe, "updated_at": datetime.now(timezone.utc).isoformat()},
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if self._upsert_safe("ml_backtest_results", row, "run_id", "snapshot::accounts"):
+                self._synced_counts["accounts"] = len(safe)
+        except Exception as e:
+            logger.debug(f"[Pusher] push_accounts_snapshot failed: {e}")
+
+    def push_strategies_snapshot(self, strategies: list):
+        """Sync strategy registry & live/enabled flags to ml_backtest_results."""
+        try:
+            if not self._get_client():
+                return
+            safe = [{
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "timeframe": s.get("timeframe"),
+                "instruments": s.get("instruments"),
+                "enabled": s.get("enabled"),
+                "live_ready": s.get("live_ready"),
+                "params": s.get("params"),
+                "status": s.get("status"),
+            } for s in (strategies or [])]
+            row = {
+                "run_id": "snapshot::strategies",
+                "symbol": "ALL",
+                "dataset": "strategies_config",
+                "rows": len(safe),
+                "details": {"strategies": safe, "updated_at": datetime.now(timezone.utc).isoformat()},
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if self._upsert_safe("ml_backtest_results", row, "run_id", "snapshot::strategies"):
+                self._synced_counts["strategies"] = len(safe)
+        except Exception as e:
+            logger.debug(f"[Pusher] push_strategies_snapshot failed: {e}")
+
+    def sync_all_local_to_cloud(self, db=None) -> dict:
+        """One-shot backfill of closed trades, accounts, strategies, backtests, and prop evals to Supabase."""
+        counts = {"trades": 0, "backtests": 0, "prop_evals": 0, "accounts": 0, "strategies": 0}
+        if not self._get_client():
+            return {"ok": False, "error": "Supabase client unavailable", "counts": counts}
+        from pathlib import Path
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. Accounts & closed trades from DatabaseManager
+        if db is None:
+            try:
+                from core.database_manager import db as _db
+                db = _db
+            except Exception:
+                db = None
+        if db:
+            try:
+                accts = db.get_accounts() or []
+                self.push_accounts_snapshot(accts)
+                counts["accounts"] = len(accts)
+            except Exception:
+                pass
+            try:
+                recent = db.get_recent_trades(limit=50, is_paper=None) or []
+                for tr in recent:
+                    tid = str(tr.get("trade_id") or "")
+                    if tid and tid not in self._synced_closed:
+                        self.push_trade(tr)
+                        self._synced_closed.add(tid)
+                        counts["trades"] += 1
+            except Exception:
+                pass
+
+        # 2. Strategies registry
+        try:
+            from core.strategy_registry import list_strategies
+            strats = list_strategies() or []
+            self.push_strategies_snapshot(strats)
+            counts["strategies"] = len(strats)
+        except Exception:
+            pass
+
+        # 3. Completed backtests (latest 20)
+        try:
+            from backtesting.pipeline import store as _bt_store
+            for j in (_bt_store.list_jobs(20) or []):
+                snap = _bt_store.read_snapshot(j["id"])
+                if snap and snap.get("status") in _bt_store.TERMINAL:
+                    self.push_backtest_result(snap)
+                    counts["backtests"] += 1
+        except Exception:
+            pass
+
+        # 4. Completed prop validations (latest 20)
+        try:
+            pe_dir = root / "State" / "prop_evals"
+            if pe_dir.exists():
+                for p in sorted(pe_dir.glob("pe_*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:20]:
+                    doc = json.loads(p.read_text(encoding="utf-8"))
+                    if doc.get("status") == "completed":
+                        self.push_prop_eval(doc)
+                        counts["prop_evals"] += 1
+        except Exception:
+            pass
+
+        self._last_full_sync_ts = datetime.now(timezone.utc).isoformat()
+        self._last_health_ts = 0.0
+        return {"ok": True, "counts": counts, "synced_at": self._last_full_sync_ts}
+
+    def get_health(self, force_probe: bool = False) -> dict:
+        """Return live Supabase configuration, reachability, and background pusher status."""
+        url = os.environ.get("SUPABASE_URL") or os.environ.get("NEXT_PUBLIC_SUPABASE_URL", "")
+        key = (
+            os.environ.get("SUPABASE_SERVICE_KEY")
+            or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+            or os.environ.get("SUPABASE_KEY", "")
+        )
+        configured = bool(url and key and "YOUR_PROJECT" not in url)
+        host = url.replace("https://", "").replace("http://", "").split("/")[0] if url else ""
+        now = time.time()
+        if (not force_probe) and self._last_health and (now - self._last_health_ts) < 15.0:
+            return {**self._last_health, "pusher_running": self._running}
+
+        connected = False
+        err = None
+        if configured:
+            try:
+                sb = self._get_client()
+                if sb:
+                    sb.table("crave_system_status").select("id").limit(1).execute()
+                    connected = True
+                else:
+                    err = "supabase client not initialized"
+            except Exception as ex:
+                err = str(ex)[:140]
+        res = {
+            "configured": configured,
+            "connected": connected,
+            "pusher_running": self._running,
+            "host": host,
+            "last_sync": self._last_full_sync_ts,
+            "synced_counts": dict(self._synced_counts),
+            "error": err,
+        }
+        self._last_health = res
+        self._last_health_ts = now
+        return res
+
     def _push_all(self):
         """Force-push all data. Called on graceful shutdown / sleep."""
         self._push_system_status()
@@ -562,6 +850,7 @@ class SupabasePusher:
         self._sync_mt5_closed_trades()
         self._push_portfolio_heat()
         self.push_daily_pnl()
+        self.sync_all_local_to_cloud()
 
     def _loop(self):
         """Main background thread — interval-based push."""
@@ -569,11 +858,19 @@ class SupabasePusher:
         pos_last   = 0
         sync_last  = 0
         heat_last  = 0
+        full_last  = 0
 
         time.sleep(5)  # brief startup delay
 
         while self._running:
             now = time.time()
+
+            if now - full_last >= 600:
+                try:
+                    self.sync_all_local_to_cloud()
+                except Exception:
+                    pass
+                full_last = now
 
             if now - hb_last >= self.HEARTBEAT_INTERVAL_S:
                 self._push_system_status()

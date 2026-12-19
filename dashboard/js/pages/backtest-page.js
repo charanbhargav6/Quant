@@ -13,10 +13,11 @@
   ];
   const TERMINAL = ['completed', 'negative', 'inconclusive', 'failed', 'cancelled'];
   const st = {
-    root: null, caps: null, mt5: null, jobs: [], job: null, report: null, reportId: null,
+    root: null, caps: null, mt5: null, accounts: [], jobs: [], job: null, report: null, reportId: null,
     view: 'hub', // 'hub' | 'detail'
     tab: 'overview',
     launcherOpen: true,
+    multiMode: false,
     filterStatus: 'all',
     sortBy: 'date_desc',
     search: '',
@@ -141,10 +142,21 @@
           </div>
           <div class="panel-body" id="bt-launch-body" style="${st.launcherOpen ? '' : 'display:none'}">
             <div class="bt-launch-stack">
+              <div class="bt-mode-switch-bar">
+                <div class="bt-mode-pills">
+                  <button type="button" class="bt-mode-pill ${!st.multiMode ? 'active' : ''}" id="bt-mode-single">Single Strategy</button>
+                  <button type="button" class="bt-mode-pill ${st.multiMode ? 'active' : ''}" id="bt-mode-multi">Multi-Strategy Account</button>
+                </div>
+                <span class="bt-note">Switch between single-strategy validation or multiple strategies sharing one account</span>
+              </div>
               <div class="bt-core-grid">
-                <div class="bt-field"><label for="bt-strat">Strategy</label><select id="bt-strat"></select></div>
+                <div class="bt-field" id="bt-strat-wrap" style="${st.multiMode ? 'opacity:0.45' : ''}">
+                  <label for="bt-strat">Strategy</label>
+                  <select id="bt-strat" ${st.multiMode ? 'disabled' : ''}></select>
+                </div>
                 <div class="bt-field"><label for="bt-sym">Symbol</label><select id="bt-sym"></select></div>
                 <div class="bt-field"><label for="bt-tf">Timeframe</label><select id="bt-tf">
+                  <option value="auto">auto (per strategy)</option>
                   <option value="1m">1 min</option>
                   <option value="5m">5 min</option>
                   <option value="15m" selected>15 min (default)</option>
@@ -157,6 +169,21 @@
                 <div class="bt-field"><label for="bt-from">From</label><input id="bt-from" type="date" value="${_isoOffset(180)}" max="${_isoToday()}"></div>
                 <div class="bt-field"><label for="bt-to">To</label><input id="bt-to" type="date" value="${_isoToday()}" max="${_isoToday()}"></div>
                 <div class="bt-field"><label for="bt-mode">Data Mode</label><select id="bt-mode"><option value="ticks">Tick Data (real ticks)</option><option value="m1">OHLC M1 bars (fast)</option></select></div>
+              </div>
+              <div id="bt-multi-box" class="bt-card" style="display:none;margin-top:4px">
+                <div class="bt-card-head">
+                  <span class="bt-card-title">Multi-Strategy Shared Account Portfolio</span>
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <select id="bt-load-acct" class="bt-ctrl" style="max-width:210px"><option value="">Load from Account…</option></select>
+                    <button type="button" class="bt-btn ghost sm" id="bt-load-acct-btn">Apply Account</button>
+                  </div>
+                </div>
+                <div id="bt-multi-list" style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px"></div>
+                <div class="bt-card-grid-2" style="grid-template-columns:repeat(3,1fr)">
+                  <div class="bt-field"><label for="bt-max-open">Max Concurrent Positions</label><input id="bt-max-open" type="number" value="5" min="1" max="30"></div>
+                  <div class="bt-field"><label for="bt-max-heat">Max Portfolio Heat (R)</label><input id="bt-max-heat" type="number" value="4.0" min="1" max="20" step="0.5"></div>
+                  <div class="bt-field"><label for="bt-max-corr">Max Strategy/Asset Corr</label><input id="bt-max-corr" type="number" value="0.85" min="0.1" max="1.0" step="0.05"></div>
+                </div>
               </div>
               <div class="bt-config-cards">
                 <div class="bt-card">
@@ -191,6 +218,10 @@
                     <div class="bt-split-track"><div class="bt-split-fill" id="bt-split-is-bar" style="width:70%"></div></div>
                     <input id="bt-is-pct" class="bt-range" type="range" min="10" max="90" value="70" step="5">
                   </div>
+                  <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px">
+                    <label class="bt-check-inline"><input id="bt-wfo-plateau" type="checkbox"> Plateau-Weighted WFO (anti-spike neighbor smoothing)</label>
+                    <label class="bt-check-inline"><input id="bt-price-path" type="checkbox" checked> Price-Path Null Benchmark (block-resampled worlds)</label>
+                  </div>
                   <div class="bt-mt5-box">
                     <div class="bt-mt5-toggle">
                       <label class="bt-mt5-toggle-lbl"><input id="bt-mt5" type="checkbox"> Launch MT5 Strategy Tester</label>
@@ -223,6 +254,7 @@
               <div class="panel-subtitle" id="bt-hist-count">Click any run to open its full report page</div>
             </div>
             <div class="bt-toolbar">
+              <a class="bt-btn ghost sm" href="${base()}/robustness-desk" target="_blank" rel="noopener">Robustness Desk ↗</a>
               <input id="bt-search" class="bt-ctrl" type="search" placeholder="Filter strategy or symbol…" value="${esc(st.search)}">
               <select id="bt-filter-status" class="bt-ctrl" title="Filter by outcome">
                 <option value="all">Status: All</option>
@@ -277,8 +309,51 @@
         const allSyms = (st.caps && st.caps.all_symbols) || [];
         symSel.value = allSyms.includes(s.symbol) ? s.symbol : '';
       }
+      if (s && s.timeframe) {
+        const tfSel = st.root.querySelector('#bt-tf');
+        if (tfSel && Array.from(tfSel.options).some(o => o.value === s.timeframe)) {
+          tfSel.value = s.timeframe;
+        }
+      }
       hint();
     };
+    function setMultiMode(on) {
+      st.multiMode = !!on;
+      const b1 = st.root.querySelector('#bt-mode-single');
+      const b2 = st.root.querySelector('#bt-mode-multi');
+      if (b1) b1.classList.toggle('active', !st.multiMode);
+      if (b2) b2.classList.toggle('active', st.multiMode);
+      const box = st.root.querySelector('#bt-multi-box');
+      if (box) box.style.display = st.multiMode ? '' : 'none';
+      const sel = st.root.querySelector('#bt-strat');
+      const wrap = st.root.querySelector('#bt-strat-wrap');
+      if (sel) sel.disabled = st.multiMode;
+      if (wrap) wrap.style.opacity = st.multiMode ? '0.45' : '1';
+      const tfSel = st.root.querySelector('#bt-tf');
+      if (st.multiMode && tfSel) tfSel.value = 'auto';
+      hint();
+    }
+    const bSingle = st.root.querySelector('#bt-mode-single');
+    const bMulti = st.root.querySelector('#bt-mode-multi');
+    if (bSingle) bSingle.onclick = () => setMultiMode(false);
+    if (bMulti) bMulti.onclick = () => setMultiMode(true);
+    const acctBtn = st.root.querySelector('#bt-load-acct-btn');
+    if (acctBtn) {
+      acctBtn.onclick = () => {
+        const aid = st.root.querySelector('#bt-load-acct')?.value;
+        const acc = (st.accounts || []).find(a => String(a.id) === String(aid));
+        if (!acc) return;
+        const enabled = Array.isArray(acc.strategies_enabled) ? acc.strategies_enabled : ['all'];
+        const useAll = enabled.includes('all');
+        st.root.querySelectorAll('#bt-multi-list input[type="checkbox"]').forEach(cb => {
+          const id = cb.dataset.id || cb.value;
+          cb.checked = useAll || enabled.includes(id);
+        });
+        if (acc.balance > 0) st.root.querySelector('#bt-deposit').value = Math.round(acc.balance);
+        hint();
+      };
+    }
+    st.root.querySelector('#bt-tf').onchange = () => hint();
     st.root.querySelector('#bt-sym').onchange = () => hint();
     st.root.querySelector('#bt-from').onchange = () => hint();
     st.root.querySelector('#bt-to').onchange = () => hint();
@@ -295,22 +370,25 @@
       return;
     }
     const c = (st.caps.cache || []).find(x => s && x.symbol === (st.root.querySelector('#bt-sym').value || s.symbol));
-    el.innerHTML = (s && !s.backtestable ? `<span class="bt-bad">Not backtestable: ${esc(s.reason)}</span>` : '') +
+    const tfVal = st.root.querySelector('#bt-tf') ? st.root.querySelector('#bt-tf').value : '';
+    const tfWarn = (s && s.timeframe && tfVal && tfVal !== 'auto' && tfVal !== s.timeframe)
+      ? `<span class="bt-bad">⚠ Strategy declares <b>${esc(s.timeframe)}</b> (currently running ${esc(tfVal)}).</span> `
+      : '';
+    el.innerHTML = tfWarn + (s && !s.backtestable ? `<span class="bt-bad">Not backtestable: ${esc(s.reason)}</span>` : '') +
       (c ? ` Cache: ${esc(c.days)} days (${esc(c.first)} → ${esc(c.last)}), volume = ${esc(c.volume_kind)}.` : ' Data will download from MT5 if not cached.');
   }
 
   function fillCaps() {
-    const sel = st.root.querySelector('#bt-strat'); const g = { registry: [], candidate: [], custom: [] };
-    (st.caps.strategies || []).forEach(s => {
+    const sel = st.root.querySelector('#bt-strat'); const g = { registry: [], custom: [] };
+    const visible = (st.caps.strategies || []).filter(s => s.kind !== 'candidate' && s.enabled !== false && s.backtestable);
+    visible.forEach(s => {
       if (s.kind === 'custom') g.custom.push(s);
-      else if (s.kind === 'candidate') g.candidate.push(s);
       else g.registry.push(s);
     });
-    const opt = s => `<option value="${esc(s.ref)}" ${s.backtestable ? '' : 'disabled'}>${esc(s.name)}${s.backtestable ? '' : ' (no adapter)'}</option>`;
+    const opt = s => `<option value="${esc(s.ref)}">${esc(s.name)}</option>`;
     sel.innerHTML = (g.registry.length ? `<optgroup label="Registered strategies">${g.registry.map(opt).join('')}</optgroup>` : '') +
-      (g.custom.length ? `<optgroup label="Custom / Uploaded Python strategies">${g.custom.map(opt).join('')}</optgroup>` : '') +
-      (g.candidate.length ? `<optgroup label="Candidates">${g.candidate.map(opt).join('')}</optgroup>` : '');
-    const first = (st.caps.strategies || []).find(s => s.backtestable);
+      (g.custom.length ? `<optgroup label="Custom / Uploaded Python strategies">${g.custom.map(opt).join('')}</optgroup>` : '');
+    const first = visible[0];
     const symSel = st.root.querySelector('#bt-sym');
     const allSyms = st.caps.all_symbols || ['EURUSD=X', 'GBPUSD=X', 'USDJPY=X', 'XAUUSD=X', 'BTC-USD'];
     const groups = { 'Forex': [], 'Gold / Silver': [], 'Crypto': [], 'Other': [] };
@@ -324,8 +402,33 @@
       Object.entries(groups).filter(([, v]) => v.length).map(([label, syms]) =>
         `<optgroup label="${esc(label)}">${syms.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join('')}</optgroup>`
       ).join('');
-    if (first) { sel.value = first.ref; const defSym = first.symbol || ''; symSel.value = allSyms.includes(defSym) ? defSym : ''; }
+    if (first) {
+      sel.value = first.ref;
+      const defSym = first.symbol || '';
+      symSel.value = allSyms.includes(defSym) ? defSym : '';
+      const tfSel = st.root.querySelector('#bt-tf');
+      if (tfSel && first.timeframe && Array.from(tfSel.options).some(o => o.value === first.timeframe)) {
+        tfSel.value = first.timeframe;
+      }
+    }
+    const mList = st.root.querySelector('#bt-multi-list');
+    if (mList) {
+      mList.innerHTML = visible.map((s, idx) =>
+        `<label class="bt-strat-chip">
+          <input type="checkbox" value="${esc(s.ref)}" data-id="${esc(s.id || s.ref)}" ${idx < 2 ? 'checked' : ''}>
+          <span><b>${esc(s.name)}</b> <small class="bt-note">(${esc(s.symbol || 'auto')} · ${esc(s.timeframe || '15m')})</small></span>
+        </label>`
+      ).join('') || '<span class="bt-note">No active backtestable strategies found.</span>';
+    }
     hint();
+  }
+
+  function fillAccountsDropdown() {
+    const sel = st.root && st.root.querySelector('#bt-load-acct');
+    if (!sel) return;
+    sel.innerHTML = `<option value="">Load from Account…</option>` + (st.accounts || []).map(a =>
+      `<option value="${esc(a.id)}">${esc(a.name || a.id)} ($${num(a.balance, 0)})</option>`
+    ).join('');
   }
 
   /* ---------- Charts & Tables ---------- */
@@ -348,6 +451,72 @@
     return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="190" preserveAspectRatio="none">${yTicks}
       <polygon fill="${fill}" points="${area}"/>
       <polyline fill="none" stroke="${col}" stroke-width="2.2" points="${pts}"/></svg><div class="bt-note">Cumulative net R (after spread, slippage, commission &amp; swap)</div>`;
+  }
+
+  function mcFanSVG(fan) {
+    const f = fan && (fan.block || fan.iid);
+    if (!f || !f.p50 || f.p50.length < 2) return '';
+    const W = 680, H = 185, PL = 48, PR = 14, PT = 14, PB = 18;
+    const all = [...f.p5, ...f.p95];
+    const mn = Math.min(0, ...all), mx = Math.max(0.01, ...all);
+    const n = f.p50.length;
+    const X = i => PL + (W - PL - PR) * i / (n - 1);
+    const Y = v => H - PB - (H - PT - PB) * (v - mn) / ((mx - mn) || 1);
+    const band = (hi, lo) => [
+      ...hi.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`),
+      ...lo.slice().reverse().map((v, i) => `${X(n - 1 - i).toFixed(1)},${Y(v).toFixed(1)}`),
+    ].join(' ');
+    const med = f.p50.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ');
+    const zeroY = Y(0).toFixed(1);
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="185" preserveAspectRatio="none">
+      <line x1="${PL}" x2="${W - PR}" y1="${zeroY}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="3 4"/>
+      <polygon fill="rgba(59,130,246,0.16)" points="${band(f.p95, f.p5)}"/>
+      <polygon fill="rgba(59,130,246,0.32)" points="${band(f.p75, f.p25)}"/>
+      <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" points="${med}"/>
+      <text x="${PL - 6}" y="${(Y(mx) + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(mx, 1)}R</text>
+      <text x="${PL - 6}" y="${zeroY}" text-anchor="end" font-size="10" fill="var(--text-muted)">0R</text>
+      <text x="${PL - 6}" y="${(Y(mn) + 2).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(mn, 1)}R</text>
+    </svg><div class="bt-note">Block Bootstrap Equity Fan (5–95th outer · 25–75th inner · Amber median R)</div>`;
+  }
+
+  function mcHistSVG(h) {
+    if (!h || !h.edges_pct || !h.block_counts || !h.block_counts.length) return '';
+    const W = 680, H = 140, PL = 36, PR = 12, PT = 10, PB = 22;
+    const cnt = h.block_counts, icnt = h.iid_counts || [];
+    const mx = Math.max(1, ...cnt, ...icnt);
+    const bw = (W - PL - PR) / cnt.length;
+    const bars = cnt.map((v, i) => {
+      const bh = ((H - PT - PB) * v) / mx, x = PL + i * bw;
+      const ibh = icnt[i] != null ? ((H - PT - PB) * icnt[i]) / mx : 0;
+      return `${ibh ? `<rect x="${(x + 1).toFixed(1)}" y="${(H - PB - ibh).toFixed(1)}" width="${Math.max(2, bw * 0.45).toFixed(1)}" height="${ibh.toFixed(1)}" fill="rgba(59,130,246,0.55)"/>` : ''}` +
+        `<rect x="${(x + bw * 0.45).toFixed(1)}" y="${(H - PB - bh).toFixed(1)}" width="${Math.max(2, bw * 0.45).toFixed(1)}" height="${bh.toFixed(1)}" fill="rgba(245,158,11,0.75)"/>`;
+    }).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="140" preserveAspectRatio="none">${bars}
+      <text x="${PL}" y="${H - 5}" font-size="10" fill="var(--text-muted)">0%</text>
+      <text x="${W - PR}" y="${H - 5}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(h.edges_pct[h.edges_pct.length - 1], 1)}% Max DD</text>
+    </svg><div class="bt-note">Drawdown Histogram · Blue: IID Bootstrap · Amber: Block Bootstrap</div>`;
+  }
+
+  function scorecardHTML(sc, perm, cs) {
+    if (!sc || sc.total == null) return '';
+    const gCls = sc.total >= 80 ? 'pass' : sc.total >= 65 ? 'inconclusive' : 'fail';
+    const comps = Object.entries(sc.components || {}).map(([k, v]) => {
+      const pct = Math.round(Math.max(0, Math.min(1, Number(v.score || 0))) * 100);
+      return `<div class="bt-sc-row"><span>${esc(k)} <small>(${num(v.weight, 0)}%)</small></span>` +
+        `<div class="bt-bar sm" style="flex:1"><i style="width:${pct}%"></i></div>` +
+        `<b>${num(v.points, 1)}</b></div>`;
+    }).join('');
+    return `<div class="bt-card" style="margin-top:14px">
+      <div class="bt-card-head">
+        <span class="bt-card-title">Institutional Robustness Scorecard</span>
+        <span class="bt-pill ${gCls}">${num(sc.total, 1)} / 100 · ${esc(sc.grade || '')}</span>
+      </div>
+      <div class="bt-sc-grid">${comps}</div>
+      <div class="bt-note">
+        ${perm && perm.p_value != null ? `Sign-Flip Perm p = <b>${num(perm.p_value, 4)}</b> (${perm.significant ? 'significant edge' : 'cannot rule out luck'})` : ''}
+        ${cs && cs.breakeven_cost_multiple != null ? ` · Cost Break-Even = <b>${num(cs.breakeven_cost_multiple, 2)}x</b> friction` : ''}
+      </div>
+    </div>`;
   }
 
   function checksTable(cs) {
@@ -438,11 +607,36 @@
           </div>` : ''}
       </div>` : '';
 
+      const sc = (rep && rep.robustness_scorecard && rep.robustness_scorecard.total != null)
+        ? rep.robustness_scorecard
+        : (((ph.sensitivity || {}).detail || {}).scorecard || (ph.sensitivity || {}).metrics?.scorecard || null);
+      const mcM = (ph.monte_carlo || {}).metrics || {};
+      const scCard = scorecardHTML(sc, mcM.permutation, mcM.cost_stress_curve);
+
+      const btDet = (ph.backtest || {}).detail || {};
+      const byStrat = btDet.by_strategy || m.by_strategy || null;
+      const divInfo = btDet.diversification || m.diversification || null;
+      const corrMat = btDet.correlation_matrix || null;
+      const skPort = btDet.skipped_portfolio || m.skipped_portfolio || null;
+      const multiCard = (byStrat && Object.keys(byStrat).length >= 2) ? `<div class="bt-card" style="margin-top:14px">
+        <div class="bt-card-head">
+          <span class="bt-card-title">Multi-Strategy Account Attribution &amp; Diversification</span>
+          ${divInfo ? `<span class="bt-pill ${divInfo.dd_reduction_pct >= 0 ? 'pass' : 'inconclusive'}">DD Reduction: ${divInfo.dd_reduction_pct >= 0 ? '-' : '+'}${num(Math.abs(divInfo.dd_reduction_pct), 2)}% · Sharpe ${num(divInfo.combined_sharpe, 2)} vs ${num(divInfo.best_single_sharpe, 2)}</span>` : ''}
+        </div>
+        <div class="bt-scroll"><table class="bt-t"><thead><tr><th>Strategy</th><th>Symbol</th><th>TF</th><th class="r">Trades</th><th class="r">WR</th><th class="r">Exp R</th><th class="r">PF</th><th class="r">Max DD</th><th class="r">Return</th></tr></thead><tbody>
+          ${Object.values(byStrat).map(v => `<tr><td><b>${esc(v.strategy_name || v.strategy_ref)}</b></td><td>${esc(v.symbol)}</td><td>${esc(v.timeframe || '–')}</td><td class="r">${esc(v.trades)}</td><td class="r">${num(v.win_rate, 1)}%</td><td class="r">${sgn(v.expectancy_r, 3, 'R')}</td><td class="r">${num(v.profit_factor, 2)}</td><td class="r">${num(v.max_dd_pct, 2)}%</td><td class="r">${sgn(v.return_pct, 2, '%')}</td></tr>`).join('')}
+        </tbody></table></div>
+        ${skPort ? `<div class="bt-note" style="margin-top:8px">Portfolio Filter Skips: Max-Open=<b>${esc(skPort.max_total_open || 0)}</b> · Heat=<b>${esc(skPort.portfolio_heat || 0)}</b> · Corr=<b>${esc(skPort.correlation || 0)}</b> · Margin=<b>${esc(skPort.margin || 0)}</b></div>` : ''}
+        ${corrMat && Object.keys(corrMat).length >= 2 ? `<div class="bt-scroll" style="margin-top:10px"><table class="bt-t"><thead><tr><th>Daily Corr</th>${Object.keys(corrMat).map(k => `<th class="r">${esc(k.split('::')[0])}</th>`).join('')}</tr></thead><tbody>
+          ${Object.entries(corrMat).map(([k1, row]) => `<tr><td><b>${esc(k1)}</b></td>${Object.values(row).map(val => `<td class="r">${num(val, 2)}</td>`).join('')}</tr>`).join('')}
+        </tbody></table></div>` : ''}
+      </div>` : '';
+
       return `<div class="bt-tiles">${tiles}</div>
         <div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Equity Curve</span></div>
           <div class="bt-chart">${equitySVG((rep && rep.equity_curve && rep.equity_curve.length > 1) ? rep.equity_curve : (live.equity || m.equity))}</div>
         </div>
-        ${councilCard}${sideTbl}${capCard}`;
+        ${multiCard}${scCard}${councilCard}${sideTbl}${capCard}`;
     }
 
     if (tab === 'is_oos') {
@@ -467,18 +661,37 @@
 
     if (tab === 'monte_carlo') {
       const p = ph.monte_carlo || {}, mm = p.metrics || {}, iid = mm.iid || {}, blk = mm.block || {};
+      const perm = mm.permutation || {}, cs = mm.cost_stress_curve || {}, sz = mm.sizing_compare || {}, cvg = mm.convergence || {};
+      const shuf = mm.shuffle || {}, skn = mm.skip_noise || {};
+      const csRows = Object.entries(cs.rows || {}).map(([k, v]) =>
+        `<tr><td><b>${esc(k)}</b></td><td class="r">${sgn(v.expectancy_r, 3, 'R')}</td><td class="r">${sgn(v.total_r, 2, 'R')}</td><td class="r">${num(v.profit_factor, 2)}</td><td class="r">${num(v.max_dd_pct, 2)}%</td></tr>`
+      ).join('');
+      const szRows = Object.entries(sz).map(([k, v]) =>
+        `<tr><td><b>${esc(k)}</b></td><td class="r">${num(v.median_mult, 2)}x</td><td class="r">${num(v.p5_mult, 2)}x</td><td class="r">${num(v.worst5_dd_pct, 2)}%</td><td class="r">${num((v.ruin_prob || 0) * 100, 2)}%</td></tr>`
+      ).join('');
       return `${p.reason ? `<div class="bt-banner warn">${esc(p.reason)}</div>` : ''}${checksTable(p.checks)}
         <div class="bt-tiles" style="margin-top:12px">
           <div class="bt-tile"><div class="l">IID Exp p5 / p50 / p95</div><div class="v">${num(iid.exp_p5, 3)} / ${num(iid.exp_p50, 3)} / ${num(iid.exp_p95, 3)}</div></div>
           <div class="bt-tile"><div class="l">IID DD p50 / p95</div><div class="v">${num(iid.dd_p50, 1)}% / ${num(iid.dd_p95, 1)}%</div></div>
           <div class="bt-tile"><div class="l">Block DD p95</div><div class="v">${num(blk.dd_p95, 1)}%</div></div>
           <div class="bt-tile"><div class="l">P(Ruin) IID / Block</div><div class="v">${num((iid.p_ruin || 0) * 100, 2)}% / ${num((blk.p_ruin || 0) * 100, 2)}%</div></div>
-        </div>`;
+          ${perm.p_value != null ? `<div class="bt-tile"><div class="l">Sign-Flip Perm p</div><div class="v ${perm.significant ? 'pos' : 'neg'}">${num(perm.p_value, 4)}</div></div>` : ''}
+          ${cs.breakeven_cost_multiple != null ? `<div class="bt-tile"><div class="l">Break-Even Cost Mult</div><div class="v">${num(cs.breakeven_cost_multiple, 2)}x</div></div>` : ''}
+        </div>
+        ${mm.equity_fan ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Monte Carlo Equity Fan</span><span class="bt-note">${cvg.converged != null ? (cvg.converged ? 'Converged' : 'Low Convergence') : ''}</span></div>${mcFanSVG(mm.equity_fan)}${mcHistSVG(mm.dd_hist)}</div>` : ''}
+        ${(shuf.dd_p95 != null || skn.dd_p95 != null) ? `<div class="bt-note" style="margin-top:8px">Shuffle order-DD p95: <b>${num(shuf.dd_p95, 1)}%</b> · Skip+Noise (${Math.round((skn.drop_frac || 0) * 100)}% drop + slip) DD p95: <b>${num(skn.dd_p95, 1)}%</b>, Exp p5: <b>${num(skn.exp_p5, 3)}R</b></div>` : ''}
+        ${csRows ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Cost Stress Sweep (1x–5x Friction)</span><span class="bt-note">Break-even: ${cs.breakeven_cost_multiple != null ? num(cs.breakeven_cost_multiple, 2) + 'x' : 'unbounded (zero cost)'}</span></div><div class="bt-scroll"><table class="bt-t"><thead><tr><th>Cost</th><th class="r">Exp (R)</th><th class="r">Total (R)</th><th class="r">PF</th><th class="r">Max DD %</th></tr></thead><tbody>${csRows}</tbody></table></div></div>` : ''}
+        ${szRows ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Bet Sizing Comparison (Block MC)</span></div><div class="bt-scroll"><table class="bt-t"><thead><tr><th>Method</th><th class="r">Median Mult</th><th class="r">P5 Mult</th><th class="r">Worst-5% DD</th><th class="r">P(Ruin)</th></tr></thead><tbody>${szRows}</tbody></table></div></div>` : ''}`;
     }
 
     if (tab === 'wfo') {
       const p = ph.wfo || {}, wm = p.metrics || {}, wins = (p.detail && p.detail.windows) || [];
       return `${p.reason ? `<div class="bt-banner warn">${esc(p.reason)}</div>` : ''}${checksTable(p.checks)}
+        ${wm.param_stability != null ? `<div class="bt-tiles" style="margin-top:10px">
+          <div class="bt-tile"><div class="l">Walk-Forward Efficiency</div><div class="v">${num(wm.wfe, 3)}</div></div>
+          <div class="bt-tile"><div class="l">Parameter Stability</div><div class="v ${wm.param_stability >= 0.6 ? 'pos' : ''}">${num(wm.param_stability * 100, 0)}%</div></div>
+          <div class="bt-tile"><div class="l">Selection Mode</div><div class="v">${wm.plateau_selection ? 'Plateau-Weighted' : 'Peak IS'}</div></div>
+        </div>` : ''}
         ${wins.length ? `<div class="bt-scroll" style="margin-top:12px"><table class="bt-t"><thead><tr><th>#</th><th>IS Start</th><th>OOS Window</th><th class="r">IS R</th><th class="r">OOS R</th><th class="r">OOS Trades</th><th class="r">Default R</th><th class="r">Changed</th></tr></thead><tbody>
           ${wins.map(w => `<tr><td>${esc(w.window)}</td><td>${esc(w.is_start)}</td><td>${esc(w.oos_start)} → ${esc(w.oos_end)}</td><td class="r">${sgn(w.is_exp, 3)}</td><td class="r">${sgn(w.oos_exp, 3)}</td><td class="r">${esc(w.oos_trades)}</td><td class="r">${sgn(w.oos_default_exp, 3)}</td><td class="r">${Object.keys(w.chosen || {}).length}</td></tr>`).join('')}
         </tbody></table></div>` : ''}
@@ -486,13 +699,15 @@
     }
 
     if (tab === 'sensitivity') {
-      const p = ph.sensitivity || {}, det = p.detail || {}, mt = det.multiple_testing || {};
+      const p = ph.sensitivity || {}, det = p.detail || {}, mt = det.multiple_testing || {}, pp = det.price_path || {};
       return `${(p.metrics && p.metrics.coverage_note) ? `<div class="bt-banner warn">${esc(p.metrics.coverage_note)}</div>` : ''}
         ${checksTable(p.checks)}
-        ${mt.dsr ? `<div class="bt-tiles" style="margin-top:12px">
-          <div class="bt-tile"><div class="l">Deflated Sharpe (DSR)</div><div class="v">${num(mt.dsr.dsr, 4)}</div></div>
+        ${(mt.dsr || (pp && pp.n_paths > 0)) ? `<div class="bt-tiles" style="margin-top:12px">
+          ${mt.dsr ? `<div class="bt-tile"><div class="l">Deflated Sharpe (DSR)</div><div class="v">${num(mt.dsr.dsr, 4)}</div></div>
           <div class="bt-tile"><div class="l">Trials Counted</div><div class="v">${esc(mt.dsr.n_trials)}</div></div>
-          <div class="bt-tile"><div class="l">CSCV PBO</div><div class="v">${mt.pbo && mt.pbo.pbo != null ? num(mt.pbo.pbo, 4) : '–'}</div></div>
+          <div class="bt-tile"><div class="l">CSCV PBO</div><div class="v">${mt.pbo && mt.pbo.pbo != null ? num(mt.pbo.pbo, 4) : '–'}</div></div>` : ''}
+          ${(pp && !pp.skipped && pp.n_paths > 0) ? `<div class="bt-tile"><div class="l">Beats Price-Path Nulls</div><div class="v ${pp.real_percentile >= 0.7 ? 'pos' : ''}">${num(pp.real_percentile * 100, 1)}% (${pp.n_paths}w)</div></div>
+          <div class="bt-tile"><div class="l">Real vs Synth Med Exp</div><div class="v">${sgn(pp.real_expectancy_r, 3, 'R')} vs ${num(pp.synth_median_r, 3)}R</div></div>` : ''}
         </div>` : ''}
         ${(det.params || []).length ? `<div class="bt-scroll" style="margin-top:12px"><table class="bt-t"><thead><tr><th>Parameter</th><th class="r">Base</th><th>Shape</th><th>Neighbours</th></tr></thead><tbody>
           ${det.params.map(r => `<tr><td>${esc(r.param)}</td><td class="r">${esc(r.base)}</td><td><span class="bt-cls ${esc((r.class || '').toLowerCase())}">${esc(r.class)}</span></td><td>${(r.neighbours || []).map(n => `${n.step > 0 ? '+' : ''}${esc(n.step)}: ${n.expectancy_r == null ? '–' : sgn(n.expectancy_r, 2)}`).join(' · ')}</td></tr>`).join('')}
@@ -541,8 +756,10 @@
           ${isRunning(j) ? '<button type="button" class="bt-btn danger" id="bt-cancel">Cancel Run</button>' : ''}
           ${done ? `<a class="bt-btn ghost" target="_blank" rel="noopener" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=html&inline=1">Open New Tab ↗</a>
             <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=html" download>⬇ Tear Sheet</a>
+            <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=md" download>⬇ Markdown</a>
             <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=json" download>⬇ JSON</a>
-            <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=csv" download>⬇ CSV</a>` : ''}
+            <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=csv" download>⬇ CSV</a>
+            <a class="bt-btn ghost" target="_blank" rel="noopener" href="${base()}/robustness-desk">Robustness Desk ↗</a>` : ''}
           ${j.verdict === 'ROBUST' ? '<button type="button" class="bt-btn" id="bt-promote">➕ Promote</button>' : ''}
           ${!isRunning(j) ? '<button type="button" class="bt-btn danger ghost" id="bt-delete-detail">🗑 Delete</button>' : ''}
         </div>
@@ -599,7 +816,7 @@
         <td class="r">${num(s.max_dd_pct, 2)}%</td>
         <td class="r">${num(s.profit_factor, 2)}</td>
         <td class="r">${num(s.sharpe, 2)}</td>
-        <td>${pill(j.status, j.verdict || j.status)}</td>
+        <td>${pill(j.status, j.verdict || j.status)}${s.robustness_score != null ? ` <span class="bt-note"><b>${num(s.robustness_score, 0)}/100</b></span>` : ''}</td>
         <td class="r bt-row-actions">
           <button type="button" class="bt-icon-btn open-btn" data-id="${esc(j.job_id)}" title="Open report page">View</button>
           ${!running ? `<a class="bt-icon-btn" target="_blank" rel="noopener" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=html&inline=1" title="Open Tear Sheet in new tab">↗</a>` : ''}
@@ -703,8 +920,15 @@
       const slippageRaw = parseFloat(q('#bt-slippage').value);
       const basketRaw = (q('#bt-symbols-basket').value || '').trim();
       const symbols = basketRaw ? basketRaw.split(',').map(s => s.trim()).filter(Boolean) : null;
+      const checkedStrats = st.multiMode
+        ? Array.from(st.root.querySelectorAll('#bt-multi-list input[type="checkbox"]:checked')).map(c => c.value).filter(Boolean)
+        : [];
+      if (st.multiMode && checkedStrats.length < 2) {
+        throw new Error('Select at least 2 strategies in Multi-Strategy mode (or uncheck Multi-Strategy).');
+      }
       const body = {
-        strategy_ref: q('#bt-strat').value,
+        strategy_ref: st.multiMode ? checkedStrats[0] : q('#bt-strat').value,
+        strategy_refs: st.multiMode ? checkedStrats : null,
         symbol: q('#bt-sym').value.trim() || null,
         symbols: symbols,
         days: days,
@@ -718,10 +942,15 @@
         friction_profile: q('#bt-friction').value || 'ecn',
         commission_per_lot: isNaN(commissionRaw) ? null : commissionRaw,
         slippage_frac: isNaN(slippageRaw) ? null : slippageRaw / 100,
+        max_total_open: st.multiMode ? (parseInt(q('#bt-max-open')?.value) || 5) : 5,
+        max_portfolio_heat_r: st.multiMode ? (parseFloat(q('#bt-max-heat')?.value) || 4.0) : 4.0,
+        max_corr: st.multiMode ? (parseFloat(q('#bt-max-corr')?.value) || 0.85) : 0.85,
         mt5_trigger: q('#bt-mt5').checked,
         mt5_ea: (q('#bt-mt5-ea').value || '').trim() || null,
         mt5_terminal: (q('#bt-mt5-terminal')?.value || '').trim() || null,
         mt5_relaunch: q('#bt-mt5-relaunch') ? q('#bt-mt5-relaunch').checked : true,
+        wfo_plateau: !!(q('#bt-wfo-plateau') && q('#bt-wfo-plateau').checked),
+        price_path_mc: q('#bt-price-path') ? !!q('#bt-price-path').checked : true,
       };
       const r = await api('/api/backtests/run', { method: 'POST', body: JSON.stringify(body) });
       st.err = null;
@@ -788,6 +1017,7 @@
     st.root = el; st.mounted = true; st.view = 'hub';
     shell(); render();
     api('/api/backtests/mt5_status').then(applyMt5Status).catch(() => applyMt5Status(null));
+    api('/api/accounts').then(r => { st.accounts = (r && r.accounts) || []; fillAccountsDropdown(); }).catch(() => {});
     try { st.caps = await api('/api/backtests/capabilities'); fillCaps(); } catch (e) { st.err = `Backtest API unreachable (${e.message}).`; render(); }
     await loadHistory();
     st.hist = setInterval(() => { if (document.visibilityState !== 'hidden' && st.view === 'hub') loadHistory(); }, 10000);

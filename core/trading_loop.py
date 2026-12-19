@@ -755,10 +755,16 @@ class TradingLoop:
         if now_w - self._last_health_check_wall >= 3600.0:
             self._last_health_check_wall = now_w
             try:
-                from core.strategy_health import check_all_strategy_health
-                check_all_strategy_health(auto_demote=True)
-            except Exception as _he:
-                logger.debug(f"[TradingLoop] Strategy health check skip: {_he}")
+                from core.feature_toggles import is_enabled as _ft_on
+                _health_on = _ft_on("strategy_health_monitor", True)
+            except Exception:
+                _health_on = True
+            if _health_on:
+                try:
+                    from core.strategy_health import check_all_strategy_health
+                    check_all_strategy_health(auto_demote=True)
+                except Exception as _he:
+                    logger.debug(f"[TradingLoop] Strategy health check skip: {_he}")
 
         slots_available = self.MAX_INSTRUMENTS_PER_DAY - current_open
         if slots_available <= 0:
@@ -1154,6 +1160,15 @@ class TradingLoop:
             sig_order_type = {0: "market", 1: "limit", 2: "stop"}.get(sig_otype_code, "market")
             sig_limit_px = _opt_pos(getattr(sigs, "limit_price", None))
             sig_size_mult = _opt_pos(getattr(sigs, "size_mult", None)) or 1.0
+            if exec_rules.get("use_meta_labeler", False):
+                try:
+                    from ml.meta_labeler import MetaLabeler
+                    _ml = MetaLabeler()
+                    if _ml.model is not None:
+                        _prob, _ml_mult = _ml.predict_bet_size(df_primary, signal_dir=last_dir)
+                        sig_size_mult = round(float(sig_size_mult) * float(_ml_mult), 4)
+                except Exception as _mlx:
+                    logger.debug(f"[TradingLoop] MetaLabeler skip: {_mlx}")
 
             g_rank = int(sigs.grade[-1]) if len(sigs.grade) else 1
             g_label = {3: "A+", 2: "A", 1: "B+"}.get(g_rank, "B")
@@ -1337,17 +1352,28 @@ class TradingLoop:
             risk_pct = round(risk_pct * prop_risk_multiplier, 4)
             logger.info(f"[TradingLoop] {symbol}: Prop Firm guard scaled risk by {prop_risk_multiplier}x to {risk_pct}%")
 
-        # Apply empirical correlation size adjustment (0.5x on moderate corr)
+        # Apply empirical correlation size adjustment (0.5x on moderate corr; 0.7x same-symbol multi-strategy)
         corr_scale = 1.0
         try:
+            import inspect as _insp
             from risk.portfolio_risk_engine import get_portfolio_risk
             pr = get_portfolio_risk()
+
+            def _call_pr(fn, *args):
+                try:
+                    sig_p = _insp.signature(fn).parameters
+                    if "strategy_id" in sig_p or any(p.kind == _insp.Parameter.VAR_KEYWORD for p in sig_p.values()):
+                        return fn(*args, strategy_id=strategy_id_for_signal)
+                except Exception:
+                    pass
+                return fn(*args)
+
             if hasattr(pr, "get_size_adjustment"):
-                corr_scale, corr_msg = pr.get_size_adjustment(symbol, direction)
+                corr_scale, corr_msg = _call_pr(pr.get_size_adjustment, symbol, direction)
                 if 0.0 < corr_scale < 1.0:
                     risk_pct = round(risk_pct * corr_scale, 4)
                     logger.info(f"[TradingLoop] {symbol}: {corr_msg} -> risk={risk_pct:.2f}%")
-            pr_ok, pr_reason = pr.can_add_position(symbol, risk_pct, direction)
+            pr_ok, pr_reason = _call_pr(pr.can_add_position, symbol, risk_pct, direction)
             if not pr_ok:
                 logger.info(f"[TradingLoop] {symbol}: Portfolio gate - {pr_reason}")
                 self._log_signal(symbol, "skip", f"Portfolio: {pr_reason}",
@@ -1445,6 +1471,24 @@ class TradingLoop:
             self._log_signal(symbol, "skip", f"Spread {live_spread:.5f} too wide",
                              confidence, grade_str, context, df_1h=df_primary)
             return None
+
+        # Relative spread-spike deferral gate against rolling historical median spread
+        try:
+            from core.feature_toggles import is_enabled as _ft_on
+            _sp_guard_on = _ft_on("spread_spike_guard", True)
+        except Exception:
+            _sp_guard_on = True
+        max_sp_mult = float(exec_rules.get("max_spread_median_mult", 2.5) or 0.0) if _sp_guard_on else 0.0
+        if max_sp_mult > 0 and live_spread is not None and live_spread > 0 and "spread" in df_primary.columns:
+            sp_vals = pd.to_numeric(df_primary["spread"], errors="coerce").dropna()
+            sp_pos = sp_vals[sp_vals > 0]
+            if len(sp_pos) >= 20:
+                med_sp = float(sp_pos.tail(200).median())
+                if med_sp > 0 and live_spread > max_sp_mult * med_sp:
+                    logger.info(f"[TradingLoop] {symbol}: Spread spike {live_spread:.5f} > {max_sp_mult:.1f}x median {med_sp:.5f}")
+                    self._log_signal(symbol, "skip", f"Spread spike {live_spread:.5f} > {max_sp_mult:.1f}x median",
+                                     confidence, grade_str, context, df_1h=df_primary)
+                    return None
 
         validated["grade"]                = grade
         validated["risk_pct"]             = risk_pct
@@ -1558,8 +1602,14 @@ class TradingLoop:
         # Re-check portfolio heat & correlation immediately before execution
         # (earlier candidates in the same ranked batch may have opened positions)
         try:
+            import inspect as _insp
             from risk.portfolio_risk_engine import get_portfolio_risk
-            pr_ok, pr_reason = get_portfolio_risk().can_add_position(symbol, risk_pct, direction)
+            _pr = get_portfolio_risk()
+            _sig_p = _insp.signature(_pr.can_add_position).parameters
+            if "strategy_id" in _sig_p or any(p.kind == _insp.Parameter.VAR_KEYWORD for p in _sig_p.values()):
+                pr_ok, pr_reason = _pr.can_add_position(symbol, risk_pct, direction, strategy_id=strategy_id_for_signal)
+            else:
+                pr_ok, pr_reason = _pr.can_add_position(symbol, risk_pct, direction)
             if not pr_ok:
                 logger.info(f"[TradingLoop] {symbol}: Batch re-check blocked - {pr_reason}")
                 self._log_signal(symbol, "skip", f"Portfolio(batch): {pr_reason}",

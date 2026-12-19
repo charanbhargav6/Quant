@@ -27,6 +27,132 @@ def _boot_stats(R, risk):
     dd = (peak - cum).max(1) * risk * 100
     return exp, dd
 
+def run_permutation_test(trades_or_r, n_perm: int = 4000, seed: int = 7) -> dict:
+    """Sign-flip permutation test on trade R-returns (H0: symmetric zero-mean returns)."""
+    if trades_or_r is not None and len(trades_or_r) > 0 and isinstance(trades_or_r[0], dict):
+        r = np.asarray([float(t.get("r", 0.0)) for t in trades_or_r], dtype=float)
+    else:
+        r = np.asarray([] if trades_or_r is None else trades_or_r, dtype=float)
+    r = r[np.isfinite(r)]
+    if len(r) < 2:
+        return {"observed_mean_r": float(r.mean()) if len(r) else 0.0, "p_value": 1.0, "n_perm": int(n_perm), "significant": False}
+    rng = np.random.default_rng(seed)
+    obs = float(r.mean())
+    null = (rng.choice([-1.0, 1.0], size=(int(n_perm), len(r))) * r).mean(axis=1)
+    p = float((np.sum(null >= obs) + 1) / (int(n_perm) + 1))
+    return {"observed_mean_r": round(obs, 4), "p_value": round(p, 4), "n_perm": int(n_perm), "significant": bool(p < 0.05)}
+
+
+def run_cost_stress_curve(trades, mults=(1.0, 2.0, 3.0, 5.0), risk: float = S.RISK_PER_TRADE) -> dict:
+    """Evaluate strategy net metrics across cost multipliers and solve exact break-even cost multiple."""
+    if not trades:
+        return {"rows": {}, "breakeven_cost_multiple": 0.0, "breakeven_extra_r": 0.0}
+    rg = np.asarray([float(t.get("rg", t.get("r", 0.0))) for t in trades], dtype=float)
+    c = np.asarray([float(t.get("c", 0.0)) for t in trades], dtype=float)
+    rows = {}
+    for m in mults:
+        rm = rg - c * float(m)
+        cum = np.cumsum(rm)
+        peak = np.maximum.accumulate(np.concatenate([[0.0], cum]))[1:]
+        dd_pct = float((peak - cum).max() * risk * 100.0) if len(cum) else 0.0
+        gp = float(rm[rm > 0].sum())
+        gl = float(-rm[rm < 0].sum())
+        pf = round(gp / gl, 3) if gl > 0 else (99.0 if gp > 0 else 0.0)
+        rows[f"{m:g}x"] = {
+            "mult": float(m),
+            "expectancy_r": round(float(rm.mean()), 4),
+            "total_r": round(float(rm.sum()), 3),
+            "profit_factor": pf,
+            "max_dd_pct": round(dd_pct, 2),
+        }
+    mean_c = float(c.mean())
+    mean_rg = float(rg.mean())
+    if mean_c <= 1e-12:
+        be_mult = None
+        be_extra_r = round(mean_rg, 4)
+    elif mean_rg <= 0.0:
+        be_mult = 0.0
+        be_extra_r = 0.0
+    else:
+        be_mult = round(mean_rg / mean_c, 2)
+        be_extra_r = round(max(0.0, mean_rg - mean_c), 4)
+    return {"rows": rows, "breakeven_cost_multiple": be_mult, "breakeven_extra_r": be_extra_r}
+
+
+def run_sizing_comparison(sim_r_paths: np.ndarray, base_r: np.ndarray, risk: float = S.RISK_PER_TRADE,
+                          ruin_dd_pct: float = 30.0, window: int = 20) -> dict:
+    """Compare Fixed 1x, Fixed 0.5x, Half-Kelly, and Vol-Targeted sizing on block-bootstrapped trade paths."""
+    if sim_r_paths.size == 0 or len(base_r) < 2:
+        return {}
+    n_sims, N = sim_r_paths.shape
+    var_r = float(np.var(base_r, ddof=1))
+    mean_r = float(np.mean(base_r))
+    # Fractional Kelly expressed as a risk multiplier relative to baseline R (1.0 == risk_per_trade)
+    kelly_raw = (0.5 * mean_r / var_r) if var_r > 1e-12 else 0.0
+    kelly_mult = float(np.clip(kelly_raw * (0.01 / max(risk, 1e-4)), 0.0, 2.5))
+    vol_scale = np.ones_like(sim_r_paths, dtype=float)
+    if N > window + 2:
+        base_sd = float(np.std(base_r, ddof=1))
+        if base_sd > 1e-12:
+            cs = np.concatenate([np.zeros((n_sims, 1)), np.cumsum(sim_r_paths, axis=1)], axis=1)
+            c2 = np.concatenate([np.zeros((n_sims, 1)), np.cumsum(sim_r_paths ** 2, axis=1)], axis=1)
+            s1 = cs[:, window:N] - cs[:, :N - window]
+            s2 = c2[:, window:N] - c2[:, :N - window]
+            v = np.maximum((s2 - (s1 ** 2) / window) / max(1, window - 1), 1e-12)
+            vol_scale[:, window:] = np.clip(base_sd / np.sqrt(v), 0.25, 2.5)
+    methods = {
+        "Fixed 100% (1.0x)": sim_r_paths * risk,
+        "Fixed 50% (0.5x)": sim_r_paths * (0.5 * risk),
+        f"Half-Kelly ({kelly_mult:.2f}x)": sim_r_paths * (kelly_mult * risk),
+        "Vol-Targeted": (sim_r_paths * vol_scale) * risk,
+    }
+    out = {}
+    ruin_frac = ruin_dd_pct / 100.0
+    for label, pct_rets in methods.items():
+        eq = np.cumprod(np.maximum(1.0 + pct_rets, 1e-6), axis=1)
+        peaks = np.maximum.accumulate(np.maximum(eq, 1.0), axis=1)
+        dd = 1.0 - (eq / peaks)
+        max_dd = dd.max(axis=1)
+        out[label] = {
+            "median_mult": round(float(np.median(eq[:, -1])), 3),
+            "p5_mult": round(float(np.percentile(eq[:, -1], 5)), 3),
+            "worst5_dd_pct": round(float(np.percentile(max_dd, 95) * 100.0), 2),
+            "ruin_prob": round(float((max_dd >= ruin_frac).mean()), 4),
+        }
+    return out
+
+
+def _mc_convergence(r: np.ndarray, N_full: int, risk: float, seed: int, tol: float = 0.03) -> dict:
+    """Measure quantile stability across increasing MC sample sizes (zero-div safe)."""
+    n = len(r)
+    if n < 2:
+        return {"rows": [], "tol": tol, "min_sufficient_sims": None, "converged": False}
+    sizes = sorted({max(200, N_full // 4), max(400, N_full // 2), N_full})
+    rows = []
+    for sz in sizes:
+        rng_c = np.random.default_rng(seed + int(sz))
+        ec, ddc = _boot_stats(r[rng_c.integers(0, n, (int(sz), n))], risk)
+        rows.append({
+            "n_sims": int(sz),
+            "exp_p50": round(float(np.percentile(ec, 50)), 4),
+            "exp_p5": round(float(np.percentile(ec, 5)), 4),
+            "dd_p95": round(float(np.percentile(ddc, 95)), 2),
+        })
+    last = rows[-1]
+    def _max_dev(row):
+        return max(
+            abs(row[k] - last[k]) / max(abs(last[k]), 1e-6)
+            for k in ("exp_p50", "exp_p5", "dd_p95")
+        )
+    ok = [row["n_sims"] for row in rows[:-1] if _max_dev(row) <= tol]
+    return {
+        "rows": rows,
+        "tol": tol,
+        "min_sufficient_sims": ok[0] if ok else None,
+        "converged": bool(ok) and _max_dev(rows[-2]) <= tol if len(rows) >= 2 else True,
+    }
+
+
 def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, risk=S.RISK_PER_TRADE):
     G = S.MC; n = len(trades)
     if n < S.MIN_TRADES:
@@ -37,7 +163,8 @@ def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, 
     out = {}
     # 1) iid bootstrap (resample WITH replacement — shuffling would leave terminal equity unchanged)
     progress(0.05, "bootstrap (iid)"); cancel()
-    e1, dd1 = _boot_stats(r[rng.integers(0, n, (N, n))], risk)
+    R_iid = r[rng.integers(0, n, (N, n))]
+    e1, dd1 = _boot_stats(R_iid, risk)
     out["iid"] = {"p_expectancy_le_0": float((e1 <= 0).mean()), "exp_p5": float(np.percentile(e1, 5)),
                   "exp_p50": float(np.percentile(e1, 50)), "exp_p95": float(np.percentile(e1, 95)),
                   "dd_p50": float(np.percentile(dd1, 50)), "dd_p95": float(np.percentile(dd1, 95)),
@@ -46,7 +173,8 @@ def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, 
     progress(0.35, "bootstrap (block)"); cancel()
     b = max(2, int(np.sqrt(n))); nb = int(np.ceil(n / b))
     starts = rng.integers(0, n, (N, nb)); idx = ((starts[:, :, None] + np.arange(b)[None, None, :]) % n).reshape(N, -1)[:, :n]
-    e2, dd2 = _boot_stats(r[idx], risk)
+    R_blk = r[idx]
+    e2, dd2 = _boot_stats(R_blk, risk)
     out["block"] = {"block_len": b, "p_expectancy_le_0": float((e2 <= 0).mean()), "dd_p95": float(np.percentile(dd2, 95)),
                     "p_ruin": float((dd2 >= G["RUIN_DD_PCT"]).mean())}
     # 3) missed fills: randomly drop trades
@@ -60,6 +188,48 @@ def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, 
     e4, _ = _boot_stats(rs[rng.integers(0, n, (N, n))], risk)
     out["cost_stress"] = {"cost_mult": G["COST_MULT"], "expectancy": float(rs.mean()),
                           "p_expectancy_le_0": float((e4 <= 0).mean())}
+
+    # 5) Extended MC robustness diagnostics (independent RNG so core 1..4 checks remain bit-identical)
+    rng_ext = np.random.default_rng(G["SEED"] + 101)
+    n_ext = min(N, 2000)
+    R_shuf = rng_ext.permuted(np.tile(r, (n_ext, 1)), axis=1)
+    _, dd_shuf = _boot_stats(R_shuf, risk)
+    out["shuffle"] = {
+        "dd_p50": round(float(np.percentile(dd_shuf, 50)), 2),
+        "dd_p95": round(float(np.percentile(dd_shuf, 95)), 2),
+        "p_ruin": round(float((dd_shuf >= G["RUIN_DD_PCT"]).mean()), 4),
+    }
+    keep_sn = rng_ext.random((n_ext, n)) >= G["DROP_FRAC"]
+    noise_sn = rng_ext.uniform(0.0, 0.05, size=(n_ext, n))
+    R_sn = (R_shuf * keep_sn) - (noise_sn * keep_sn)
+    e_sn, dd_sn = _boot_stats(R_sn, risk)
+    out["skip_noise"] = {
+        "drop_frac": G["DROP_FRAC"],
+        "p_expectancy_le_0": round(float((e_sn <= 0).mean()), 4),
+        "exp_p5": round(float(np.percentile(e_sn, 5)), 4),
+        "dd_p95": round(float(np.percentile(dd_sn, 95)), 2),
+        "p_ruin": round(float((dd_sn >= G["RUIN_DD_PCT"]).mean()), 4),
+    }
+    fan_idx = sorted(set(np.linspace(0, n - 1, min(n, 60), dtype=int).tolist()))
+    cum_blk = np.cumsum(R_blk, axis=1)[:, fan_idx]
+    cum_iid = np.cumsum(R_iid, axis=1)[:, fan_idx]
+    out["equity_fan"] = {
+        "trade_idx": [int(i + 1) for i in fan_idx],
+        "block": {f"p{q}": [round(float(v), 3) for v in np.percentile(cum_blk, q, axis=0)] for q in (5, 25, 50, 75, 95)},
+        "iid": {f"p{q}": [round(float(v), 3) for v in np.percentile(cum_iid, q, axis=0)] for q in (5, 25, 50, 75, 95)},
+    }
+    hi_dd = max(5.0, float(np.percentile(np.concatenate([dd1, dd2]), 99.5)))
+    edges = np.linspace(0.0, hi_dd, 21)
+    out["dd_hist"] = {
+        "edges_pct": [round(float(e), 2) for e in edges],
+        "iid_counts": np.histogram(dd1, bins=edges)[0].tolist(),
+        "block_counts": np.histogram(dd2, bins=edges)[0].tolist(),
+    }
+    out["convergence"] = _mc_convergence(r, N, risk, G["SEED"] + 202)
+    out["permutation"] = run_permutation_test(r, n_perm=4000, seed=G["SEED"] + 303)
+    out["cost_stress_curve"] = run_cost_stress_curve(trades, risk=risk)
+    out["sizing_compare"] = run_sizing_comparison(R_blk, r, risk=risk, ruin_dd_pct=G["RUIN_DD_PCT"])
+
     checks = [
         check("P(expectancy ≤ 0) — iid bootstrap", out["iid"]["p_expectancy_le_0"], "<=", G["P_NEG_MAX"]),
         check("P(expectancy ≤ 0) — block bootstrap", out["block"]["p_expectancy_le_0"], "<=", G["P_NEG_MAX"]),
@@ -90,9 +260,23 @@ def _base(ctx, specs):
     return p
 
 # ══ Phase 3 · Walk-forward (true IS-optimise / OOS-test) ═════════════════════
+def _wfo_param_stability(rows: list, specs: list, base: dict) -> float:
+    """Compute 0..1 stability of chosen WFO parameters across windows (1.0 = identical choices every fold)."""
+    if not rows or not specs:
+        return 1.0
+    n_w = len(rows)
+    if n_w <= 1:
+        return 1.0
+    vals = []
+    for sp in specs:
+        picked = {r.get("chosen", {}).get(sp.name, base.get(sp.name)) for r in rows}
+        vals.append(1.0 - (len(picked) - 1) / float(n_w - 1))
+    return round(float(np.clip(np.mean(vals), 0.0, 1.0)), 3)
+
+
 def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: None,
             clip_is_exits: bool = None, purge_bars: int = None, embargo_bars: int = None,
-            trial_hook=None):
+            trial_hook=None, plateau_selection: bool = False):
     G = S.WFO; day = 86_400 * 10**9
     eff_clip = bool(G.get("CLIP_IS_EXITS", False) if clip_is_exits is None else clip_is_exits)
     eff_purge = int(G.get("PURGE_BARS", 0) if purge_bars is None else purge_bars)
@@ -127,6 +311,7 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
         oos_exit_end = c if eff_clip else None
         best, best_score, best_is = None, -1e9, None
         win_cache = {}
+        trial_records = []
         for tr in trials:
             tk = tuple(sorted(tr.items()))
             if tk not in win_cache:
@@ -140,7 +325,19 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
                 except Exception:
                     pass
             score = m["expectancy_r"] * np.sqrt(min(m["trades"], 100)) if m["trades"] >= G["MIN_IS_TRADES"] else -1e9
-            if score > best_score: best, best_score, best_is = tr, score, m
+            trial_records.append((tr, score, m))
+            if not plateau_selection and score > best_score:
+                best, best_score, best_is = tr, score, m
+        if plateau_selection:
+            valid_recs = [(tr, sc, m) for tr, sc, m in trial_records if sc > -1e8]
+            for tr, sc, m in valid_recs:
+                nbr_scores = [
+                    nsc for ntr, nsc, _ in valid_recs
+                    if all(abs(float(tr[sp.name]) - float(ntr[sp.name])) <= 1.5 * float(sp.step or 1.0) for sp in specs)
+                ]
+                ps = float(np.mean(nbr_scores)) if nbr_scores else sc
+                if ps > best_score:
+                    best, best_score, best_is = tr, ps, m
         if best is None: best, best_is = trials[0], summarize([])
         oos = ctx.run(best, start=oos_start, end=c, exit_end=oos_exit_end); mo = summarize(oos["trades"], curve_points=2)
         oos_d = ctx.run(trials[0], start=oos_start, end=c, exit_end=oos_exit_end); md = summarize(oos_d["trades"], curve_points=2)
@@ -171,6 +368,8 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
             "metrics": {"oos": {k2: O[k2] for k2 in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct", "equity")},
                         "oos_default_params": {k2: D[k2] for k2 in ("trades", "expectancy_r", "profit_factor")},
                         "is_expectancy_r": round(is_exp, 4), "wfe": round(wfe, 3), "windows": len(rows),
+                        "param_stability": _wfo_param_stability(rows, specs, base),
+                        "plateau_selection": bool(plateau_selection),
                         "trials_per_window": len(trials), "params_optimised": len(specs),
                         "selection_note": f"{len(trials)} trials x {len(rows)} windows were searched in-sample; OOS numbers are after that selection."}}
 
@@ -452,16 +651,35 @@ def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8, purge_ba
 
 def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_trials: list = None,
                                n_candidates: int = 12, seed: int = 909) -> dict:
-    """Compute DSR (using cumulative Trial Registry count & Sharpe variance) + CSCV PBO across parameter candidates."""
+    """Compute DSR (using cumulative Trial Registry count & per-trade Sharpe variance) + CSCV PBO."""
+    import json as _json
     lineage_trials = lineage_trials or []
     base_rets = [float(t["r"]) for t in base_trades]
     # Deduplicate historical trials by (code_hash, params_hash, window_key, split) for independent trial count
     dedup_trials = {}
     for r in lineage_trials:
+        if r.get("split") == "is" and str(r.get("window_key") or "").startswith("wfo_"):
+            continue
         tk = (r.get("code_hash"), r.get("params_hash"), r.get("window_key"), r.get("split"))
         if tk not in dedup_trials:
             dedup_trials[tk] = r
-    hist_sharpes = [float(r["sharpe"]) for r in dedup_trials.values() if r.get("sharpe") is not None]
+    hist_per_trade_sharpes = []
+    hist_fallback_sharpes = []
+    for r in dedup_trials.values():
+        rjson = r.get("returns_json")
+        if rjson:
+            try:
+                rv = np.asarray(_json.loads(rjson) if isinstance(rjson, str) else rjson, dtype=float)
+                rv = rv[np.isfinite(rv)]
+                if len(rv) >= 5:
+                    sd_rv = float(np.std(rv, ddof=1))
+                    if sd_rv > 1e-12:
+                        hist_per_trade_sharpes.append(float(np.mean(rv) / sd_rv))
+                        continue
+            except Exception:
+                pass
+        if r.get("sharpe") is not None:
+            hist_fallback_sharpes.append(float(r["sharpe"]))
     total_n = max(1, len(dedup_trials))
     # Build aligned bar-return matrix across perturbed candidate trials for PBO + cross-trial DSR variance
     internal, uni = param_space(ctx)
@@ -498,8 +716,14 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
         col_returns.append(vec)
         m = summarize(res["trades"], curve_points=2)
         if m["trades"] >= 5:
-            cand_sharpes.append(float(np.mean([x["r"] for x in res["trades"]]) / max(1e-12, np.std([x["r"] for x in res["trades"]], ddof=1))))
-    all_sr = [s for s in hist_sharpes if np.isfinite(s)] + cand_sharpes
+            tr_r = [float(x["r"]) for x in res["trades"]]
+            sd_tr = float(np.std(tr_r, ddof=1))
+            if sd_tr > 1e-12:
+                cand_sharpes.append(float(np.mean(tr_r) / sd_tr))
+    # Keep variance strictly in per-trade non-annualized Sharpe units matching compute_deflated_sharpe
+    all_sr = [s for s in hist_per_trade_sharpes if np.isfinite(s)] + cand_sharpes
+    if len(all_sr) < 2 and hist_fallback_sharpes:
+        all_sr = all_sr + [s for s in hist_fallback_sharpes if np.isfinite(s)]
     var_sr = float(np.var(all_sr, ddof=1)) if len(all_sr) > 1 else None
     n_total = max(total_n, len(cands))
     dsr = compute_deflated_sharpe(base_rets, n_trials=n_total, var_sharpe_trials=var_sr)
@@ -512,3 +736,144 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
             checks.append(check("Probability of Backtest Overfitting (PBO)", pbo["pbo"], "<=", S.PBO_MAX))
     return {"dsr": dsr, "pbo": pbo, "checks": checks,
             "status": _status(checks) if checks else "INFO"}
+
+
+def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int = 20, seed: int = 101,
+                      progress=lambda *a, **k: None, cancel=lambda: None, baseline_res: dict = None) -> dict:
+    """
+    Re-run strategy on block-resampled synthetic bar returns preserving volatility clustering & spreads
+    while destroying long-range serial structure ('no-edge synthetic world' benchmark).
+    """
+    if ctx.n < 80 or getattr(ctx, "aux_data", None):
+        reason = "cross-asset aux_data strategy" if getattr(ctx, "aux_data", None) else f"insufficient bars ({ctx.n})"
+        return {"skipped": True, "reason": reason, "n_paths": 0}
+    df = ctx.df
+    pc = np.maximum(df["close"].to_numpy(float)[:-1], 1e-12)
+    ro = df["open"].to_numpy(float)[1:] / pc
+    rh = df["high"].to_numpy(float)[1:] / pc
+    rl = df["low"].to_numpy(float)[1:] / pc
+    rc = df["close"].to_numpy(float)[1:] / pc
+    vol = df["volume"].to_numpy(float)[1:] if "volume" in df.columns else np.full(len(rc), 100.0)
+    sp = ctx.SP[1:] if len(ctx.SP) == ctx.n else np.zeros(len(rc))
+    m = len(rc)
+    L = ctx.n
+    s0 = float(df["close"].iloc[0])
+    ts = df["time"].iloc[:L].reset_index(drop=True)
+    rng = np.random.default_rng(seed)
+
+    base_res = baseline_res or ctx.run()
+    base_m = summarize(base_res["trades"], curve_points=2)
+    real_exp = float(base_m.get("expectancy_r") or 0.0)
+    real_tot = float(base_m.get("total_r") or 0.0)
+
+    synth_exp, synth_tot = [], []
+    blk = max(2, int(block_bars))
+    nb = int(np.ceil(L / blk))
+    for i in range(int(n_paths)):
+        cancel()
+        progress((i + 1) / max(1, int(n_paths)), f"price-path null {i + 1}/{n_paths}")
+        idx = ((rng.integers(0, m, nb)[:, None] + np.arange(blk)) % m).ravel()[:L]
+        close = s0 * np.cumprod(rc[idx])
+        prev = np.concatenate([[s0], close[:-1]])
+        o_ = prev * ro[idx]
+        h_ = np.maximum.reduce([o_, close, prev * rh[idx]])
+        l_ = np.minimum.reduce([o_, close, prev * rl[idx]])
+        sdf = pd.DataFrame({
+            "time": ts, "open": o_, "high": h_, "low": l_, "close": close,
+            "volume": vol[idx], "spread": sp[idx],
+        })
+        eff_comm = float(ctx.base_cfg.commission_px * ctx.contract_size) if (ctx.contract_size and ctx.base_cfg.commission_px) else 0.0
+        sctx = BacktestContext(
+            sdf, ctx.symbol, ctx.strategy, contract_size=ctx.contract_size,
+            deposit=ctx.deposit, leverage=ctx.leverage,
+            commission_per_lot=eff_comm, slippage_frac=ctx.base_cfg.slippage_frac,
+            bar_minutes=ctx.bar_minutes, d1_mode=ctx.d1_mode,
+        )
+        sctx.base_cfg = ctx.base_cfg
+        sm = summarize(sctx.run()["trades"], curve_points=2)
+        synth_exp.append(float(sm.get("expectancy_r") or 0.0))
+        synth_tot.append(float(sm.get("total_r") or 0.0))
+
+    se = np.asarray(synth_exp, dtype=float)
+    st = np.asarray(synth_tot, dtype=float)
+    return {
+        "skipped": False,
+        "n_paths": int(n_paths),
+        "block_bars": blk,
+        "real_expectancy_r": round(real_exp, 4),
+        "real_total_r": round(real_tot, 2),
+        "synth_median_r": round(float(np.median(se)), 4),
+        "synth_p95_r": round(float(np.percentile(se, 95)), 4),
+        "synth_median_total_r": round(float(np.median(st)), 2),
+        "real_percentile": round(float((se < real_exp).mean()), 4),
+    }
+
+
+def compute_robustness_scorecard(bt_metrics: dict, mc_res: dict, wfo_res: dict, sens_res: dict,
+                                 mt_audit: dict, price_path_res: dict = None) -> dict:
+    """Weighted 0-100 Institutional Robustness Scorecard across all CRAVE pipeline phases."""
+    mcm = (mc_res or {}).get("metrics") or {}
+    wfm = (wfo_res or {}).get("metrics") or {}
+    sem = (sens_res or {}).get("metrics") or {}
+    dsr_d = (mt_audit or {}).get("dsr") or {}
+    pbo_d = (mt_audit or {}).get("pbo") or {}
+    perm = mcm.get("permutation") or {}
+    cs = mcm.get("cost_stress_curve") or {}
+
+    blk = mcm.get("block") or {}
+    dd95 = float(blk.get("dd_p95") or (mcm.get("iid") or {}).get("dd_p95") or 30.0)
+    p_ruin = float(blk.get("p_ruin") or 0.0)
+    mc_tail = 0.6 * float(np.clip(1.0 - max(0.0, dd95 - 5.0) / 30.0, 0.0, 1.0)) + 0.4 * float(np.clip(1.0 - p_ruin / 0.10, 0.0, 1.0))
+
+    wins = (wfo_res or {}).get("windows") or []
+    eval_wins = [w for w in wins if (w.get("oos_trades") or 0) > 0]
+    pos_wins = (sum(1 for w in eval_wins if (w.get("oos_exp") or 0.0) > 0) / len(eval_wins)) if eval_wins else 0.0
+    wfe = float(wfm.get("wfe") or 0.0)
+    wfo_eff = 0.6 * float(np.clip(wfe / 0.8, 0.0, 1.0)) + 0.4 * float(np.clip(pos_wins, 0.0, 1.0))
+    wfo_stab = float(wfm.get("param_stability") if wfm.get("param_stability") is not None else 0.5)
+
+    cls_cnt = sem.get("class_counts") or {}
+    tot_p = max(1, sum(v for k, v in cls_cnt.items() if k != "UNTESTED"))
+    plat_frac = float(cls_cnt.get("PLATEAU", 0)) / tot_p
+    jpos = float(sem.get("joint_positive_share") or 0.0)
+    sens_score = 0.5 * float(np.clip(plat_frac / 0.7, 0.0, 1.0)) + 0.5 * float(np.clip(jpos, 0.0, 1.0))
+
+    pv = float(perm.get("p_value") if perm.get("p_value") is not None else 1.0)
+    perm_score = 1.0 if pv < 0.01 else (0.7 if pv < 0.05 else float(np.clip(1.0 - pv, 0.0, 0.4)))
+
+    dsr_val = float(dsr_d.get("dsr") or 0.0)
+    pbo_val = pbo_d.get("pbo")
+    mt_score = dsr_val if pbo_val is None else (0.6 * dsr_val + 0.4 * float(np.clip(1.0 - float(pbo_val), 0.0, 1.0)))
+
+    be_mult = cs.get("breakeven_cost_multiple")
+    cost_score = 1.0 if be_mult is None else float(np.clip((float(be_mult) - 1.0) / 2.0, 0.0, 1.0))
+
+    raw = [
+        ("Walk-Forward Efficiency & Folds", wfo_eff, 15.0),
+        ("WFO Parameter Stability", wfo_stab, 10.0),
+        ("Sensitivity Plateau & Joint Nudge", sens_score, 15.0),
+        ("Sign-Flip Permutation Edge", perm_score, 15.0),
+        ("Deflated Sharpe & CSCV PBO", mt_score, 15.0),
+        ("Monte Carlo Block Tail Safety", mc_tail, 10.0),
+        ("Cost Stress Capacity (3x = full)", cost_score, 10.0),
+    ]
+    if price_path_res and not price_path_res.get("skipped") and price_path_res.get("n_paths", 0) > 0:
+        pp_score = float(np.clip((float(price_path_res.get("real_percentile") or 0.0) - 0.5) * 2.0, 0.0, 1.0))
+        raw.append(("Beats Price-Path Null Worlds", pp_score, 10.0))
+
+    total_w = sum(w for _, _, w in raw) or 100.0
+    components = {}
+    total_score = 0.0
+    for name, s, w in raw:
+        norm_w = round((w / total_w) * 100.0, 1)
+        s_clean = float(np.clip(np.nan_to_num(s), 0.0, 1.0))
+        total_score += s_clean * norm_w
+        components[name] = {"score": round(s_clean, 3), "weight": norm_w, "points": round(s_clean * norm_w, 1)}
+    total_score = round(min(100.0, max(0.0, total_score)), 1)
+    grade = (
+        "A (Deployable)" if total_score >= 80.0
+        else "B (Promising)" if total_score >= 65.0
+        else "C (Needs Work)" if total_score >= 50.0
+        else "D (Likely Overfit)"
+    )
+    return {"total": total_score, "grade": grade, "components": components}

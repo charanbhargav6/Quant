@@ -171,7 +171,7 @@ def build(kind, key, symbol, params=None):
         return _REG[key](params=params)
     raise StrategyNotBacktestable(f"Adapter '{key}' is not registered (only liquidity_sweep or uploaded custom strategies are supported).")
 
-def resolve(ref: str, symbol: str = None):
+def resolve(ref: str, symbol: str = None, params: dict = None):
     """ref: unified strategy id | 'candidate:<id>' | 'adapter:<key>' | 'custom:<id>'  ->  (strategy, info)"""
     # ── custom uploaded Python strategy ──────────────────────────────────────
     if ref.startswith("custom:"):
@@ -202,9 +202,14 @@ def resolve(ref: str, symbol: str = None):
                 if str(cand.get("adapter") or "") == ref or str(cand.get("id") or "") == cid:
                     sdef = cand
                     break
+        eff_params = params if params is not None else (sdef or {}).get("params")
+        try:
+            strat_inst = strat_cls(params=eff_params)
+        except TypeError:
+            strat_inst = strat_cls()
         disp_name = (sdef or {}).get("name") or getattr(strat_cls, "label", None) or strat_cls.__name__
         lineage = (sdef or {}).get("lineage_id") or (sdef or {}).get("parent_id") or cid
-        return strat_cls(), {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
+        return strat_inst, {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
 
     if ref.startswith("adapter:"):
         key = ref.split(":", 1)[1]
@@ -223,7 +228,8 @@ def resolve(ref: str, symbol: str = None):
         ad = str(sdef.get("adapter") or "")
         sym = symbol or default_symbol(sdef)
         if ad.startswith("custom:"):
-            strat, info = resolve(ad, sym)
+            eff_params = params if params is not None else sdef.get("params")
+            strat, info = resolve(ad, sym, params=eff_params)
             info["name"] = sdef.get("name", info["name"])
             info["lineage_id"] = sdef.get("lineage_id") or sdef.get("parent_id") or cid
             return strat, info
@@ -265,22 +271,29 @@ def list_backtestable():
         if not ad and sid in REGISTRY_MAP:
             ad = REGISTRY_MAP[sid][1]
         sym = default_symbol(c)
+        tf = str(c.get("timeframe") or "").strip().lower() or None
         if ad.startswith("custom:"):
             import pathlib as _pl
             cid = ad.split(":", 1)[1]
             ok = (_pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py").exists()
+            if ok and not tf:
+                try:
+                    st_obj, _ = resolve(ad, sym)
+                    tf = str(getattr(st_obj, "TIMEFRAME", None) or "").strip().lower() or None
+                except Exception:
+                    pass
             out.append({"ref": ad, "id": sid, "name": c.get("name", sid), "kind": "custom", "backtestable": ok,
-                        "symbol": sym, "live_ready": bool(c.get("live_ready")), "enabled": bool(c.get("enabled", True)),
+                        "symbol": sym, "timeframe": tf or "15m", "live_ready": bool(c.get("live_ready")), "enabled": bool(c.get("enabled", True)),
                         "reason": None if ok else f"custom file {cid}.py missing"})
         elif ad in CANDIDATE_ADAPTERS:
             is_live = bool(c.get("live_ready"))
             out.append({"ref": sid, "id": sid, "name": c.get("name", sid),
                         "kind": "registry" if is_live else "candidate", "backtestable": True,
-                        "symbol": sym, "live_ready": is_live, "enabled": bool(c.get("enabled", True)),
+                        "symbol": sym, "timeframe": tf or "15m", "live_ready": is_live, "enabled": bool(c.get("enabled", True)),
                         "reason": None})
         else:
             out.append({"ref": sid, "id": sid, "name": c.get("name", sid), "kind": "candidate", "backtestable": False,
-                        "symbol": sym, "live_ready": False, "enabled": bool(c.get("enabled", True)),
+                        "symbol": sym, "timeframe": tf or "15m", "live_ready": False, "enabled": bool(c.get("enabled", True)),
                         "reason": f"status={c.get('status')}: no executable adapter attached"})
     if "liquidity_sweep" in _REG and not any(x.get("ref") in ("liquidity_sweep", "adapter:liquidity_sweep") for x in out):
         out.append({"ref": "adapter:liquidity_sweep", "id": "liquidity_sweep", "name": "Liquidity Sweep (Stop-Hunt Reversal)",

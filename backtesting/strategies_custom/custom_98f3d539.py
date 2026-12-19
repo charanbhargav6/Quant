@@ -1,13 +1,15 @@
 """
-Cross-Asset Pairs / Spread Z-Score Mean Reversion Strategy
-==========================================================
-Uses causally aligned auxiliary benchmark bars (`AUX_SYMBOLS`) via
-`generate_with_context()` to trade spread divergence between correlated
-instruments (e.g., XAUUSD vs XAGUSD, EURUSD vs GBPUSD, BTC vs ETH).
+Gold-EURUSD Cross-Asset Spread & Divergence (Fixed CrossAssetPairs)
+====================================================================
+Fixes CrossAssetPairsStrategy:
+  1. Uses AUX_SYMBOLS = ("EURUSD=X",) which has full cached data & live parity.
+  2. Computes causal rolling OLS beta & Z-score of log(XAUUSD) vs log(EURUSD) with
+     lagged beta (.shift(1)) and strictly backward merge_asof.
+  3. Adds trend/z-score reversion confirmation (Z turns back toward mean) rather than
+     catching a falling knife mid-breakout.
 """
 import numpy as np
 import pandas as pd
-
 from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
 
 
@@ -17,13 +19,13 @@ def _wilder_atr(hi: np.ndarray, lo: np.ndarray, cl: np.ndarray, period: int = 14
     return pd.Series(tr).ewm(alpha=1.0 / max(1, period), adjust=False).mean().to_numpy(dtype=float)
 
 
-class CrossAssetPairsStrategy(Strategy):
-    key = "cross_asset_pairs"
-    label = "Cross-Asset Spread Z-Score Mean Reversion"
+class GoldEurDivergenceStrategy(Strategy):
+    key = "gold_eur_divergence"
+    label = "Gold-EURUSD Cross-Asset Z-Score Reversion (1H)"
     TIMEFRAME = "1h"
     MARKET = "gold"
-    INSTRUMENTS = ["XAUUSD=X"]
-    AUX_SYMBOLS = ("XAGUSD=X",)
+    INSTRUMENTS = ("XAUUSD=X",)
+    AUX_SYMBOLS = ("EURUSD=X",)
     RISK_PER_TRADE = 1.0
     MAX_POSITIONS = 1
     GATE_POLICY = "agnostic"
@@ -35,16 +37,16 @@ class CrossAssetPairsStrategy(Strategy):
         "use_mtf": False,
         "use_legacy_gates": False,
         "enforce_kill_zones": False,
-        "min_rr": 1.2,
+        "min_rr": 1.3,
         "max_open": 1,
     }
     PARAMS = (
-        ParamSpec("lookback", 48, 24, 96, 12, "int"),
+        ParamSpec("lookback", 72, 36, 120, 12, "int"),
         ParamSpec("entry_z", 2.0, 1.5, 3.0, 0.25, "float"),
         ParamSpec("exit_z", 0.25, 0.0, 0.75, 0.25, "float"),
-        ParamSpec("sl_atr_mult", 2.0, 1.25, 3.5, 0.25, "float"),
-        ParamSpec("tp_atr_mult", 3.0, 1.5, 5.0, 0.5, "float"),
-        ParamSpec("max_hold_bars", 48, 16, 96, 16, "int"),
+        ParamSpec("sl_atr_mult", 2.25, 1.5, 3.5, 0.25, "float"),
+        ParamSpec("tp_atr_mult", 3.50, 2.0, 5.0, 0.50, "float"),
+        ParamSpec("max_hold_bars", 48, 24, 96, 12, "int"),
     )
 
     def generate(self, df: pd.DataFrame) -> Signals:
@@ -56,32 +58,24 @@ class CrossAssetPairsStrategy(Strategy):
         out.tp_dist = np.full(n, np.nan, dtype=float)
         out.exit_signal = np.zeros(n, dtype=np.int8)
         out.max_hold_bars = np.full(n, np.nan, dtype=float)
-        if n < 60 or "time" not in df.columns:
+        if n < 100 or "time" not in df.columns:
             return out
 
         aux_map = (data_ctx or {}).get("aux") or {}
-        if not aux_map:
-            return out
-
         bench_df = None
         for sym_k in self.AUX_SYMBOLS:
             if sym_k in aux_map and aux_map[sym_k] is not None and not aux_map[sym_k].empty:
                 bench_df = aux_map[sym_k]
                 break
-        if bench_df is None:
-            for v in aux_map.values():
-                if v is not None and not v.empty:
-                    bench_df = v
-                    break
         if bench_df is None or "time" not in bench_df.columns:
             return out
 
-        lb = int(self.params["lookback"])
-        entry_z = float(self.params["entry_z"])
-        exit_z = float(self.params["exit_z"])
-        sl_mult = float(self.params["sl_atr_mult"])
-        tp_mult = float(self.params["tp_atr_mult"])
-        max_hold = float(self.params["max_hold_bars"])
+        lb = int(self.params.get("lookback", 72))
+        entry_z = float(self.params.get("entry_z", 2.0))
+        exit_z = float(self.params.get("exit_z", 0.25))
+        sl_mult = float(self.params.get("sl_atr_mult", 2.25))
+        tp_mult = float(self.params.get("tp_atr_mult", 3.50))
+        max_hold = float(self.params.get("max_hold_bars", 48))
 
         t_main = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)).as_unit("ns")
         t_bench = pd.DatetimeIndex(pd.to_datetime(bench_df["time"], utc=True)).as_unit("ns")
@@ -100,42 +94,43 @@ class CrossAssetPairsStrategy(Strategy):
 
         cov = log_a.rolling(lb, min_periods=lb).cov(log_b)
         var_b = log_b.rolling(lb, min_periods=lb).var()
-        beta = (cov / var_b.replace(0.0, np.nan)).clip(0.2, 5.0).shift(1)
+        beta = (cov / var_b.replace(0.0, np.nan)).clip(0.1, 5.0).shift(1)
 
         spread = log_a - beta * log_b
-        mu = spread.rolling(lb, min_periods=lb).mean()
-        sd = spread.rolling(lb, min_periods=lb).std(ddof=0)
+        mu = spread.rolling(lb, min_periods=lb).mean().shift(1)
+        sd = spread.rolling(lb, min_periods=lb).std(ddof=0).shift(1)
         z = ((spread - mu) / sd.replace(0.0, np.nan)).to_numpy(dtype=float)
 
         hi = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
         lo = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
         atr = _wilder_atr(hi, lo, cl, 14)
 
-        for j in range(lb + 2, n):
+        for j in range(lb + 3, n):
             zj = z[j]
-            z_prev = z[j - 1]
+            zp = z[j - 1]
             atr_j = atr[j]
-            if not (np.isfinite(zj) and np.isfinite(z_prev) and np.isfinite(atr_j) and atr_j > 0):
+            if not (np.isfinite(zj) and np.isfinite(zp) and np.isfinite(atr_j) and atr_j > 0):
                 continue
 
-            if z_prev < -exit_z <= zj:
+            if zp < -exit_z <= zj:
                 out.exit_signal[j] = 1
-            elif z_prev > exit_z >= zj:
+            elif zp > exit_z >= zj:
                 out.exit_signal[j] = -1
 
-            if zj <= -entry_z and z_prev > -entry_z:
+            # Enter on turn-back confirmation from extreme Z (prevents catching vertical divergence)
+            if zp <= -entry_z and zj > zp and zj < 0:
                 out.direction[j] = 1
                 out.risk_dist[j] = sl_mult * atr_j
                 out.tp_dist[j] = tp_mult * atr_j
                 out.max_hold_bars[j] = max_hold
-                out.conf[j] = min(95.0, 65.0 + abs(zj) * 10.0)
-                out.grade[j] = 3 if abs(zj) >= entry_z + 0.5 else 2
-            elif zj >= entry_z and z_prev < entry_z:
+                out.conf[j] = min(95.0, 68.0 + abs(zp) * 8.0)
+                out.grade[j] = 3 if abs(zp) >= entry_z + 0.5 else 2
+            elif zp >= entry_z and zj < zp and zj > 0:
                 out.direction[j] = -1
                 out.risk_dist[j] = sl_mult * atr_j
                 out.tp_dist[j] = tp_mult * atr_j
                 out.max_hold_bars[j] = max_hold
-                out.conf[j] = min(95.0, 65.0 + abs(zj) * 10.0)
-                out.grade[j] = 3 if abs(zj) >= entry_z + 0.5 else 2
+                out.conf[j] = min(95.0, 68.0 + abs(zp) * 8.0)
+                out.grade[j] = 3 if abs(zp) >= entry_z + 0.5 else 2
 
         return out
