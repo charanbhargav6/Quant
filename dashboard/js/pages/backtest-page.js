@@ -642,13 +642,15 @@
     if (tab === 'is_oos') {
       const p = ph.backtest || {}, io = (p.detail || {}).is_oos || {};
       if (io.error) return `<div class="bt-banner err">${esc(io.error)}</div>`;
-      const im = io.is_metrics || {}, om = io.oos_metrics || {}, ha = io.holdout_audit || {};
+      const hs = (st.job && st.job.holdout) || {};   // holdout is evaluated after Phases 2-4 and stored on the job snapshot
+      const im = io.is_metrics || {}, om = hs.metrics || {}, ha = hs.audit || {};
       return `${checksTable(p.checks)}
+        ${hs.status ? `<div class="bt-banner ${hs.status === 'PASS' ? 'ok' : hs.status === 'FAIL' ? 'err' : 'warn'}"><b>Frozen holdout: ${esc(hs.status)}</b>${hs.reason ? ' — ' + esc(hs.reason) : ''}${ha.required_t != null ? ` · required t ≥ ${esc(ha.required_t)} (${esc(ha.global_peeks)} look(s) in total)` : ''}</div>${checksTable(hs.checks)}` : ''}
         <div class="bt-is-oos-wrap">
           <div class="bt-note"><b>Chronological IS / OOS Split</b> · ${esc(io.is_pct ?? 70)}% IS / ${100 - (io.is_pct ?? 70)}% OOS · WFE: <b>${num(io.wfe, 3)}</b>
             ${ha.holdout_hash ? ` · Holdout peeks: <b>${esc(ha.eval_index)}/${esc(ha.max_evals)}</b> ${ha.tainted ? '<span class="bt-bad">(TAINTED)</span>' : '<span class="bt-ok">(clean)</span>'}` : ''}
           </div>
-          <table class="bt-t bt-is-oos-tbl"><thead><tr><th>Metric</th><th class="r">In-Sample</th><th class="r">Out-of-Sample</th></tr></thead><tbody>
+          <table class="bt-t bt-is-oos-tbl"><thead><tr><th>Metric</th><th class="r">In-Sample</th><th class="r">Frozen Holdout</th></tr></thead><tbody>
             <tr><td>Trades</td><td class="r">${esc(im.trades ?? '–')}</td><td class="r">${esc(om.trades ?? '–')}</td></tr>
             <tr><td>Expectancy (R)</td><td class="r">${sgn(im.expectancy_r, 3)}</td><td class="r">${sgn(om.expectancy_r, 3)}</td></tr>
             <tr><td>Profit Factor</td><td class="r">${num(im.profit_factor, 2)}</td><td class="r">${num(om.profit_factor, 2)}</td></tr>
@@ -766,7 +768,8 @@
       </div>
 
       <div class="panel-body">
-        ${j.verdict ? `<div class="bt-verdict ${vcls}" style="margin-bottom:12px"><b>${esc(j.verdict)}</b><span>${esc(j.verdict_detail || '')}</span></div>` : ''}
+        ${j.verdict ? `<div class="bt-verdict ${vcls}" style="margin-bottom:12px"><b>${esc(j.verdict)}</b>${(j.summary && j.summary.validation_level === 'portfolio_partial') ? ' <span class="bt-pill inconclusive" style="margin-left:6px">validation_level: portfolio_partial</span>' : ''}<span>${esc(j.verdict_detail || '')}</span></div>` : ''}
+        ${j.verdict === 'PORTFOLIO_PARTIAL' ? '<div class="bt-banner warn" style="margin-bottom:12px">Portfolio partial validation: holdout, trial registry/DSR/PBO, price-path null, and scorecard were not run, and individual legs have not all passed full validation.</div>' : ''}
         ${j.error && j.status === 'failed' ? `<div class="bt-banner err" style="margin-bottom:12px">${esc(String(j.error).slice(0, 400))}</div>` : ''}
         <div class="bt-steps">${steps}</div>
         <div class="bt-tabs-bar">${tabs}</div>
@@ -816,7 +819,7 @@
         <td class="r">${num(s.max_dd_pct, 2)}%</td>
         <td class="r">${num(s.profit_factor, 2)}</td>
         <td class="r">${num(s.sharpe, 2)}</td>
-        <td>${pill(j.status, j.verdict || j.status)}${s.robustness_score != null ? ` <span class="bt-note"><b>${num(s.robustness_score, 0)}/100</b></span>` : ''}</td>
+        <td>${pill(j.status, j.verdict || j.status)}${s.validation_level === 'portfolio_partial' ? ' <span class="bt-note">(partial)</span>' : ''}${s.robustness_score != null ? ` <span class="bt-note"><b>${num(s.robustness_score, 0)}/100</b></span>` : ''}</td>
         <td class="r bt-row-actions">
           <button type="button" class="bt-icon-btn open-btn" data-id="${esc(j.job_id)}" title="Open report page">View</button>
           ${!running ? `<a class="bt-icon-btn" target="_blank" rel="noopener" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=html&inline=1" title="Open Tear Sheet in new tab">↗</a>` : ''}

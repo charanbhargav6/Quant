@@ -117,7 +117,7 @@ function extrasHtml(res,A,pv){
   '<p style="color:var(--mu);font-size:11px;margin:8px 0 0">DSR: <b>'+((ds.dsr!=null?ds.dsr:0).toFixed(3))+'</b> (trials='+(ds.n_trials||'–')+') · Perm p=<b>'+pv.toFixed(4)+'</b>'+
   (pm?' · Param-MC profitable: <b>'+pc(pm.pct_profitable)+'</b>':'')+
   (pp?' · Price-path beat: <b>'+pc(pp.real_percentile)+'</b> (real '+pc(pp.real_return)+' vs synth med '+pc(pp.synth_median)+')':'')+'</p>';
- $('cs-card').innerHTML='<p style="color:var(--mu);font-size:11px;margin:0 0 6px">Breakeven cost multiple: <b>'+(cs.breakeven_cost_multiple||1).toFixed(2)+'x</b></p>'+
+ $('cs-card').innerHTML='<p style="color:var(--mu);font-size:11px;margin:0 0 6px">Breakeven cost multiple: <b>'+(cs.breakeven_cost_multiple==null?'n/a (no modelled cost)':cs.breakeven_cost_multiple.toFixed(2)+'x')+'</b></p>'+
   '<table><tr><th>Cost Mult</th><th>Net Return</th><th>Max DD</th></tr>'+Object.entries(cs.rows||{}).map(([k,v])=>'<tr><td>'+k+'</td><td class="'+cl(v.total)+'">'+pc(v.total)+'</td><td class="dn">'+pc(v.max_dd)+'</td></tr>').join('')+'</table>';
  $('sz-card').innerHTML='<table><tr><th>Sizing</th><th>Median Mult</th><th>P5 Mult</th><th>Worst-5% DD</th><th>Ruin</th></tr>'+
   Object.entries(sz||{}).map(([k,v])=>'<tr><td>'+k+'</td><td>'+Number(v.median_final).toFixed(2)+'x</td><td>'+Number(v.p5_final).toFixed(2)+'x</td><td class="dn">'+pc(v.worst5_dd)+'</td><td>'+pc(v.ruin)+'</td></tr>').join('')+'</table>';

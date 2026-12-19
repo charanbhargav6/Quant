@@ -279,6 +279,7 @@ def build_firm_report(job_id: str) -> dict | None:
             "yearly_breakdown": bt_metrics.get("yearly_breakdown") or {},
         },
         "is_oos": bt_detail.get("is_oos") or {},
+        "holdout": snap.get("holdout") or {},
         "backtest": {
             "status": bt_phase.get("status"),
             "checks": bt_phase.get("checks") or [],
@@ -438,7 +439,7 @@ def render_workbench_payload(report: dict) -> dict:
     cs_out = None
     if cs_raw.get("rows"):
         cs_out = {
-            "breakeven_cost_multiple": cs_raw.get("breakeven_cost_multiple") or 1.0,
+            "breakeven_cost_multiple": cs_raw.get("breakeven_cost_multiple"),
             "rows": {
                 k: {"total": float(v.get("total_r") or 0.0) * risk, "max_dd": -abs(float(v.get("max_dd_pct") or 0.0)) / 100.0}
                 for k, v in cs_raw["rows"].items()
@@ -535,7 +536,9 @@ def render_firm_html(report: dict) -> str:
     ov, lg, sh = tb["overall"], tb["longs"], tb["shorts"]
     cap = report["capital_and_leverage_suitability"]
     io = report.get("is_oos") or {}
-    im, om = io.get("is_metrics") or {}, io.get("oos_metrics") or {}
+    ho = report.get("holdout") or {}
+    im, om = io.get("is_metrics") or {}, (ho.get("metrics") or io.get("oos_metrics") or {})
+    ho_audit = ho.get("audit") or io.get("holdout_audit")
     mc = report.get("monte_carlo") or {}
     mcm = mc.get("metrics") or {}
     wfo = report.get("wfo") or {}
@@ -610,7 +613,7 @@ Live Parity: <b>{e(meta['live_parity'])}</b> | Generated: {e(report['generated_a
 <tr><td>In-Sample ({e(io.get('is_pct', 70))}%)</td><td>{e(im.get('trades'))}</td><td>{e(im.get('expectancy_r'))}</td><td>{e(im.get('profit_factor'))}</td><td>{e(im.get('win_rate'))}%</td><td>{e(im.get('return_pct'))}%</td><td>{e(im.get('max_dd_pct'))}%</td></tr>
 <tr><td>Out-of-Sample</td><td>{e(om.get('trades'))}</td><td>{e(om.get('expectancy_r'))}</td><td>{e(om.get('profit_factor'))}</td><td>{e(om.get('win_rate'))}%</td><td>{e(om.get('return_pct'))}%</td><td>{e(om.get('max_dd_pct'))}%</td></tr>
 </tbody></table>
-<p class="meta">WFE (OOS/IS): <b>{e(io.get('wfe'))}</b> | Holdout Audit: {e(io.get('holdout_audit'))}</p>
+<p class="meta">WFE (OOS/IS): <b>{e(io.get('wfe'))}</b> | Holdout Status: <b>{e(ho.get('status') or '–')}</b> | Holdout Audit: {e(ho_audit)}</p>
 
 <h2>5. Monte Carlo, WFO &amp; Multiple-Testing Audit</h2>
 <div class="grid">
