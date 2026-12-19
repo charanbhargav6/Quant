@@ -250,3 +250,98 @@ def test_prop_weekend_flatten_and_mc_bootstrap_mode():
         risk_override_pct=1.0, seed=5, sim_mode="mc_bootstrap",
     )
     assert sim_mc["accounts_tested"] == 25
+
+
+def test_prop_validation_in_sample_label_and_oos_scopes(tmp_path, monkeypatch):
+    import numpy as np
+    import pandas as pd
+    from backtesting.pipeline import prop_validator as pv, settings as S, store
+    from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
+    from core.prop_firm_profiles import get_profile
+
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_prop_scope.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    store._schema_ready.clear()
+
+    n = 11000
+    times = pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC")
+    data_by_sym = {}
+    for sym, px0, seed in (("EURUSD=X", 1.10, 5), ("XAUUSD=X", 2500.0, 19)):
+        rng = np.random.default_rng(seed)
+        drift = np.repeat(rng.choice([-1, 1], n // 75 + 1) * 0.00055, 75)[:n]
+        c = px0 * np.exp(np.cumsum(drift + rng.normal(0.0, 0.0010, n)))
+        o = np.r_[px0, c[:-1]]
+        wick = np.abs(rng.normal(0.0, 0.0004, n)) * c
+        data_by_sym[sym] = pd.DataFrame({
+            "time": times, "open": o, "high": np.maximum(o, c) + wick, "low": np.minimum(o, c) - wick,
+            "close": c, "volume": np.full(n, 200.0), "spread": np.full(n, px0 * 0.00005),
+        })
+
+    class _PropMA(Strategy):
+        key = "prop_ma_scope"
+        label = "Prop MA Scope"
+        TIMEFRAME = "1h"
+        GATE_POLICY = "agnostic"
+        ALLOW_REVERSAL = True
+        PARAMS = (ParamSpec("fast", 6, 4, 12, 2, "int"), ParamSpec("slow", 22, 14, 38, 6, "int"))
+
+        def generate(self, df):
+            nd = len(df)
+            c = df["close"]
+            f = c.ewm(span=int(self.params["fast"]), adjust=False).mean().to_numpy()
+            s = c.ewm(span=int(self.params["slow"]), adjust=False).mean().to_numpy()
+            up = (f > s) & (np.r_[False, f[:-1] <= s[:-1]])
+            dn = (f < s) & (np.r_[False, f[:-1] >= s[:-1]])
+            sig = Signals.empty(nd)
+            sig.direction[:] = np.where(up, 1, np.where(dn, -1, 0))
+            sig.conf[:] = 100.0
+            return sig
+
+    monkeypatch.setattr(
+        pv, "resolve",
+        lambda ref, sym=None: (_PropMA(), {"name": "Prop MA Scope", "symbol": sym or "EURUSD=X", "timeframe": "1h"}),
+    )
+    monkeypatch.setattr(
+        pv, "_load_leg_data",
+        lambda sym, days, bar_minutes, start_date, end_date, cache_only: (
+            data_by_sym[sym], {"ok": True, "coverage": 1.0}, {"contract_size": 1000.0}
+        ),
+    )
+
+    prof = get_profile("ftmo_2step_normal")
+    common = dict(
+        strategy_refs=["custom:prop_ma_scope"],
+        profile=prof,
+        start_date=date(2024, 1, 1),
+        end_date=date(2025, 4, 3),
+        symbols=["EURUSD=X", "XAUUSD=X"],
+        timeframe="1h",
+        num_accounts=20,
+        run_risk_sweep=False,
+        cache_only=True,
+    )
+
+    rep_all = pv.run_prop_validation(**common, trade_scope="all")
+    assert rep_all["estimate_scope"] == "in-sample estimate"
+    assert rep_all["summary"]["estimate_scope"] == "in-sample estimate"
+    assert "in-sample estimate" in (rep_all["in_sample_warning"] or "")
+    assert rep_all["diversification"]["sharpe_basis"] == "daily_252"
+
+    # Holdout scope fails loudly when holdout has not been frozen
+    with pytest.raises(ValueError, match="No frozen holdout"):
+        pv.run_prop_validation(**common, trade_scope="holdout")
+
+    # Freeze holdouts and run out-of-sample holdout scope
+    split_ts = times[int(n * 0.70)].isoformat()
+    end_ts = times[-1].isoformat()
+    store.freeze_holdout("EURUSD=X", "1h", split_ts, end_ts, "test_freeze")
+    store.freeze_holdout("XAUUSD=X", "1h", split_ts, end_ts, "test_freeze")
+    rep_ho = pv.run_prop_validation(**common, trade_scope="holdout")
+    assert rep_ho["estimate_scope"] == "frozen-holdout out-of-sample"
+    assert rep_ho["in_sample_warning"] is None
+    assert rep_ho["config"]["total_filtered_trades"] < rep_all["config"]["total_filtered_trades"]
+
+    rep_wfo = pv.run_prop_validation(**common, trade_scope="wfo_oos")
+    assert rep_wfo["estimate_scope"] == "wfo out-of-sample"
+    assert rep_wfo["in_sample_warning"] is None
+    assert rep_wfo["config"]["total_filtered_trades"] > 0

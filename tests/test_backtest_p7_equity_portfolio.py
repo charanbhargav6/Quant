@@ -78,8 +78,8 @@ def test_multi_asset_context_and_causality_guard():
             out = Signals.empty(len(d))
             bench = data_ctx["aux"]["BENCH"]
             if len(bench) >= len(d) and len(d) > 35:
-                # Causal check: compare bench close at same index <= current time
-                out.direction[30:] = np.where(bench["close"].to_numpy()[:len(d)][30:] > bench["close"].to_numpy()[:len(d)][29:-1], 1, 0).astype(np.int8)
+                # Causal check: compare bench close at same index <= current time (only emit from bar 35 onward so warm-up len(d)>35 is itself causal)
+                out.direction[35:] = np.where(bench["close"].to_numpy()[:len(d)][35:] > bench["close"].to_numpy()[:len(d)][34:-1], 1, 0).astype(np.int8)
             return out
 
     class _LeakyContextStrat(_CausalContextStrat):
@@ -346,3 +346,86 @@ def test_tf_precache_firm_report_export_and_legacy_strategies_removed(tmp_path, 
     assert store.get_job(jid) is None
     assert not (tmp_path / "runs" / jid).exists()
     assert client.delete(f"/api/backtests/{jid}").status_code == 404
+
+
+def test_portfolio_partial_verdict_and_daily_sharpe_diversification(tmp_path, monkeypatch):
+    from backtesting.pipeline import runner, settings as S, store
+    from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
+
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_pf_ab.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    store._schema_ready.clear()
+    monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
+
+    class _TrendMA(Strategy):
+        key = "pf_trend_ma"
+        label = "PF Trend MA"
+        TIMEFRAME = "1h"
+        GATE_POLICY = "agnostic"
+        ALLOW_REVERSAL = True
+        PARAMS = (ParamSpec("fast", 6, 4, 12, 2, "int"), ParamSpec("slow", 22, 14, 38, 6, "int"))
+
+        def generate(self, df):
+            n = len(df)
+            c = df["close"]
+            f = c.ewm(span=int(self.params["fast"]), adjust=False).mean().to_numpy()
+            s = c.ewm(span=int(self.params["slow"]), adjust=False).mean().to_numpy()
+            up = (f > s) & (np.r_[False, f[:-1] <= s[:-1]])
+            dn = (f < s) & (np.r_[False, f[:-1] >= s[:-1]])
+            sig = Signals.empty(n)
+            sig.direction[:] = np.where(up, 1, np.where(dn, -1, 0))
+            sig.conf[:] = 100.0
+            return sig
+
+    monkeypatch.setattr(
+        runner, "resolve",
+        lambda ref, sym=None: (_TrendMA(), {"name": "PF Trend MA", "symbol": sym or "EURUSD=X", "timeframe": "1h", "lineage_id": "lin_pf_ab"}),
+    )
+
+    n = 11000
+    times = pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC")
+    p1 = tmp_path / "eur_1h.csv"
+    p2 = tmp_path / "xau_1h.csv"
+    for path, px0, seed in ((p1, 1.10, 5), (p2, 2500.0, 19)):
+        rng = np.random.default_rng(seed)
+        drift = np.repeat(rng.choice([-1, 1], n // 75 + 1) * 0.00055, 75)[:n]
+        c = px0 * np.exp(np.cumsum(drift + rng.normal(0.0, 0.0010, n)))
+        o = np.r_[px0, c[:-1]]
+        wick = np.abs(rng.normal(0.0, 0.0004, n)) * c
+        pd.DataFrame({
+            "time": times, "open": o, "high": np.maximum(o, c) + wick, "low": np.minimum(o, c) - wick,
+            "close": c, "volume": np.full(n, 200.0), "spread": np.full(n, px0 * 0.00005),
+        }).to_csv(path, index=False)
+
+    opts = {
+        "symbols": ["EURUSD=X", "XAUUSD=X"],
+        "data_paths": {"EURUSD=X": str(p1), "XAUUSD=X": str(p2)},
+        "timeframe": "1h",
+        "contract_size": 1000.0,
+        "friction_profile": "zero",
+        "max_total_open": 4,
+        "max_portfolio_heat_r": 4.0,
+        "max_corr": 0.9,
+        "cache_only": True,
+    }
+    jid = store.create_job("custom:pf_trend_ma", "EURUSD=X,XAUUSD=X", 450, opts, name="PortfolioAB", lineage_id="lin_pf_ab")
+    runner.run_job(jid)
+    job = store.get_job(jid)
+    snap = store.read_snapshot(jid)
+
+    assert job["status"] == "completed"
+    assert job["verdict"] == "PORTFOLIO_PARTIAL"
+    assert job["summary"]["validation_level"] == "portfolio_partial"
+    assert job["summary"]["legs_validated"] is False
+
+    div = snap["phases"]["backtest"]["detail"]["diversification"]
+    assert div["sharpe_basis"] == "daily_252"
+    assert round(div["combined_sharpe"] - div["best_single_sharpe"], 2) == pytest.approx(div["sharpe_uplift"], abs=0.02)
+    # Daily Sharpe differs from trade-frequency Sharpe stored in summary["sharpe"]
+    assert div["combined_sharpe"] != round(float(job["summary"]["sharpe"]), 2)
+
+    # Once both legs have completed full ROBUST jobs, _legs_individually_validated becomes True
+    for sym in ("EURUSD=X", "XAUUSD=X"):
+        lj = store.create_job("custom:pf_trend_ma", sym, 450, {}, name=f"Leg {sym}", lineage_id=f"leg_{sym}")
+        store.update_job(lj, status="completed", verdict="ROBUST", summary={"validation_level": "full"})
+    assert runner._legs_individually_validated({"a": {"strategy_ref": "custom:pf_trend_ma", "symbol": "EURUSD=X"}, "b": {"strategy_ref": "custom:pf_trend_ma", "symbol": "XAUUSD=X"}}) is True

@@ -37,14 +37,59 @@ def test_cscv_pbo_distinguishes_true_alpha_from_overfit_noise():
     assert res_noise["pbo"] is not None and res_noise["pbo"] > 0.2
 
 
+def _make_passing_bars(n: int = 16000, seed: int = 5):
+    rng = np.random.default_rng(seed)
+    reg = 75
+    drift = np.repeat(rng.choice([-1, 1], n // reg + 1) * 0.00055, reg)[:n]
+    r = drift + rng.normal(0, 0.0010, n)
+    c = 1.10 * np.exp(np.cumsum(r))
+    o = np.r_[c[0], c[:-1]]
+    wick = np.abs(rng.normal(0, 0.0004, n)) * c
+    t = pd.date_range("2024-01-01", periods=n, freq="1h", tz="UTC")
+    return pd.DataFrame({
+        "time": t, "open": o, "high": np.maximum(o, c) + wick, "low": np.minimum(o, c) - wick,
+        "close": c, "volume": np.full(n, 100.0), "spread": np.full(n, 0.00005),
+    })
+
+
+def _make_fast_ma_strategy():
+    from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
+
+    class _FastMAPass(Strategy):
+        key = "p6_fastma_pass"
+        label = "P6 FastMA Pass"
+        TIMEFRAME = "1h"
+        GATE_POLICY = "agnostic"
+        ALLOW_REVERSAL = True
+        PARAMS = (
+            ParamSpec("fast", 6, 4, 12, 2, "int"),
+            ParamSpec("slow", 22, 14, 38, 6, "int"),
+        )
+
+        def generate(self, df):
+            n = len(df)
+            c = df["close"]
+            f = c.ewm(span=int(self.params["fast"]), adjust=False).mean().to_numpy()
+            s = c.ewm(span=int(self.params["slow"]), adjust=False).mean().to_numpy()
+            up = (f > s) & (np.r_[False, f[:-1] <= s[:-1]])
+            dn = (f < s) & (np.r_[False, f[:-1] >= s[:-1]])
+            sig = Signals.empty(n)
+            sig.direction[:] = np.where(up, 1, np.where(dn, -1, 0))
+            sig.conf[:] = 100.0
+            return sig
+
+    return _FastMAPass()
+
+
 def test_single_use_holdout_audit_and_taint_detection(tmp_path, monkeypatch):
     monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_p6.db")
     monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    store._schema_ready.clear()
     monkeypatch.setattr(S, "HOLDOUT_MAX_EVALS", 1)
     monkeypatch.setattr(S, "COUNCIL_ON_PHASE_FAILURE", False)
     monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
 
-    # Generate ~187 days of 15m data (70% IS = ~131d -> >=3 WFO windows & >30 IS / >20 OOS trades)
+    # 1) Failed in-sample run (smoke data fails multiple testing) MUST leave holdout NOT_EVALUATED and un-peeked
     n = 18000
     rng = np.random.default_rng(2026)
     times = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
@@ -53,38 +98,113 @@ def test_single_use_holdout_audit_and_taint_detection(tmp_path, monkeypatch):
     o = np.r_[1.10, c[:-1]]
     h = np.maximum(o, c) + np.abs(rng.normal(0, 0.0004, n))
     l = np.minimum(o, c) - np.abs(rng.normal(0, 0.0004, n))
-    csv_path = tmp_path / "eurusd_15m.csv"
+    csv_smoke = tmp_path / "eurusd_15m.csv"
     pd.DataFrame({"time": times, "open": o, "high": h, "low": l, "close": c,
-                  "volume": np.full(n, 200.0), "spread": np.full(n, 0.0001)}).to_csv(csv_path, index=False)
+                  "volume": np.full(n, 200.0), "spread": np.full(n, 0.0001)}).to_csv(csv_smoke, index=False)
 
-    opts = {
-        "data_path": str(csv_path), "timeframe": "15m", "contract_size": 100_000.0,
-        "holdout_isolate": True, "is_pct": 70.0, "cache_only": True,
+    opts_smoke = {
+        "data_path": str(csv_smoke), "timeframe": "15m", "contract_size": 100_000.0,
+        "holdout_isolate": True, "is_pct": 70.0, "cache_only": True, "price_path_mc": False,
     }
-    jid1 = store.create_job("custom:ema_cross_smoke", "EURUSD=X", 150, opts, name="Smoke P6", lineage_id="lin_p6")
+    jid_fail = store.create_job("custom:ema_cross_smoke", "EURUSD=X", 150, opts_smoke, name="Smoke P6", lineage_id="lin_p6_fail")
+    runner.run_job(jid_fail)
+    j_fail = store.get_job(jid_fail)
+    snap_fail = store.read_snapshot(jid_fail)
+    assert snap_fail["holdout"]["status"] == "NOT_EVALUATED"
+    assert j_fail["summary"]["holdout_tainted"] is False
+    assert store.get_frozen_holdout("EURUSD=X", "15m") is not None
+    with store.conn() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM holdout_evals").fetchone()[0] == 0
+    assert store.count_trials("lin_p6_fail") >= 2
+
+    # 2) Positive-path integration through runner.run_job: all IS gates PASS -> holdout evaluated once
+    csv_pass = tmp_path / "eurusd_1h_pass.csv"
+    _make_passing_bars(16000, seed=5).to_csv(csv_pass, index=False)
+    monkeypatch.setattr(
+        runner, "resolve",
+        lambda ref, sym=None: (_make_fast_ma_strategy(), {
+            "name": "P6 FastMA Pass", "symbol": sym or "EURUSD=X", "timeframe": "1h", "lineage_id": "lin_pass_a",
+        }),
+    )
+    opts_pass = {
+        "data_path": str(csv_pass), "timeframe": "1h", "contract_size": 100_000.0,
+        "holdout_isolate": True, "is_pct": 70.0, "cache_only": True, "friction_profile": "zero",
+        "price_path_n": 5,
+    }
+    jid1 = store.create_job("custom:p6_fastma_pass", "EURUSD=X", 660, opts_pass, name="P6 Pass 1", lineage_id="lin_pass_a")
     runner.run_job(jid1)
     j1 = store.get_job(jid1)
     snap1 = store.read_snapshot(jid1)
-    assert j1["summary"]["holdout_tainted"] is False
-    assert snap1["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["eval_index"] == 1
-    assert j1["summary"]["dsr"] is not None
+    ho1 = snap1["holdout"]
+    assert ho1["status"] in ("PASS", "FAIL")
+    assert ho1["status"] == "PASS"
+    assert j1["verdict"] == "ROBUST"
+    assert ho1["audit"]["eval_index"] == 1
+    assert ho1["audit"]["tainted"] is False
+    assert ho1["audit"]["global_peeks"] == 1
+    assert ho1["audit"]["required_t"] > 0
+    assert snap1["phases"]["backtest"]["detail"]["is_oos"]["holdout_plan"]["frozen_now"] is True
     assert (tmp_path / "runs" / jid1 / "trades.json").exists()
     assert (tmp_path / "runs" / jid1 / "provenance.json").exists()
-    assert store.count_trials("lin_p6") >= 2
 
-    # Second run peeking at the exact same holdout window for the same lineage MUST flag tainted holdout
-    jid2 = store.create_job("custom:ema_cross_smoke", "EURUSD=X", 150, opts, name="Smoke P6", lineage_id="lin_p6")
+    # 3) Second run for same lineage reuses frozen holdout -> tainted/FAIL and MUST NOT trigger council
+    council_called = []
+    monkeypatch.setattr(runner.notify, "forward_to_council", lambda *a, **k: council_called.append(1) or {"status": "skipped"})
+    jid2 = store.create_job("custom:p6_fastma_pass", "EURUSD=X", 660, {**opts_pass, "council_review": True}, name="P6 Pass 2", lineage_id="lin_pass_a")
     runner.run_job(jid2)
     j2 = store.get_job(jid2)
     snap2 = store.read_snapshot(jid2)
+    ho2 = snap2["holdout"]
+    assert snap2["phases"]["backtest"]["detail"]["is_oos"]["holdout_plan"]["frozen_now"] is False
+    assert ho2["audit"]["eval_index"] == 2
+    assert ho2["audit"]["tainted"] is True
+    assert ho2["status"] == "FAIL"
     assert j2["summary"]["holdout_tainted"] is True
-    assert snap2["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["eval_index"] == 2
-    assert "HOLDOUT" in (j2["verdict"] or "") or snap2["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["tainted"]
+    assert "HOLDOUT" in (j2["verdict"] or "")
+    assert not council_called, "holdout failure must never trigger council iteration"
+
+    # 4) Different lineage is not tainted, increments global_peeks, and raises required_t
+    jid3 = store.create_job("custom:p6_fastma_pass", "EURUSD=X", 660, opts_pass, name="P6 Pass 3", lineage_id="lin_pass_b")
+    runner.run_job(jid3)
+    snap3 = store.read_snapshot(jid3)
+    ho3 = snap3["holdout"]
+    assert ho3["audit"]["tainted"] is False
+    assert ho3["audit"]["eval_index"] == 1
+    assert ho3["audit"]["global_peeks"] == 3
+    assert ho3["audit"]["required_t"] > ho1["audit"]["required_t"]
+
+
+def test_runner_aborts_on_trial_registry_write_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_err.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    store._schema_ready.clear()
+    monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
+
+    csv_pass = tmp_path / "eurusd_1h_err.csv"
+    _make_passing_bars(4000, seed=9).to_csv(csv_pass, index=False)
+    monkeypatch.setattr(
+        runner, "resolve",
+        lambda ref, sym=None: (_make_fast_ma_strategy(), {
+            "name": "P6 FastMA Err", "symbol": sym or "EURUSD=X", "timeframe": "1h", "lineage_id": "lin_err",
+        }),
+    )
+    def _boom(**kw):
+        raise OSError("disk full")
+    monkeypatch.setattr(store, "record_trial", _boom)
+
+    jid = store.create_job("custom:p6_fastma_pass", "EURUSD=X", 160, {
+        "data_path": str(csv_pass), "timeframe": "1h", "contract_size": 100_000.0, "cache_only": True,
+    }, name="TrialFail", lineage_id="lin_err")
+    runner.run_job(jid)
+    job = store.get_job(jid)
+    assert job["status"] == "failed"
+    assert "trial registry write failed" in (job.get("error") or "") or "trial registry write failed" in (store.read_snapshot(jid).get("verdict_detail") or "")
 
 
 def test_full_runner_pipeline_under_new_strict_defaults_and_low_freq_inconclusive(tmp_path, monkeypatch):
     monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_defaults.db")
     monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "runs")
+    store._schema_ready.clear()
     monkeypatch.setattr(S, "COUNCIL_ON_PHASE_FAILURE", False)
     monkeypatch.setattr(runner.notify, "send_telegram", lambda *a, **k: True)
 
@@ -116,7 +236,8 @@ def test_full_runner_pipeline_under_new_strict_defaults_and_low_freq_inconclusiv
     assert st_snap["WFO"]["CLIP_IS_EXITS"] is True
     assert st_snap["WFO"]["PURGE_BARS"] >= 5
     assert st_snap["WFO"]["EMBARGO_BARS"] >= 5
-    assert snap["phases"]["backtest"]["detail"]["is_oos"]["holdout_audit"]["isolated"] is True
+    assert snap["phases"]["backtest"]["detail"]["is_oos"]["holdout_plan"]["holdout_start"]
+    assert snap["holdout"]["status"] in ("PASS", "FAIL", "NOT_EVALUATED", "INCONCLUSIVE")
     assert snap["phases"]["sensitivity"]["detail"]["multiple_testing"]["dsr"] is not None
     assert job["summary"]["dsr"] is not None
 
