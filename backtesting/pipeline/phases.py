@@ -699,7 +699,7 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
         h = _store._hash_obj(p)
         if h not in seen:
             seen.add(h); cands.append(p)
-    col_returns, cand_sharpes, holds = [], [], []
+    col_returns, holds = [], []
     for tr in cands:
         res = ctx.run(tr)
         realized = np.zeros(ctx.n, dtype=float)
@@ -719,15 +719,15 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
         vec[0] = eq_vec[0]
         vec[1:] = np.diff(eq_vec)
         col_returns.append(vec)
-        if len(res["trades"]) >= 5:
-            tr_r = [float(x["r"]) for x in res["trades"]]
-            sd_tr = float(np.std(tr_r, ddof=1))
-            if sd_tr > 1e-12:
-                cand_sharpes.append(float(np.mean(tr_r) / sd_tr))
     cand_keys = {(code_hash or "", _store._hash_obj(p)) for p in cands}
     n_total = max(1, len(set(best_rec) | cand_keys))
-    all_sr = reg_sharpes + cand_sharpes
-    var_sr = float(np.var(all_sr, ddof=1)) if len(all_sr) >= 5 else None   # else 1/(T-1) default in compute_deflated_sharpe
+    # Never mix PBO's local parameter perturbations into DSR variance:
+    # on true edges they induce systematic parameter variance (3-4x null) that kills power;
+    # on noise they are correlated and can undercut the null sampling variance 1/(T-1).
+    var_sr = (
+        max(float(np.var(reg_sharpes, ddof=1)), 1.0 / max(2.0, len(base_rets) - 1.0))
+        if len(reg_sharpes) >= 5 else None
+    )
     dsr = compute_deflated_sharpe(base_rets, n_trials=n_total, var_sharpe_trials=var_sr)
     mat = np.column_stack(col_returns) if len(col_returns) >= 2 else np.zeros((ctx.n, 1))
     purge = max(int(S.WFO.get("PURGE_BARS", 5)), int(np.percentile(holds, 90)) if holds else 0)
@@ -739,7 +739,7 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
         if pbo.get("pbo") is not None:
             checks.append(check("Probability of Backtest Overfitting (PBO)", pbo["pbo"], "<=", S.PBO_MAX))
     dsr.update(registry_trials=len(best_rec), candidate_trials=len(cand_keys - set(best_rec)),
-               sharpe_obs=len(all_sr), var_source="registry+candidates" if var_sr else "default 1/(T-1)")
+               sharpe_obs=len(reg_sharpes), var_source="registry" if var_sr else "default 1/(T-1)")
     pbo["purge_bars"] = purge
     return {"dsr": dsr, "pbo": pbo, "checks": checks, "status": _status(checks) if checks else "INFO"}
 
