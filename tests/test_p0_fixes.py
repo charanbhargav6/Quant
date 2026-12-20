@@ -72,7 +72,20 @@ def test_trial_identity_ignores_window_and_never_uses_annualised_sharpe(bars):
     assert d["registry_trials"] == 3                       # 7 rows, 3 distinct (code_hash, params_hash)
     assert d["n_trials"] == 3 + d["candidate_trials"]
     assert d["sr_star"] < 1.0                              # annualised 500 must not leak into the per-trade variance
+    assert d["var_source"] == "default 1/(T-1)"            # PBO perturbations must not contaminate DSR variance
     assert mt["pbo"]["purge_bars"] >= S.WFO.get("PURGE_BARS", 5)
+
+
+def test_dsr_uses_null_var_without_registry_and_calibration_harness(bars):
+    ctx = make_ctx(bars); res = ctx.run()
+    mt = P.run_multiple_testing_audit(ctx, res["trades"], lineage_trials=[], code_hash="c")
+    expected_null_var = round(1.0 / max(2.0, len(res["trades"]) - 1.0), 6)
+    assert mt["dsr"]["var_source"] == "default 1/(T-1)"
+    assert mt["dsr"]["var_sr"] == pytest.approx(expected_null_var, abs=1e-6)
+
+    from tools import validator_calibration as vc
+    out = vc.pipeline_once(vc.make_series(12000, seed=0, drift=0.0), {})
+    assert out["verdict"] != "ROBUST"
 
 
 # ── 6. causality: signal-bar sampling + poison test ────────────────────────────────

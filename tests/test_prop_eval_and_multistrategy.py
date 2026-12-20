@@ -158,6 +158,10 @@ def test_compute_trade_excursions_aggregates_single_entry_per_day():
 
 
 def test_prop_eval_routes_and_multi_strategy_submit(tmp_path, monkeypatch):
+    from backtesting.pipeline import settings as S, store
+    monkeypatch.setattr(S, "DB_PATH", tmp_path / "bt_pe_routes.db")
+    monkeypatch.setattr(S, "RUNS_DIR", tmp_path / "bt_pe_runs")
+    store._schema_ready.clear()
     import quant_server as qs
     from core import backtest_endpoints as be, prop_eval_endpoints as pee, prop_firm_profiles as pfp
 
