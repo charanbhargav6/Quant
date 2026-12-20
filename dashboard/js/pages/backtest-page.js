@@ -648,7 +648,7 @@
         ${hs.status ? `<div class="bt-banner ${hs.status === 'PASS' ? 'ok' : hs.status === 'FAIL' ? 'err' : 'warn'}"><b>Frozen holdout: ${esc(hs.status)}</b>${hs.reason ? ' — ' + esc(hs.reason) : ''}${ha.required_t != null ? ` · required t ≥ ${esc(ha.required_t)} (${esc(ha.global_peeks)} look(s) in total)` : ''}</div>${checksTable(hs.checks)}` : ''}
         <div class="bt-is-oos-wrap">
           <div class="bt-note"><b>Chronological IS / OOS Split</b> · ${esc(io.is_pct ?? 70)}% IS / ${100 - (io.is_pct ?? 70)}% OOS · WFE: <b>${num(io.wfe, 3)}</b>
-            ${ha.holdout_hash ? ` · Holdout peeks: <b>${esc(ha.eval_index)}/${esc(ha.max_evals)}</b> ${ha.tainted ? '<span class="bt-bad">(TAINTED)</span>' : '<span class="bt-ok">(clean)</span>'}` : ''}
+            ${ha.holdout_hash ? (ha.eval_index != null ? ` · Holdout peeks: <b>${esc(ha.eval_index)}/${esc(ha.max_evals)}</b> ${ha.tainted ? '<span class="bt-bad">(TAINTED)</span>' : '<span class="bt-ok">(clean)</span>'}` : ` · Holdout look: <span class="bt-ok">not spent</span>`) : ''}
           </div>
           <table class="bt-t bt-is-oos-tbl"><thead><tr><th>Metric</th><th class="r">In-Sample</th><th class="r">Frozen Holdout</th></tr></thead><tbody>
             <tr><td>Trades</td><td class="r">${esc(im.trades ?? '–')}</td><td class="r">${esc(om.trades ?? '–')}</td></tr>

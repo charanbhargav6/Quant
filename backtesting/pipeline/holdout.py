@@ -82,6 +82,16 @@ def run_holdout(ctx_full, plan: dict, *, job: dict, code_hash: str, symbol: str,
     from .engine import summarize
     res = ctx_full.run(params, start=plan["ho_start_idx"], end=plan["ho_end_idx"], exit_end=plan["ho_end_idx"])
     m = summarize(res["trades"], ctx=ctx_full)
+    min_tr = max(int(S.WFO.get("MIN_OOS_TRADES", 20)), int(_cfg("HOLDOUT_MIN_TRADES", 30)))
+    if int(m.get("trades", 0) or 0) < min_tr:
+        # Too few holdout trades to judge: do NOT spend the single look and do NOT expose performance numbers
+        # (only the trade count). Without this, an INCONCLUSIVE run burned the holdout and still revealed expectancy/t-stat.
+        n = int(m.get("trades", 0) or 0)
+        return {"status": "INCONCLUSIVE", "checks": [], "reason": f"only {n} holdout trades (< {min_tr}); holdout NOT consumed",
+                "metrics": {"trades": n},
+                "audit": {"isolated": True, "holdout_hash": plan["key"], "eval_index": None, "tainted": False, "peek_recorded": False,
+                          "global_peeks": store.count_holdout_peeks_global(symbol, timeframe, plan["key"]),
+                          "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]}}
     keep = {k: m[k] for k in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct", "t_stat", "sharpe") if k in m}
     idx = store.record_holdout_eval(job_id=job["id"], lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],
                                     code_hash=code_hash, holdout_hash=plan["key"], symbol=symbol, timeframe=timeframe,
@@ -89,7 +99,6 @@ def run_holdout(ctx_full, plan: dict, *, job: dict, code_hash: str, symbol: str,
     peeks = store.count_holdout_peeks_global(symbol, timeframe, plan["key"])
     tainted = idx > int(_cfg("HOLDOUT_MAX_EVALS", 1))
     req = required_t(peeks)
-    min_tr = max(int(S.WFO.get("MIN_OOS_TRADES", 20)), int(_cfg("HOLDOUT_MIN_TRADES", 30)))
     g = gate(keep, req, min_tr, tainted)
     g.update(metrics=keep, audit={"isolated": True, "holdout_hash": plan["key"], "eval_index": idx, "max_evals": int(_cfg("HOLDOUT_MAX_EVALS", 1)),
                                  "tainted": tainted, "global_peeks": peeks, "required_t": round(req, 3),
