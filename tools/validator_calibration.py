@@ -40,7 +40,21 @@ def make_series(n, seed, drift, sigma=0.0015, regime=150):
                          "volume": 100.0, "spread": np.zeros(n)})
 
 
-def mine_params(is_bars):
+def mine_params(is_bars, k=None, seed=0, collect=None):
+    """k=None: legacy 28-variant grid. k=N: N random variants from a large grid (heavy data-mining).
+    collect: list that receives (params, per-trade returns) for every variant tried (what a trial registry would hold)."""
+    grid = GRID if k is None else [(int(f), int(s)) for f, s in np.random.default_rng(seed).choice(
+        [(f, s) for f in range(3, 31) for s in range(15, 121, 3) if f < s], size=k, replace=False)]
+    best, bt = None, -1e9
+    for f, s in grid:
+        ctx = make_ctx(is_bars, MACross({"fast": f, "slow": s})); res = ctx.run(); m = summarize(res["trades"], ctx=ctx)
+        if collect is not None and m["trades"] >= 5: collect.append(({"fast": f, "slow": s}, [float(t["r"]) for t in res["trades"]]))
+        if m["trades"] >= S.MIN_TRADES and m["t_stat"] > bt:
+            best, bt = {"fast": f, "slow": s}, m["t_stat"]
+    return best or {}
+
+
+def _legacy_mine_params(is_bars):
     """Analyst behaviour: try every variant on in-sample data, keep the best t-stat (min trades respected)."""
     best, bt = None, -1e9
     for f, s in GRID:
@@ -50,7 +64,7 @@ def mine_params(is_bars):
     return best or {}
 
 
-def pipeline_once(bars, params, is_pct=0.70, embargo=5):
+def pipeline_once(bars, params, is_pct=0.70, embargo=5, lineage_trials=None):
     n = len(bars); is_end = int(n * is_pct); ho_start = is_end + embargo
     ctx = make_ctx(bars.iloc[:is_end], MACross(params)); res = ctx.run(); m = summarize(res["trades"], ctx=ctx)
     out = {"is_trades": m["trades"], "is_exp": round(m["expectancy_r"], 3), "is_t": round(m["t_stat"], 2)}
@@ -59,7 +73,7 @@ def pipeline_once(bars, params, is_pct=0.70, embargo=5):
     if not all(ok for _, ok in checks): return {**out, "verdict": "NEGATIVE", "stage": "backtest"}
     mc = P.run_monte_carlo(res["trades"]); wf = P.run_wfo(ctx, *NOOP); se = P.run_sensitivity(ctx, *NOOP)
     kw = {"code_hash": "calib"} if "code_hash" in inspect.signature(P.run_multiple_testing_audit).parameters else {}
-    mt = P.run_multiple_testing_audit(ctx, res["trades"], lineage_trials=[], **kw)
+    mt = P.run_multiple_testing_audit(ctx, res["trades"], lineage_trials=lineage_trials or [], **kw)
     stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
     if mt.get("status") == "FAIL": stat["multiple_testing"] = "FAIL"
     out["stat"] = stat; out["dsr"] = mt["dsr"]["dsr"]; out["pbo"] = mt["pbo"].get("pbo")
@@ -82,9 +96,18 @@ def run(a):
         for i in range(a.n_trials):
             seed = a.start_seed + i; drift = a.drift if a.scenario == "edge" else 0.0
             bars = make_series(n, seed, drift)
-            params = mine_params(bars.iloc[:int(n * 0.70)]) if a.scenario == "mined" else {}
-            row = {"scenario": a.scenario, "drift": drift, "seed": seed, "params": params, **pipeline_once(bars, params)}
-            fh.write(json.dumps(row) + "\n"); fh.flush()
+            if a.scenario == "mined" and a.mine_k:
+                from backtesting.pipeline import store as _st
+                col = []; params = mine_params(bars.iloc[:int(n * 0.70)], k=a.mine_k, seed=seed, collect=col)
+                reg = [dict(code_hash="calib", params_hash=_st._hash_obj({**{"fast": 10, "slow": 40}, **p}), trades=len(r), returns_json=json.dumps(r)) for p, r in col]
+                for label, lt in (("hidden", None), ("registered", reg)):      # same data, same winner: only the registry differs
+                    row = {"scenario": f"mined_k{a.mine_k}_{label}", "drift": 0.0, "seed": seed, "params": params, **pipeline_once(bars, params, lineage_trials=lt)}
+                    fh.write(json.dumps(row) + "\n")
+                fh.flush()
+            else:
+                params = mine_params(bars.iloc[:int(n * 0.70)]) if a.scenario == "mined" else {}
+                row = {"scenario": a.scenario, "drift": drift, "seed": seed, "params": params, **pipeline_once(bars, params)}
+                fh.write(json.dumps(row) + "\n"); fh.flush()
             if time.time() - t0 > a.budget_s: print(f"time budget reached after {i + 1} trials"); break
 
 
@@ -109,6 +132,6 @@ if __name__ == "__main__":
     r = sp.add_parser("run"); r.add_argument("--scenario", choices=["noise", "mined", "edge"], required=True)
     r.add_argument("--drift", type=float, default=0.0002); r.add_argument("--n-trials", type=int, default=40)
     r.add_argument("--start-seed", type=int, default=0); r.add_argument("--out", default="calib.jsonl")
-    r.add_argument("--budget-s", type=float, default=240); r.add_argument("--n-bars", type=int, default=12000)
+    r.add_argument("--budget-s", type=float, default=240); r.add_argument("--n-bars", type=int, default=12000); r.add_argument("--mine-k", type=int, default=0)
     p = sp.add_parser("report"); p.add_argument("path")
     a = ap.parse_args(); run(a) if a.cmd == "run" else report(a.path)

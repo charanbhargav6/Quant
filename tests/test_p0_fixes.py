@@ -15,6 +15,13 @@ def db(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.fixture()
+def low_min_trades(monkeypatch):
+    """Harness holdouts have ~13 trades; lower the trade floor so the single-look / taint logic is exercised."""
+    monkeypatch.setattr(S, "HOLDOUT_MIN_TRADES", 5, raising=False)
+    monkeypatch.setitem(S.WFO, "MIN_OOS_TRADES", 5)
+
+
 @pytest.fixture(scope="module")
 def bars():
     return make_bars()
@@ -142,7 +149,7 @@ def test_holdout_unavailable_when_frozen_start_not_in_window(db, bars):
     assert not HO.plan_split("TESTFX", "1h", bars.iloc[:300].reset_index(drop=True), 70, 5, "j2")["available"]
 
 
-def test_holdout_peeks_taint_per_lineage_and_raise_bar_globally(db, bars):
+def test_holdout_peeks_taint_per_lineage_and_raise_bar_globally(db, bars, low_min_trades):
     plan = HO.plan_split("TESTFX", "1h", bars, 70, 5, "j1")
     full = make_ctx(bars.iloc[: plan["ho_end_idx"]])
     kw = dict(code_hash="c", symbol="TESTFX", timeframe="1h")
@@ -153,6 +160,17 @@ def test_holdout_peeks_taint_per_lineage_and_raise_bar_globally(db, bars):
     b = HO.run_holdout(full, plan, job={"id": "j3", "lineage_id": "LB", "strategy_ref": "s"}, **kw)
     assert not b["audit"]["tainted"] and b["audit"]["global_peeks"] == 3
     assert b["audit"]["required_t"] > a["audit"]["required_t"] + 0.4   # multiplicity: bar rises with every look
+
+
+def test_inconclusive_holdout_does_not_spend_the_look_or_leak_performance(db, bars, low_min_trades):
+    plan = HO.plan_split("TESTFX", "1h", bars, 70, 5, "j1")
+    short = {**plan, "ho_end_idx": plan["ho_start_idx"] + 80}               # ~80 bars -> far fewer than the minimum trades
+    full = make_ctx(bars.iloc[: short["ho_end_idx"]]); kw = dict(code_hash="c", symbol="TESTFX", timeframe="1h")
+    r = HO.run_holdout(full, short, job={"id": "j1", "lineage_id": "LA", "strategy_ref": "s"}, **kw)
+    assert r["status"] == "INCONCLUSIVE" and set(r["metrics"]) == {"trades"} and r["audit"]["peek_recorded"] is False
+    assert store.count_holdout_peeks_global("TESTFX", "1h", plan["key"]) == 0     # nothing recorded
+    ok = HO.run_holdout(make_ctx(bars.iloc[: plan["ho_end_idx"]]), plan, job={"id": "j2", "lineage_id": "LA", "strategy_ref": "s"}, **kw)
+    assert ok["audit"]["eval_index"] == 1 and not ok["audit"]["tainted"]          # the lineage still has its one look
 
 
 def test_holdout_requires_confidence_not_just_positive_expectancy():
