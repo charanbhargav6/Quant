@@ -171,29 +171,76 @@ def build(kind, key, symbol, params=None):
         return _REG[key](params=params)
     raise StrategyNotBacktestable(f"Adapter '{key}' is not registered (only liquidity_sweep or uploaded custom strategies are supported).")
 
+def _signals_from_sandbox_dict(d: dict) -> Signals:
+    dir_arr = np.asarray([0 if v is None else int(v) for v in d["direction"]], dtype=np.int8)
+    conf_arr = np.asarray([0.0 if v is None else float(v) for v in d["conf"]], dtype=np.float64)
+    grade_arr = np.asarray([0 if v is None else int(v) for v in d["grade"]], dtype=np.int8)
+    rd_arr = np.asarray([np.nan if v is None else float(v) for v in d["risk_dist"]], dtype=np.float64)
+    sig = Signals(direction=dir_arr, conf=conf_arr, grade=grade_arr, risk_dist=rd_arr)
+    int_fields = {"exit_signal", "eod_flatten", "order_type"}
+    for fn in OPTIONAL_SIGNAL_FIELDS:
+        if fn == "risk_dist" or fn not in d or d[fn] is None:
+            continue
+        if fn in int_fields:
+            setattr(sig, fn, np.asarray([0 if v is None else int(v) for v in d[fn]], dtype=np.int8))
+        else:
+            setattr(sig, fn, np.asarray([np.nan if v is None else float(v) for v in d[fn]], dtype=np.float64))
+    return sig
+
+
+class SandboxedStrategy(Strategy):
+    """Proxy Strategy executing untrusted custom code exclusively inside an isolated subprocess."""
+    _source: str = ""
+    _filename: str = "<sandbox_strategy>"
+    _class_name: str = ""
+    _uses_context_flag: bool = False
+
+    def uses_context(self) -> bool:
+        return bool(self._uses_context_flag)
+
+    def generate(self, df) -> Signals:
+        from .code_validator import run_strategy_in_sandbox
+        res = run_strategy_in_sandbox(
+            self._source, df, class_name=self._class_name, params=self.params,
+            meta=self.meta, mode="generate", filename=self._filename, persistent=True,
+        )
+        return _signals_from_sandbox_dict(res)
+
+    def generate_with_context(self, df, data_ctx: dict) -> Signals:
+        if not self._uses_context_flag:
+            return self.generate(df)
+        from .code_validator import run_strategy_in_sandbox
+        res = run_strategy_in_sandbox(
+            self._source, df, class_name=self._class_name, params=self.params,
+            meta=self.meta, mode="generate_with_context", data_ctx=data_ctx,
+            filename=self._filename, persistent=True,
+        )
+        return _signals_from_sandbox_dict(res)
+
+
 def resolve(ref: str, symbol: str = None, params: dict = None):
     """ref: unified strategy id | 'candidate:<id>' | 'adapter:<key>' | 'custom:<id>'  ->  (strategy, info)"""
     # ── custom uploaded Python strategy ──────────────────────────────────────
     if ref.startswith("custom:"):
         cid = ref.split(":", 1)[1]
-        import importlib.util as _ilu
+        import hashlib as _hl
         import pathlib as _pl
+        from .code_validator import run_strategy_in_sandbox, validate_strategy_code
         py_path = _pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py"
         if not py_path.exists():
             raise StrategyNotBacktestable(f"Custom strategy file not found: {py_path}")
-        spec_ml = _ilu.spec_from_file_location(f"strategies_custom.{cid}", py_path)
-        mod = _ilu.module_from_spec(spec_ml)
-        spec_ml.loader.exec_module(mod)   # validated by AST gate before save
-        strat_cls = None
-        for attr in dir(mod):
-            obj = getattr(mod, attr)
-            try:
-                if isinstance(obj, type) and issubclass(obj, Strategy) and obj is not Strategy:
-                    strat_cls = obj; break
-            except Exception:
-                pass
-        if strat_cls is None:
-            raise StrategyNotBacktestable(f"No Strategy subclass found in {py_path}")
+        src = py_path.read_text(encoding="utf-8")
+        vr = validate_strategy_code(src)
+        if not vr.ok:
+            raise StrategyNotBacktestable(f"Custom strategy failed AST safety gate: {'; '.join(vr.errors[:3])}")
+        try:
+            meta_info = run_strategy_in_sandbox(
+                src, None, class_name=vr.class_name, mode="meta",
+                filename=str(py_path), persistent=True,
+            )
+        except Exception as exc:
+            raise StrategyNotBacktestable(f"Custom strategy failed sandbox load: {exc}") from exc
+
         sym = symbol or "EURUSD=X"
         # Preserve the registry's human-readable name & lineage instead of overwriting with raw class name
         sdef = _registry_def(cid)
@@ -203,22 +250,56 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
                     sdef = cand
                     break
         eff_params = params if params is not None else (sdef or {}).get("params")
-        try:
-            strat_inst = strat_cls(params=eff_params)
-        except TypeError:
-            strat_inst = strat_cls()
-        disp_name = (sdef or {}).get("name") or getattr(strat_cls, "label", None) or strat_cls.__name__
+        src_sha = _hl.sha256(src.encode("utf-8", errors="replace")).hexdigest()[:16]
+        cls_name = str(meta_info.get("class_name") or vr.class_name or cid)
+        param_specs = tuple(
+            ParamSpec(
+                str(p["name"]), float(p["default"]), float(p["lo"]),
+                float(p["hi"]), float(p["step"]), str(p.get("kind") or "float"),
+            )
+            for p in (meta_info.get("params") or [])
+        )
+        cls_attrs = {
+            "__qualname__": f"{cls_name}:{src_sha}",
+            "key": meta_info.get("key") or cid,
+            "label": meta_info.get("label") or cls_name,
+            "PARAMS": param_specs,
+            "TIMEFRAME": meta_info.get("timeframe"),
+            "MARKET": meta_info.get("market"),
+            "INSTRUMENTS": tuple(meta_info.get("instruments") or ()),
+            "AUX_SYMBOLS": tuple(meta_info.get("aux_symbols") or ()),
+            "GATE_POLICY": str(meta_info.get("gate_policy") or "legacy"),
+            "ALLOW_REVERSAL": bool(meta_info.get("allow_reversal", False)),
+            "EOD_FLATTEN": bool(meta_info.get("eod_flatten", False)),
+            "PENDING_TTL_BARS": int(meta_info.get("pending_ttl_bars", 10)),
+            "EXIT_STOP_LABEL": str(meta_info.get("exit_stop_label") or "channel_exit"),
+            "EXECUTION_RULES": dict(meta_info.get("execution_rules") or {}),
+            "PARTIAL_STAGES": meta_info.get("partial_stages"),
+            "_source": src,
+            "_filename": str(py_path),
+            "_class_name": cls_name,
+            "_uses_context_flag": bool(meta_info.get("uses_context", False)),
+        }
+        proxy_cls = type(cls_name, (SandboxedStrategy,), cls_attrs)
+        strat_inst = proxy_cls(params=eff_params, symbol=sym)
+        disp_name = (sdef or {}).get("name") or meta_info.get("label") or cls_name
         lineage = (sdef or {}).get("lineage_id") or (sdef or {}).get("parent_id") or cid
         return strat_inst, {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
 
     if ref.startswith("adapter:"):
         key = ref.split(":", 1)[1]
         if key not in CANDIDATE_ADAPTERS: raise StrategyNotBacktestable(f"unknown adapter '{key}'")
-        return build("native", key, symbol or "EURUSD=X"), {"name": f"adapter:{key}", "symbol": symbol or "EURUSD=X", "kind": "adapter"}
+        sym = symbol or "EURUSD=X"
+        strat = build("native", key, sym)
+        if isinstance(getattr(strat, "meta", None), dict):
+            strat.meta.setdefault("symbol", sym)
+        return strat, {"name": f"adapter:{key}", "symbol": sym, "kind": "adapter"}
 
     if ref in _REG:
         strat = _REG[ref]()
         sym = symbol or ((getattr(strat, "INSTRUMENTS", None) or ["XAUUSD=X"])[0])
+        if isinstance(getattr(strat, "meta", None), dict):
+            strat.meta.setdefault("symbol", sym)
         return strat, {"name": getattr(strat, "label", ref), "symbol": sym, "kind": "native", "lineage_id": ref}
 
     # ── unified registry lookup (handles seeded, candidate:<id>, strat_*, custom_*) ──
@@ -317,6 +398,43 @@ def _sig_tuple(sig: Signals, j: int) -> tuple:
         base.append(_norm_val(getattr(sig, fn, None), j))
     return tuple(base)
 
+def _parse_item_ts(ev):
+    raw_ts = ev.get("event_utc") or ev.get("datetime") or ev.get("time_utc") if isinstance(ev, dict) else ev
+    if not raw_ts:
+        return None
+    try:
+        t = pd.Timestamp(raw_ts)
+        return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    except Exception:
+        return None
+
+
+def _build_htf_ctx(df: pd.DataFrame) -> dict:
+    """Build causal higher-timeframe bars matching BacktestContext._build_htf()."""
+    if df is None or df.empty or "time" not in df.columns:
+        return {}
+    x = df.copy()
+    x["time"] = pd.to_datetime(x["time"], utc=True)
+    x = x.set_index("time")
+    if "volume" not in x.columns:
+        x["volume"] = x["tick_count"] if "tick_count" in x.columns else 0.0
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    htf = {}
+    for name, per in (("1h", "1h"), ("4h", "4h"), ("1d", "1D")):
+        if name == "1d" and getattr(S, "D1_ROLLOVER_MODE", "utc") == "broker":
+            from .data_store import _resample_ohlcv
+            fb = _resample_ohlcv(df, 1440, d1_mode="broker")
+            t_ns = pd.to_datetime(fb["time"], utc=True).dt.tz_convert("UTC").dt.tz_localize(None).to_numpy("datetime64[ns]").astype("int64")
+            fb["avail_ns"] = t_ns + int(pd.Timedelta("1D").value)
+            htf[name] = fb
+        else:
+            f = x.resample(per).agg(agg).dropna().reset_index()
+            t_ns = f["time"].dt.tz_convert("UTC").dt.tz_localize(None).to_numpy("datetime64[ns]").astype("int64")
+            f["avail_ns"] = t_ns + int(pd.Timedelta(per).value)
+            htf[name] = f
+    return htf
+
+
 def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=None):
     """Copy of df where every bar AFTER j is randomly rescaled. A causal signal at j cannot notice."""
     p = df.copy()
@@ -331,11 +449,24 @@ def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=
     if aux_data and cutoff is not None:
         aux_p = {}
         for k, v in aux_data.items():
-            v2 = v.copy(); late = (pd.to_datetime(v2["time"], utc=True) > cutoff).to_numpy()
-            for c in ("open", "high", "low", "close", "volume"):
-                if c in v2.columns and late.any():
-                    a = v2[c].to_numpy(float).copy(); a[late] = a[late] * rng.uniform(0.5, 2.0, int(late.sum())); v2[c] = a
-            aux_p[k] = v2
+            if isinstance(v, pd.DataFrame) and "time" in v.columns:
+                v2 = v.copy()
+                late = (pd.to_datetime(v2["time"], utc=True) > cutoff).to_numpy()
+                for c in ("open", "high", "low", "close", "volume"):
+                    if c in v2.columns and late.any():
+                        a = v2[c].to_numpy(float).copy()
+                        a[late] = a[late] * rng.uniform(0.5, 2.0, int(late.sum()))
+                        v2[c] = a
+                aux_p[k] = v2
+            elif isinstance(v, list):
+                kept = []
+                for ev in v:
+                    ts = _parse_item_ts(ev)
+                    if ts is None or ts <= cutoff:
+                        kept.append(dict(ev) if isinstance(ev, dict) else ev)
+                aux_p[k] = kept
+            else:
+                aux_p[k] = v.copy() if hasattr(v, "copy") else v
     return p, aux_p
 
 
@@ -347,19 +478,21 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     Sampling is stratified: `n_samples` random bars + up to `signal_samples` bars where the full-data run FIRES a signal
     (random bars are almost always signal-free, which makes the comparison vacuous) + the bar before some of them
     (a leak can also suppress or delay a signal). Pass a per-job `seed`; the default seed makes the same bars repeat."""
-    n = len(df); rng = np.random.default_rng(seed)
+    df_in = df.copy()
+    n = len(df_in); rng = np.random.default_rng(seed)
     base_warm = S.scale_bars_from_15m(260, bar_minutes, min_bars=15) if bar_minutes else 260
     lo = min(base_warm, max(5, n // 3))
     hi = max(lo + 1, n - 2)
     uses_ctx = strategy.uses_context()
-    full_ctx = {"aux": aux_data or {}, "symbol": strategy.meta.get("symbol")}
-    full = strategy.generate_with_context(df, full_ctx) if uses_ctx else strategy.generate(df)
+    sym = strategy.meta.get("symbol") or (getattr(strategy, "INSTRUMENTS", None) or [None])[0]
+    full_ctx = {"aux": aux_data or {}, "htf": _build_htf_ctx(df_in) if uses_ctx else {}, "symbol": sym}
+    full = strategy.generate_with_context(df_in, full_ctx) if uses_ctx else strategy.generate(df_in)
     fired = np.flatnonzero(np.asarray(full.direction) != 0)
     fired = fired[(fired >= lo) & (fired < hi)]
     pick = rng.choice(fired, size=min(int(signal_samples), len(fired)), replace=False) if len(fired) else np.array([], dtype=int)
     idx = sorted(set(rng.integers(lo, hi, n_samples).tolist()) | set(int(x) for x in pick)
                  | set(int(x) - 1 for x in pick[: max(1, len(pick) // 3)] if int(x) - 1 >= lo))
-    times = pd.to_datetime(df["time"], utc=True) if (aux_data and "time" in df.columns) else None
+    times = pd.to_datetime(df_in["time"], utc=True) if "time" in df_in.columns else None
     bad = []
 
     def _cmp(j, part, kind):
@@ -369,22 +502,37 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
             bad.append({"bar": int(j), "test": kind, "fields": diff_fields, "full": a, "causal": b})
 
     for j in idx:                                                     # (a) truncation
-        df_slice = df.iloc[: j + 1].reset_index(drop=True)
+        df_slice = df_in.iloc[: j + 1].reset_index(drop=True)
         if uses_ctx:
             if times is not None and aux_data:
                 cutoff = times.iloc[j]
-                aux_slice = {k: v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True) for k, v in aux_data.items()}
+                aux_slice = {}
+                for k, v in aux_data.items():
+                    if isinstance(v, pd.DataFrame) and "time" in v.columns:
+                        aux_slice[k] = v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True)
+                    elif isinstance(v, list):
+                        aux_slice[k] = [
+                            ev for ev in v
+                            if (_parse_item_ts(ev) is None or _parse_item_ts(ev) <= cutoff)
+                        ]
+                    else:
+                        aux_slice[k] = v
             else:
                 aux_slice = aux_data or {}
-            part = strategy.generate_with_context(df_slice, {"aux": aux_slice, "symbol": strategy.meta.get("symbol")})
+            part = strategy.generate_with_context(
+                df_slice, {"aux": aux_slice, "htf": _build_htf_ctx(df_slice), "symbol": sym}
+            )
         else:
             part = strategy.generate(df_slice)
         _cmp(j, part, "truncate")
     poison_idx = sorted(set(int(x) for x in pick[:poison_samples]) | set(idx[: max(0, poison_samples - len(pick))]))[:poison_samples]
     for j in poison_idx:                                              # (b) poison the future
         cutoff = times.iloc[j] if times is not None else None
-        dfp, auxp = _poison_future(df, j, rng, aux_data, cutoff)
-        part = strategy.generate_with_context(dfp, {"aux": auxp or {}, "symbol": strategy.meta.get("symbol")}) if uses_ctx else strategy.generate(dfp)
+        dfp, auxp = _poison_future(df_in, j, rng, aux_data, cutoff)
+        part = (
+            strategy.generate_with_context(dfp, {"aux": auxp or {}, "htf": _build_htf_ctx(dfp), "symbol": sym})
+            if uses_ctx else strategy.generate(dfp)
+        )
         _cmp(j, part, "poison")
     return {"samples": len(idx), "signal_bars_tested": int(sum(1 for j in idx if j in set(int(x) for x in fired))),
             "poison_tested": len(poison_idx), "vacuous": len(fired) == 0, "mismatches": len(bad),

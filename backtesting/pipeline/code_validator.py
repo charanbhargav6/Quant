@@ -13,7 +13,18 @@ Rules:
 This runs BEFORE any execution and uses only ast (safe static analysis).
 """
 import ast
+import atexit
+import hashlib
+import json
+import os
+import pathlib
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
 import textwrap
+import threading
 from typing import NamedTuple
 
 # ── allow-list ────────────────────────────────────────────────────────────────
@@ -30,16 +41,37 @@ ALLOWED_IMPORTS: set[str] = {
     "functools",
     "abc",
     # CRAVE strategy contract
-    "backtesting",
-    "backtesting.pipeline",
     "backtesting.pipeline.strategies",
+}
+
+ALLOWED_FROM_STRATEGIES: set[str] = {
+    "Strategy",
+    "Signals",
+    "ParamSpec",
+    "GRADE_RANK",
+    "OPTIONAL_SIGNAL_FIELDS",
+}
+
+_BLOCKED_IO_ATTRS: set[str] = {
+    "read_csv", "read_table", "read_fwf", "read_clipboard", "read_excel",
+    "read_json", "read_html", "read_xml", "read_hdf", "read_feather",
+    "read_parquet", "read_orc", "read_stata", "read_sas", "read_spss",
+    "read_pickle", "read_sql", "read_sql_query", "read_sql_table", "read_gbq",
+    "to_pickle", "to_csv", "to_parquet", "to_json", "to_excel", "to_hdf",
+    "to_feather", "to_sql", "to_html", "to_xml", "to_clipboard",
+    "load", "save", "savez", "savez_compressed", "savetxt", "loadtxt",
+    "genfromtxt", "fromfile", "tofile", "memmap",
+}
+
+_BLOCKED_MODULE_ATTRS: set[str] = _BLOCKED_IO_ATTRS | {
+    "eval", "exec", "compat", "testing", "io", "core",
 }
 
 # ── block-list (import names AND direct name references) ─────────────────────
 BLOCKED_NAMES: set[str] = {
     "os", "sys", "subprocess", "socket",
     "urllib", "urllib3", "requests", "httpx", "aiohttp",
-    "pathlib", "shutil", "glob",
+    "pathlib", "shutil", "glob", "tempfile", "io",
     "open",          # built-in file open
     "eval", "exec", "compile",
     "ctypes", "cffi",
@@ -49,7 +81,10 @@ BLOCKED_NAMES: set[str] = {
     "pty", "tty", "termios",
     "threading", "multiprocessing", "concurrent",
     "signal", "resource",
-    "builtins",
+    "builtins", "__builtins__",
+    "getattr", "setattr", "delattr",
+    "globals", "locals", "vars", "dir",
+    "memoryview", "object", "type",
 }
 
 
@@ -66,6 +101,9 @@ class _SafetyVisitor(ast.NodeVisitor):
         self.errors: list[str] = []
         self.warnings: list[str] = []
         self.strategy_classes: list[str] = []
+        self._allowed_roots = {
+            a.split(".")[0] for a in ALLOWED_IMPORTS if not a.startswith("backtesting")
+        }
 
     def _root_name(self, node: ast.expr) -> str:
         """Return the top-level dotted name from an import alias or attribute chain."""
@@ -75,45 +113,90 @@ class _SafetyVisitor(ast.NodeVisitor):
             return self._root_name(node.value)
         return ""
 
+    def _is_allowed_module(self, mod: str) -> bool:
+        if not mod:
+            return False
+        parts = mod.split(".")
+        if parts[0] in BLOCKED_NAMES:
+            return False
+        if parts[0] == "backtesting":
+            return mod == "backtesting.pipeline.strategies"
+        return parts[0] in self._allowed_roots
+
     # ── imports ──────────────────────────────────────────────────────────────
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
-            root = alias.name.split(".")[0]
+            mod = alias.name
+            root = mod.split(".")[0]
             if root in BLOCKED_NAMES:
                 self.errors.append(
-                    f"Line {node.lineno}: blocked import '{alias.name}'"
+                    f"Line {node.lineno}: blocked import '{mod}'"
                 )
-            elif root not in {a.split(".")[0] for a in ALLOWED_IMPORTS}:
+            elif not self._is_allowed_module(mod):
                 self.errors.append(
-                    f"Line {node.lineno}: import '{alias.name}' is not in the allowed list"
+                    f"Line {node.lineno}: import '{mod}' is not in the allowed list"
                 )
 
     def visit_ImportFrom(self, node: ast.ImportFrom):
         module = node.module or ""
+        if node.level and node.level > 0:
+            self.errors.append(
+                f"Line {node.lineno}: relative imports are not allowed"
+            )
+            return
+        if not module:
+            self.errors.append(
+                f"Line {node.lineno}: empty module import is not allowed"
+            )
+            return
         root = module.split(".")[0]
         if root in BLOCKED_NAMES:
             self.errors.append(
                 f"Line {node.lineno}: blocked import 'from {module}'"
             )
-        elif root not in {a.split(".")[0] for a in ALLOWED_IMPORTS} and root != "":
+            return
+        if not self._is_allowed_module(module):
             self.errors.append(
                 f"Line {node.lineno}: import 'from {module}' is not in the allowed list"
             )
+            return
+        for alias in node.names:
+            sym = alias.name
+            if sym == "*":
+                self.errors.append(
+                    f"Line {node.lineno}: wildcard import 'from {module} import *' is not allowed"
+                )
+            elif sym in BLOCKED_NAMES or sym in _BLOCKED_MODULE_ATTRS:
+                self.errors.append(
+                    f"Line {node.lineno}: blocked imported name '{sym}' from '{module}'"
+                )
+            elif module == "backtesting.pipeline.strategies" and sym not in ALLOWED_FROM_STRATEGIES:
+                self.errors.append(
+                    f"Line {node.lineno}: '{sym}' is not in allowed strategy contract exports"
+                )
 
     # ── dangerous name references ────────────────────────────────────────────
     def visit_Name(self, node: ast.Name):
-        if node.id in BLOCKED_NAMES:
+        if node.id in BLOCKED_NAMES or (node.id.startswith("__") and node.id.endswith("__")):
             self.errors.append(
                 f"Line {node.lineno}: use of blocked name '{node.id}'"
             )
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute):
-        # Catch things like os.system, subprocess.run etc.
+        # Catch things like os.system, dunder reflection (.__class__.__subclasses__), or pandas/numpy I/O
         root = self._root_name(node)
         if root in BLOCKED_NAMES:
             self.errors.append(
                 f"Line {node.lineno}: attribute access on blocked module '{root}'"
+            )
+        if node.attr.startswith("__") and node.attr.endswith("__") and node.attr != "__init__":
+            self.errors.append(
+                f"Line {node.lineno}: dunder attribute access '{node.attr}' is forbidden"
+            )
+        if node.attr in _BLOCKED_IO_ATTRS or (node.attr in _BLOCKED_MODULE_ATTRS and root in ("pd", "pandas", "np", "numpy")):
+            self.errors.append(
+                f"Line {node.lineno}: blocked I/O or eval attribute '{root}.{node.attr}'"
             )
         self.generic_visit(node)
 
@@ -122,16 +205,21 @@ class _SafetyVisitor(ast.NodeVisitor):
         for target in node.targets:
             if isinstance(target, ast.Attribute):
                 if target.attr.startswith("__") and target.attr.endswith("__"):
-                    self.warnings.append(
-                        f"Line {node.lineno}: dunder attribute assignment '{target.attr}' (suspicious)"
+                    self.errors.append(
+                        f"Line {node.lineno}: dunder attribute assignment '{target.attr}' is forbidden"
                     )
         self.generic_visit(node)
 
     # ── class detection ──────────────────────────────────────────────────────
     def visit_ClassDef(self, node: ast.ClassDef):
-        # Check if it inherits Strategy
-        bases = [b.id if isinstance(b, ast.Name) else "" for b in node.bases]
-        if "Strategy" in bases:
+        def _is_strategy_base(b: ast.expr) -> bool:
+            if isinstance(b, ast.Name):
+                return b.id == "Strategy"
+            if isinstance(b, ast.Attribute):
+                return b.attr == "Strategy"
+            return False
+
+        if any(_is_strategy_base(b) for b in node.bases):
             # Check for generate(self, df) or generate_with_context(self, df, ctx)
             has_generate = any(
                 isinstance(item, ast.FunctionDef) and item.name in ("generate", "generate_with_context")
@@ -195,6 +283,428 @@ def validate_strategy_code(source: str) -> ValidationResult:
         errors=visitor.errors,
         warnings=visitor.warnings,
     )
+
+
+_SANDBOX_RUNNER_CODE = r'''
+import builtins, io, json, os, pathlib, socket, subprocess, sys
+import numpy as np
+import pandas as pd
+
+repo_root = sys.argv[1]
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
+from backtesting.pipeline.strategies import Strategy, Signals, ParamSpec
+
+# Lock down environment inside sandbox worker
+_keep_env = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "LANG", "LC_ALL",
+             "PYTHONIOENCODING", "TMP", "TEMP", "HOME", "USERPROFILE", "BT_SANDBOX_WORKER"}
+for _ek in list(os.environ.keys()):
+    if _ek not in _keep_env:
+        os.environ.pop(_ek, None)
+
+# Block network access
+def _block_net(*args, **kwargs):
+    raise PermissionError("sandbox: network access disabled")
+
+socket.socket = _block_net
+socket.create_connection = _block_net
+socket.getaddrinfo = _block_net
+socket.gethostbyname = _block_net
+
+# Block subprocesses / shell execution
+def _block_proc(*args, **kwargs):
+    raise PermissionError("sandbox: process execution disabled")
+
+os.system = _block_proc
+os.popen = _block_proc
+for _fn in ("spawnl", "spawnle", "spawnlp", "spawnlpe", "spawnv", "spawnve", "spawnvp", "spawnvpe",
+            "execl", "execle", "execlp", "execlpe", "execv", "execve", "execvp", "execvpe", "fork"):
+    if hasattr(os, _fn):
+        setattr(os, _fn, _block_proc)
+subprocess.Popen = _block_proc
+subprocess.run = _block_proc
+subprocess.call = _block_proc
+subprocess.check_call = _block_proc
+subprocess.check_output = _block_proc
+
+# Restrict filesystem: deny all writes; allow reads only inside stdlib / site-packages / strategy contract
+_ALLOWED_READ_ROOTS = []
+for _rt in {sys.prefix, sys.base_prefix, sys.exec_prefix}:
+    if _rt:
+        _ALLOWED_READ_ROOTS.append(pathlib.Path(_rt).resolve())
+_repo_p = pathlib.Path(repo_root).resolve()
+_ALLOWED_READ_FILES = {
+    (_repo_p / "backtesting" / "pipeline" / fn).resolve()
+    for fn in ("strategies.py", "settings.py", "strategies_sweep.py", "__init__.py")
+}
+_real_open = builtins.open
+
+def _safe_open(file, mode="r", *args, **kwargs):
+    m = str(mode or "r")
+    if any(ch in m for ch in ("w", "a", "x", "+")):
+        raise PermissionError("sandbox: filesystem write disabled")
+    if isinstance(file, (str, bytes, os.PathLike)):
+        p = pathlib.Path(os.fsdecode(file)).resolve()
+        ok = (p in _ALLOWED_READ_FILES) or any(
+            p == r or r in p.parents for r in _ALLOWED_READ_ROOTS
+        )
+        if not ok:
+            raise PermissionError(f"sandbox: file read denied for {p.name}")
+    else:
+        raise PermissionError("sandbox: raw file descriptor open disabled")
+    return _real_open(file, mode, *args, **kwargs)
+
+builtins.open = _safe_open
+io.open = _safe_open
+
+_MOD_CACHE = {}
+_DF_CACHE = {}
+
+def _df_from_json(raw):
+    d = pd.DataFrame(raw)
+    if "time" in d.columns:
+        d["time"] = pd.to_datetime(d["time"], utc=True)
+    return d
+
+def _ser(arr):
+    if arr is None:
+        return None
+    return [None if (isinstance(x, float) and np.isnan(x)) else x for x in np.asarray(arr).tolist()]
+
+def _handle(req):
+    mode = req.get("mode", "generate")
+    code_key = req.get("code_key") or "default"
+    if code_key not in _MOD_CACHE:
+        code = req["code"]
+        class_name = req.get("class_name") or ""
+        ns = {}
+        exec(compile(code, req.get("filename", "<sandbox_strategy>"), "exec"), ns)
+        cls = ns.get(class_name) if class_name else None
+        if cls is None:
+            for v in ns.values():
+                if isinstance(v, type) and issubclass(v, Strategy) and v is not Strategy:
+                    cls = v
+                    break
+        if cls is None:
+            raise RuntimeError("No Strategy subclass found in sandbox module")
+        _MOD_CACHE[code_key] = cls
+    cls = _MOD_CACHE[code_key]
+    params = req.get("params") or {}
+    meta = req.get("meta") or {}
+    inst = cls(params=params, **meta) if meta else cls(params=params)
+
+    if mode == "meta":
+        return {
+            "key": getattr(inst, "key", cls.__name__),
+            "label": getattr(inst, "label", cls.__name__),
+            "class_name": cls.__name__,
+            "timeframe": getattr(inst, "TIMEFRAME", None),
+            "market": getattr(inst, "MARKET", None),
+            "aux_symbols": list(getattr(inst, "AUX_SYMBOLS", ()) or ()),
+            "gate_policy": getattr(inst, "GATE_POLICY", "legacy"),
+            "allow_reversal": bool(getattr(inst, "ALLOW_REVERSAL", False)),
+            "eod_flatten": bool(getattr(inst, "EOD_FLATTEN", False)),
+            "pending_ttl_bars": int(getattr(inst, "PENDING_TTL_BARS", 10)),
+            "exit_stop_label": getattr(inst, "EXIT_STOP_LABEL", "channel_exit"),
+            "execution_rules": dict(getattr(inst, "EXECUTION_RULES", {}) or {}),
+            "partial_stages": getattr(inst, "PARTIAL_STAGES", None),
+            "instruments": list(getattr(inst, "INSTRUMENTS", ()) or ()),
+            "uses_context": bool(inst.uses_context()),
+            "params": [
+                {"name": p.name, "default": p.default, "lo": p.lo, "hi": p.hi, "step": p.step, "kind": p.kind}
+                for p in (getattr(cls, "PARAMS", ()) or ())
+            ],
+        }
+
+    df_id = req.get("df_id")
+    if "df" in req and req["df"] is not None:
+        df = _df_from_json(req["df"])
+        if df_id:
+            if len(_DF_CACHE) > 8:
+                _DF_CACHE.clear()
+            _DF_CACHE[df_id] = df
+    elif df_id and df_id in _DF_CACHE:
+        df = _DF_CACHE[df_id]
+    else:
+        raise RuntimeError("Missing DataFrame payload in sandbox request")
+
+    if mode == "generate_with_context":
+        ctx_in = req.get("data_ctx") or {}
+        d_ctx = {
+            "symbol": ctx_in.get("symbol"),
+            "aux": {k: (_df_from_json(v) if isinstance(v, dict) else v) for k, v in (ctx_in.get("aux") or {}).items()},
+            "htf": {k: _df_from_json(v) for k, v in (ctx_in.get("htf") or {}).items()},
+        }
+        sig = inst.generate_with_context(df, d_ctx)
+    else:
+        sig = inst.generate(df)
+
+    out = {
+        "direction": _ser(sig.direction),
+        "conf": _ser(sig.conf),
+        "grade": _ser(sig.grade),
+        "risk_dist": _ser(sig.risk_dist),
+    }
+    for fn in ("exit_signal", "exit_stop_px", "tp_dist", "trail_atr_mult",
+               "max_hold_bars", "eod_flatten", "order_type", "limit_price", "size_mult", "slippage_px"):
+        val = getattr(sig, fn, None)
+        if val is not None:
+            out[fn] = _ser(val)
+    return out
+
+if "--loop" in sys.argv:
+    for _line in sys.stdin:
+        _line = _line.strip()
+        if not _line:
+            continue
+        try:
+            _res = _handle(json.loads(_line))
+            sys.stdout.write(json.dumps({"ok": True, "result": _res}) + "\n")
+        except Exception as _exc:
+            sys.stdout.write(json.dumps({"ok": False, "error": f"{type(_exc).__name__}: {_exc}"}) + "\n")
+        sys.stdout.flush()
+else:
+    _req = json.loads(sys.stdin.read())
+    sys.stdout.write(json.dumps(_handle(_req)))
+'''
+
+
+def _build_clean_env(sbx_dir: str) -> dict:
+    clean_env = {}
+    for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT", "LANG", "LC_ALL",
+              "PYTHONIOENCODING", "CONDA_PREFIX", "VIRTUAL_ENV"):
+        if k in os.environ:
+            clean_env[k] = os.environ[k]
+    clean_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    clean_env["PYTHONNOUSERSITE"] = "1"
+    clean_env["BT_SANDBOX_WORKER"] = "1"
+    clean_env["TMP"] = sbx_dir
+    clean_env["TEMP"] = sbx_dir
+    clean_env["HOME"] = sbx_dir
+    clean_env["USERPROFILE"] = sbx_dir
+    return clean_env
+
+
+def _df_to_json_dict(d):
+    import numpy as _np
+    import pandas as _pd
+    if d is None or isinstance(d, (list, dict)):
+        return d
+    out_d = {}
+    for col in d.columns:
+        ser = d[col]
+        if _pd.api.types.is_datetime64_any_dtype(ser):
+            out_d[col] = [x.isoformat() if _pd.notna(x) else None for x in ser]
+        else:
+            out_d[col] = [None if (_pd.isna(x) or (isinstance(x, float) and not _np.isfinite(x))) else x for x in ser.tolist()]
+    return out_d
+
+
+class _SandboxWorker:
+    """Persistent isolated subprocess worker for fast repeated calls on one strategy code hash."""
+
+    def __init__(self, code_key: str, mem_mb: int = 512):
+        self.code_key = code_key
+        self.mem_mb = mem_mb
+        self._lock = threading.Lock()
+        self._proc = None
+        self._tmp = None
+        self._sent_code = False
+        self._sent_dfs: set[str] = set()
+        self._repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+
+    def _start(self):
+        self._tmp = tempfile.mkdtemp(prefix="crave_sbx_w_")
+        env = _build_clean_env(self._tmp)
+        kw = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "bufsize": 1,
+            "cwd": self._tmp,
+            "env": env,
+        }
+        if os.name != "nt":
+            mem_bytes = int(self.mem_mb) * 1024 * 1024
+            def _preexec():
+                import resource as _res
+                _res.setrlimit(_res.RLIMIT_AS, (mem_bytes, mem_bytes))
+            kw["preexec_fn"] = _preexec
+        else:
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self._proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", _SANDBOX_RUNNER_CODE, self._repo_root, "--loop"],
+            **kw,
+        )
+        self._sent_code = False
+        self._sent_dfs.clear()
+
+    def close(self):
+        proc, self._proc = self._proc, None
+        tmp, self._tmp = self._tmp, None
+        self._sent_code = False
+        self._sent_dfs.clear()
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        if tmp is not None:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def call(self, payload: dict, timeout_s: float = 25.0) -> dict:
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None:
+                self._start()
+            req = dict(payload)
+            req["code_key"] = self.code_key
+            if self._sent_code:
+                req.pop("code", None)
+            df_id = req.get("df_id")
+            if df_id and df_id in self._sent_dfs:
+                req.pop("df", None)
+            line = json.dumps(req) + "\n"
+            q: queue.Queue = queue.Queue(maxsize=1)
+
+            def _io():
+                try:
+                    self._proc.stdin.write(line)
+                    self._proc.stdin.flush()
+                    resp_line = self._proc.stdout.readline()
+                    q.put((True, resp_line))
+                except Exception as exc:
+                    q.put((False, exc))
+
+            t = threading.Thread(target=_io, daemon=True)
+            t.start()
+            try:
+                ok, val = q.get(timeout=timeout_s)
+            except queue.Empty:
+                self.close()
+                raise TimeoutError(f"Sandboxed strategy timed out after {timeout_s}s")
+            if not ok or not val:
+                stderr_tail = ""
+                try:
+                    if self._proc and self._proc.poll() is not None and self._proc.stderr:
+                        stderr_tail = self._proc.stderr.read()[-400:]
+                except Exception:
+                    pass
+                self.close()
+                raise RuntimeError(f"Sandboxed strategy worker crashed: {val or stderr_tail}")
+            self._sent_code = True
+            if df_id:
+                self._sent_dfs.add(df_id)
+            resp = json.loads(val)
+            if not resp.get("ok"):
+                raise RuntimeError(f"Sandboxed strategy execution error: {resp.get('error')}")
+            return resp["result"]
+
+
+_WORKER_POOL: dict[str, _SandboxWorker] = {}
+_POOL_LOCK = threading.Lock()
+
+
+def _shutdown_sandbox_workers():
+    with _POOL_LOCK:
+        for w in list(_WORKER_POOL.values()):
+            w.close()
+        _WORKER_POOL.clear()
+
+
+atexit.register(_shutdown_sandbox_workers)
+
+
+def get_sandbox_worker(source: str, mem_mb: int = 512) -> _SandboxWorker:
+    code_key = hashlib.sha256(textwrap.dedent(source).encode("utf-8", errors="replace")).hexdigest()[:16]
+    with _POOL_LOCK:
+        w = _WORKER_POOL.get(code_key)
+        if w is None:
+            if len(_WORKER_POOL) >= 8:
+                oldest_k = next(iter(_WORKER_POOL))
+                _WORKER_POOL.pop(oldest_k).close()
+            w = _SandboxWorker(code_key, mem_mb=mem_mb)
+            _WORKER_POOL[code_key] = w
+        return w
+
+
+def run_strategy_in_sandbox(
+    source: str,
+    df,
+    *,
+    class_name: str = "",
+    params: dict | None = None,
+    meta: dict | None = None,
+    mode: str = "generate",
+    data_ctx: dict | None = None,
+    timeout_s: float = 20.0,
+    mem_mb: int = 512,
+    filename: str = "<sandbox_strategy>",
+    persistent: bool = False,
+) -> dict:
+    """Execute untrusted strategy code in an isolated subprocess (stripped env, empty CWD, network/write/proc disabled)."""
+    clean_src = textwrap.dedent(source)
+    payload = {
+        "mode": mode,
+        "code": clean_src,
+        "class_name": class_name,
+        "params": dict(params or {}),
+        "meta": dict(meta or {}),
+        "filename": filename,
+    }
+    if mode != "meta" and df is not None:
+        df_id = None
+        if persistent:
+            try:
+                import pandas as _pd
+                t0 = str(df["time"].iloc[0]) if ("time" in df.columns and len(df)) else ""
+                t1 = str(df["time"].iloc[-1]) if ("time" in df.columns and len(df)) else ""
+                h_cols = [c for c in ("open", "high", "low", "close") if c in df.columns]
+                h_val = int(_pd.util.hash_pandas_object(df[h_cols], index=False).sum()) if h_cols else 0
+                df_id = f"{len(df)}:{t0}:{t1}:{h_val}"
+            except Exception:
+                df_id = None
+        if df_id:
+            payload["df_id"] = df_id
+        payload["df"] = _df_to_json_dict(df)
+    if mode == "generate_with_context" and data_ctx is not None:
+        payload["data_ctx"] = {
+            "symbol": data_ctx.get("symbol"),
+            "aux": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("aux") or {}).items()},
+            "htf": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("htf") or {}).items()},
+        }
+
+    if persistent:
+        return get_sandbox_worker(clean_src, mem_mb=mem_mb).call(payload, timeout_s=timeout_s)
+
+    repo_root = str(pathlib.Path(__file__).resolve().parents[2])
+    with tempfile.TemporaryDirectory(prefix="crave_sbx_") as sbx_dir:
+        clean_env = _build_clean_env(sbx_dir)
+        proc_kw = {
+            "input": json.dumps(payload),
+            "text": True,
+            "capture_output": True,
+            "cwd": sbx_dir,
+            "env": clean_env,
+            "timeout": timeout_s,
+        }
+        if os.name != "nt":
+            def _preexec():
+                import resource as _res
+                mem_bytes = int(mem_mb) * 1024 * 1024
+                _res.setrlimit(_res.RLIMIT_AS, (mem_bytes, mem_bytes))
+                _res.setrlimit(_res.RLIMIT_CPU, (max(1, int(timeout_s)), max(1, int(timeout_s))))
+            proc_kw["preexec_fn"] = _preexec
+        else:
+            proc_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        res = subprocess.run([sys.executable, "-I", "-c", _SANDBOX_RUNNER_CODE, repo_root], **proc_kw)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"Sandboxed strategy execution failed (exit={res.returncode}): {err[-600:]}")
+        return json.loads(res.stdout)
 
 
 def ai_review_strategy_code(source: str, class_name: str = "") -> dict:
