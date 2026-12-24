@@ -1,0 +1,423 @@
+"""
+Step 0.4b — Audit probe tests for Batch 1 (core, endpoints, debate_engine).
+All tests MUST xfail(strict=True) on unfixed code for the exact stated audit reason.
+"""
+from __future__ import annotations
+
+import ast
+import builtins
+import os
+import threading
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _close_db(db_obj):
+    conn = getattr(getattr(db_obj, "_local", None), "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        db_obj._local.conn = None
+
+
+# ── 1.1: DatabaseManager missing `import os` + repo-wide AST F821 scan ───────
+
+
+@pytest.mark.xfail(strict=True, reason="1.1: core/database_manager.py missing `import os` in _mirror_cloud")
+def test_database_manager_mirror_cloud_and_risk_limits_no_nameerror(tmp_path):
+    from core.database_manager import DatabaseManager
+
+    db = DatabaseManager(db_path=str(tmp_path / "audit_1_1.db"))
+    try:
+        # _mirror_cloud references `os.environ.get(...)` without `import os`
+        db._mirror_cloud("push_trade", {})
+        ok = db.add_account("demo", "99001", "pw", "Demo-Server", 10000.0)
+        assert ok is True
+        updated = db.update_account_risk_limits("99001", 4.0, 8.0)
+        assert updated is not None and updated["daily_dd_limit_pct"] == 4.0
+    finally:
+        _close_db(db)
+
+
+def _find_f821_in_file(path: Path) -> list[tuple[int, str]]:
+    builtin_names = set(dir(builtins)) | {
+        "__name__", "__file__", "__doc__", "__package__", "__cached__",
+        "__spec__", "__builtins__", "Ellipsis", "NotImplemented",
+    }
+    src = path.read_text(encoding="utf-8-sig", errors="replace")
+    tree = ast.parse(src, filename=str(path))
+    hits: list[tuple[int, str]] = []
+
+    def bind_targets(target, out: set[str]):
+        for n in ast.walk(target):
+            if isinstance(n, ast.Name):
+                out.add(n.id)
+
+    def collect_bindings(stmts):
+        bound: set[str] = set()
+        gdecl: set[str] = set()
+        nonloc: set[str] = set()
+        for s in stmts:
+            stack = [s]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    bound.add(cur.name)
+                    continue
+                if isinstance(cur, ast.Lambda):
+                    continue
+                if isinstance(cur, ast.Import):
+                    for a in cur.names:
+                        bound.add(a.asname or a.name.split(".")[0])
+                elif isinstance(cur, ast.ImportFrom):
+                    for a in cur.names:
+                        if a.name != "*":
+                            bound.add(a.asname or a.name)
+                elif isinstance(cur, ast.Name) and isinstance(cur.ctx, (ast.Store, ast.Del)):
+                    bound.add(cur.id)
+                elif isinstance(cur, ast.ExceptHandler) and cur.name:
+                    bound.add(cur.name)
+                elif isinstance(cur, ast.Global):
+                    gdecl.update(cur.names)
+                elif isinstance(cur, ast.Nonlocal):
+                    nonloc.update(cur.names)
+                elif isinstance(cur, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    continue
+                stack.extend(ast.iter_child_nodes(cur))
+        return bound - gdecl - nonloc, gdecl
+
+    def walk_node(node, scope: set[str]):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for d in node.decorator_list:
+                walk_node(d, scope)
+            for d in node.args.defaults + node.args.kw_defaults:
+                if d is not None:
+                    walk_node(d, scope)
+            if node.returns:
+                walk_node(node.returns, scope)
+            for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                if a.annotation:
+                    walk_node(a.annotation, scope)
+            local_b, gdecl = collect_bindings(node.body)
+            fn_scope = set(scope) | local_b | gdecl
+            for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                fn_scope.add(a.arg)
+            if node.args.vararg:
+                fn_scope.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                fn_scope.add(node.args.kwarg.arg)
+            for s in node.body:
+                walk_node(s, fn_scope)
+        elif isinstance(node, ast.ClassDef):
+            for d in node.decorator_list:
+                walk_node(d, scope)
+            for b in node.bases:
+                walk_node(b, scope)
+            for kw in node.keywords:
+                walk_node(kw.value, scope)
+            cls_b, _ = collect_bindings(node.body)
+            cls_scope = set(scope) | cls_b
+            for b in node.body:
+                walk_node(b, cls_scope)
+        elif isinstance(node, ast.Lambda):
+            for d in node.args.defaults + node.args.kw_defaults:
+                if d is not None:
+                    walk_node(d, scope)
+            lam_scope = set(scope)
+            for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                lam_scope.add(a.arg)
+            if node.args.vararg:
+                lam_scope.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                lam_scope.add(node.args.kwarg.arg)
+            walk_node(node.body, lam_scope)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            comp_scope = set(scope)
+            for i, gen in enumerate(node.generators):
+                walk_node(gen.iter, scope if i == 0 else comp_scope)
+                bind_targets(gen.target, comp_scope)
+                for cond in gen.ifs:
+                    walk_node(cond, comp_scope)
+            if isinstance(node, ast.DictComp):
+                walk_node(node.key, comp_scope)
+                walk_node(node.value, comp_scope)
+            else:
+                walk_node(node.elt, comp_scope)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id not in scope:
+                hits.append((node.lineno, node.id))
+        else:
+            for ch in ast.iter_child_nodes(node):
+                walk_node(ch, scope)
+
+    mod_b, _ = collect_bindings(tree.body)
+    mod_scope = builtin_names | mod_b
+    for n in tree.body:
+        walk_node(n, mod_scope)
+    return hits
+
+
+@pytest.mark.xfail(strict=True, reason="1.1: repo-wide AST F821 finds undefined names in database_manager, debate_engine, quant_server")
+def test_repo_wide_ast_f821_clean():
+    pkg_dirs = [
+        "core", "brokers", "engines", "risk", "options", "wealth", "config",
+        "backtesting", "intelligence", "ml", "interfaces", "security",
+        "infra", "content", "tools", "dashboard",
+    ]
+    files = [p for p in ROOT.glob("*.py")]
+    for d in pkg_dirs:
+        dp = ROOT / d
+        if dp.is_dir():
+            files.extend(p for p in dp.rglob("*.py") if "__pycache__" not in p.parts)
+
+    undefined: dict[str, list[tuple[int, str]]] = {}
+    for p in sorted(files):
+        h = _find_f821_in_file(p)
+        if h:
+            undefined[str(p.relative_to(ROOT)).replace(os.sep, "/")] = h
+
+    assert undefined == {}, f"F821 undefined names detected: {undefined}"
+
+
+# ── 1.2: DebateEngine.quick_market_assessment unbound _emit ──────────────────
+
+
+@pytest.mark.xfail(strict=True, reason="1.2: debate_engine.py:238 quick_market_assessment calls unbound _emit")
+def test_debate_engine_quick_market_assessment_no_unbound_emit(monkeypatch):
+    from intelligence.council_v2.debate_engine import DebateEngine
+
+    de = DebateEngine()
+    monkeypatch.setattr(de, "_enrich_topic_context", lambda topic, ctx: {"signal": {"symbol": topic, "direction": "buy"}, "market": {}})
+    monkeypatch.setattr(de, "_run_round1", lambda ctx: {"QuantAnalyst": {"stance": "bullish", "provider": "mock"}})
+    monkeypatch.setattr(de, "_run_round2", lambda r1, ctx: {})
+    monkeypatch.setattr(de, "_run_round3", lambda r1, r2, ctx: {})
+    monkeypatch.setattr(de._director, "synthesise", lambda tr, ctx: {
+        "recommendation": "PROCEED", "confidence": 75, "reasoning": "ok", "provider": "mock",
+    })
+
+    res = de.quick_market_assessment("XAUUSD=X")
+    assert res["recommendation"] == "PROCEED"
+
+
+# ── 1.3: Mutating API routes accept cross-origin / unauthenticated requests ──
+
+
+@pytest.mark.xfail(strict=True, reason="1.3: mutating routes in quant_server, account_endpoints_patch, supervisor_endpoints lack _guard")
+def test_all_mutating_routes_reject_untrusted_origin(monkeypatch):
+    import quant_server
+    import core.events as ev_mod
+    import core.streak_state as ss_mod
+
+    # Prevent any real DB/state/emergency side effects when probing unguarded routes
+    import core.database_manager as dm_mod
+    monkeypatch.setattr(quant_server, "_db", None)
+    monkeypatch.setattr(dm_mod, "get_db", lambda: None)
+    monkeypatch.setattr(quant_server, "get_db_agent", lambda: None)
+    monkeypatch.setattr(ss_mod.streak, "_save", lambda: None)
+    monkeypatch.setitem(ss_mod.streak._state, "circuit_breaker_active", False)
+    monkeypatch.setattr(ev_mod.emergency_stop_event, "set", lambda: None)
+
+    client = quant_server.app.test_client()
+    # Enumerate critical mutating routes identified in Batch 1.3
+    mutating_probes = [
+        ("POST", "/api/strategies/create"),
+        ("POST", "/api/strategies/generate_code"),
+        ("POST", "/api/strategies/upload_code"),
+        ("POST", "/api/execution/close"),
+        ("POST", "/api/intelligence/council"),
+        ("POST", "/api/chat"),
+        ("POST", "/api/accounts/mt5/unlock_live"),
+        ("POST", "/api/admin/emergency_stop"),
+        ("POST", "/api/accounts/add"),
+        ("POST", "/api/accounts/zerodha/complete"),
+        ("DELETE", "/api/accounts/1"),
+        ("POST", "/api/accounts/1/launch"),
+        ("POST", "/api/accounts/1/stop"),
+    ]
+    unguarded = []
+    for method, path in mutating_probes:
+        resp = client.open(
+            path,
+            method=method,
+            json={},
+            headers={"Origin": "https://evil.example"},
+        )
+        if resp.status_code != 403:
+            unguarded.append((method, path, resp.status_code))
+
+    assert unguarded == [], f"Mutating routes accepted untrusted Origin: {unguarded}"
+
+
+# ── 1.4: Zerodha OAuth profile traversal, HTML XSS, missing CSRF state ───────
+
+
+@pytest.mark.xfail(strict=True, reason="1.4: api_zerodha_complete allows profile='../x' traversal and skips validation")
+def test_zerodha_complete_rejects_path_traversal_profile(monkeypatch, tmp_path):
+    import quant_server
+    import core.account_endpoints_patch as aep
+    from core.database_manager import DatabaseManager
+
+    wrote_profiles = []
+    monkeypatch.setattr(aep, "_write_profile_env", lambda prof, vals: wrote_profiles.append(prof))
+    monkeypatch.setattr(aep, "complete_zerodha_login", lambda k, s, rt: {"ok": True, "access_token": "tok", "balance": 5000.0})
+    monkeypatch.setattr(aep, "encrypt_secret", lambda v: f"enc:{v}")
+
+    db = DatabaseManager(db_path=str(tmp_path / "z_trav.db"))
+    monkeypatch.setattr(quant_server, "_db", db)
+    monkeypatch.setattr(quant_server, "get_db_agent", lambda: db)
+    try:
+        client = quant_server.app.test_client()
+        resp = client.post(
+            "/api/accounts/zerodha/complete",
+            json={"api_key": "k1", "api_secret": "s1", "request_token": "rt1", "profile": "../evil"},
+            headers={"Origin": "http://127.0.0.1:8765"},
+        )
+        assert resp.status_code == 400
+        assert wrote_profiles == []
+    finally:
+        _close_db(db)
+
+
+@pytest.mark.xfail(strict=True, reason="1.4: /zerodha_redirect interpolates unescaped status into HTML (XSS) and lacks CSRF state")
+def test_zerodha_redirect_escapes_xss_and_isolates_pending_sessions(monkeypatch):
+    import quant_server
+    import core.account_endpoints_patch as aep
+
+    monkeypatch.setattr(aep, "_pending_zerodha", {"api_key": "k", "api_secret": "s", "profile": "p1"})
+    client = quant_server.app.test_client()
+    payload = "<script>alert(1)</script>"
+    resp = client.get(f"/zerodha_redirect?status={payload}")
+    body = resp.get_data(as_text=True)
+    assert payload not in body, "Unescaped XSS payload rendered in _oauth_landing_html"
+
+
+@pytest.mark.xfail(strict=True, reason="1.4: _pending_zerodha is a single global slot overwritten by concurrent onboarding")
+def test_zerodha_pending_session_supports_concurrent_oauth_flows(monkeypatch):
+    import quant_server
+    import core.account_endpoints_patch as aep
+
+    monkeypatch.setattr(
+        aep,
+        "verify_and_connect",
+        lambda acc_type, broker, creds: {
+            "ok": False, "requires_oauth": True,
+            "login_url": f"https://kite.test/login?api_key={creds['api_key']}",
+            "reason": "oauth",
+        },
+    )
+    monkeypatch.setattr(aep, "_pending_zerodha", {})
+
+    client = quant_server.app.test_client()
+    r1 = client.post("/api/accounts/add", json={
+        "type": "real", "broker": "zerodha", "profile": "z1",
+        "api_key": "key_one", "api_secret": "sec_one", "confirm_live": True,
+    })
+    r2 = client.post("/api/accounts/add", json={
+        "type": "real", "broker": "zerodha", "profile": "z2",
+        "api_key": "key_two", "api_secret": "sec_two", "confirm_live": True,
+    })
+    d1, d2 = r1.get_json(), r2.get_json()
+    assert d1["status"] == "pending_oauth" and d2["status"] == "pending_oauth"
+    # With keyed state isolation, starting z2 must not erase z1's pending session
+    assert "key_one" in str(aep._pending_zerodha) and "key_two" in str(aep._pending_zerodha)
+
+
+# ── 1.5: /api/positions, /api/supabase/config, DELETE /api/accounts/<id> ─────
+
+
+@pytest.mark.xfail(strict=True, reason="1.5: quant_server /api/positions calls _pt.items() on PositionTracker")
+def test_api_positions_reads_position_tracker_via_get_all(monkeypatch):
+    import quant_server
+    from core.position_tracker import positions as pt
+
+    monkeypatch.setattr(quant_server, "check_conn", lambda: {"mt5": False, "ts": 9e9})
+    monkeypatch.setattr(pt, "_positions", {
+        "AUDIT1": {
+            "trade_id": "AUDIT1",
+            "symbol": "EURUSD=X",
+            "direction": "buy",
+            "lot_size": 0.1,
+            "entry_price": 1.1,
+            "open_time": "2026-01-01T00:00:00Z",
+        }
+    })
+    client = quant_server.app.test_client()
+    resp = client.get("/api/positions")
+    data = resp.get_json()
+    assert any(p["symbol"] == "EURUSD=X" for p in data["positions"])
+
+
+@pytest.mark.xfail(strict=True, reason="1.5: GET /api/supabase/config spawns pusher thread without lock (concurrent GET race)")
+def test_api_supabase_config_idempotent_under_concurrent_get(monkeypatch):
+    import quant_server
+    import dashboard.supabase_pusher as sp
+
+    starts = []
+    barrier = threading.Barrier(2)
+
+    class FakePusher:
+        def start(self):
+            barrier.wait(timeout=2)
+            starts.append(1)
+
+    monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
+    monkeypatch.setenv("SUPABASE_KEY", "anon_key_123")
+    monkeypatch.setattr(quant_server, "_supabase_pusher_started", False)
+    monkeypatch.setattr(sp, "get_pusher", lambda: FakePusher())
+
+    errs = []
+
+    def hit():
+        try:
+            c = quant_server.app.test_client()
+            r = c.get("/api/supabase/config")
+            assert r.status_code == 200
+        except Exception as exc:
+            errs.append(exc)
+
+    t1 = threading.Thread(target=hit)
+    t2 = threading.Thread(target=hit)
+    t1.start()
+    t2.start()
+    t1.join(timeout=3)
+    t2.join(timeout=3)
+    assert not errs
+    assert len(starts) == 1, f"Concurrent GET started pusher {len(starts)} times"
+
+
+@pytest.mark.xfail(strict=True, reason="1.5: DELETE /api/accounts/<id> calls get_supervisor() without db -> TypeError 500")
+def test_delete_account_passes_db_to_get_supervisor(monkeypatch, tmp_path):
+    import quant_server
+    from core.database_manager import DatabaseManager
+    import core.multi_tenant_broker_manager as mtbm
+
+    db = DatabaseManager(db_path=str(tmp_path / "del_acc.db"))
+    # Insert directly because add_account currently fails on _mirror_cloud `os` NameError
+    db.execute(
+        "INSERT INTO accounts (account_type, login, password, server, capital, status, broker, profile) "
+        "VALUES ('demo', '777888', 'enc', 'DemoSrv', 10000.0, 'connected', 'mt5', 'auditprof')"
+    )
+    row = db.query_one("SELECT id FROM accounts WHERE login='777888'")
+    acc_id = row["id"]
+
+    monkeypatch.setattr(quant_server, "_db", db)
+    monkeypatch.setattr(quant_server, "get_db_agent", lambda: db)
+    fake_mgr = MagicMock()
+    monkeypatch.setattr(mtbm, "get_multi_tenant_manager", lambda _db: fake_mgr)
+
+    try:
+        client = quant_server.app.test_client()
+        resp = client.delete(
+            f"/api/accounts/{acc_id}",
+            headers={"Origin": "http://127.0.0.1:8765"},
+        )
+        assert resp.status_code == 200
+        assert db.get_account(acc_id) is None
+    finally:
+        _close_db(db)
