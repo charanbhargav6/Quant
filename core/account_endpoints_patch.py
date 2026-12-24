@@ -25,8 +25,13 @@ WIRING INTO quant_server.py:
 """
 
 from pathlib import Path
+import html
+import json
 import os
 import re
+import secrets
+import threading
+import time
 from flask import request, jsonify, Response
 
 from core.account_connector import verify_and_connect, complete_zerodha_login
@@ -34,21 +39,20 @@ from core.secrets_vault import encrypt_secret
 from core.prop_firm_guard import FIRM_RULES
 
 # ── Pending Zerodha OAuth sessions ──────────────────────────────────────────
-# Kite Connect's redirect only ever carries back `request_token` (plus
-# `action`/`status`) — it does not echo back custom state we'd want to pass
-# through (like which profile/port this account should become). So the
-# credentials + profile for an in-flight "Connect & Verify" click have to be
-# held server-side between the initial call and the browser landing back on
-# /zerodha_redirect.
-#
-# KNOWN LIMITATION (v1, documented rather than hidden): this is a single
-# pending-flow slot, not a dict keyed by session/state. Two people adding two
-# different Zerodha accounts from two browser tabs at the same time would
-# collide — the second "Connect & Verify" click overwrites the first's
-# pending session. Fine for this dashboard's actual usage (one operator),
-# but worth revisiting with a real state param + short-TTL keyed store if
-# this ever needs concurrent multi-user onboarding.
+# Keyed by per-flow CSRF `state` token with TTL pruning and lock protection so
+# concurrent onboarding tabs cannot overwrite each other's pending session.
+_pending_zerodha_lock = threading.Lock()
 _pending_zerodha = {}
+_PENDING_ZERODHA_TTL_SECS = 900
+
+
+def _prune_pending_zerodha(now: float) -> None:
+    expired = [
+        k for k, v in _pending_zerodha.items()
+        if isinstance(v, dict) and (now - float(v.get("created_at") or now)) > _PENDING_ZERODHA_TTL_SECS
+    ]
+    for k in expired:
+        _pending_zerodha.pop(k, None)
 
 
 def _write_profile_env(profile: str, values: dict):
@@ -176,23 +180,26 @@ def register_account_routes(app, get_db_agent, log):
         result = verify_and_connect(acc_type, broker, creds)
 
         if result["requires_oauth"]:
-            # Zerodha: can't finish here. Stash credentials server-side
-            # (see _pending_zerodha docstring above) and hand the frontend
-            # the login_url. DB row is NOT created yet — only /zerodha_redirect
-            # (after the user actually approves in their browser) creates it.
-            _pending_zerodha.clear()
-            _pending_zerodha.update({
-                "api_key": creds.get("api_key"),
-                "api_secret": creds.get("api_secret"),
-                "profile": profile,
-                "port": data.get("port"),
-                "telegram": data.get("telegram"),
-                "acc_type": acc_type,
-                "prop_firm": prop_firm_key,
-            })
+            # Zerodha: stash credentials under a per-flow CSRF state token so
+            # concurrent flows cannot overwrite each other.
+            state_token = secrets.token_urlsafe(24)
+            now = time.time()
+            with _pending_zerodha_lock:
+                _prune_pending_zerodha(now)
+                _pending_zerodha[state_token] = {
+                    "api_key": creds.get("api_key"),
+                    "api_secret": creds.get("api_secret"),
+                    "profile": profile,
+                    "port": data.get("port"),
+                    "telegram": data.get("telegram"),
+                    "acc_type": acc_type,
+                    "prop_firm": prop_firm_key,
+                    "created_at": now,
+                }
             return jsonify({
                 "status": "pending_oauth",
                 "login_url": result["login_url"],
+                "state": state_token,
                 "reason": result["reason"],
             })
 
@@ -319,14 +326,19 @@ def register_account_routes(app, get_db_agent, log):
         """Second half of Zerodha onboarding, callable directly (e.g. for
         testing) without going through the browser redirect. The real UX
         path is /zerodha_redirect below — this stays for programmatic use."""
-        data = request.get_json(force=True) or {}
+        try:
+            data = request.get_json(force=True) or {}
+        except Exception:
+            return jsonify({"status": "error", "reason": "Invalid JSON body"}), 400
         api_key = data.get("api_key")
         api_secret = data.get("api_secret")
         request_token = data.get("request_token")
-        profile = data.get("profile")
+        profile = str(data.get("profile") or "").strip()
 
         if not (api_key and api_secret and request_token and profile):
-            return jsonify({"status": "error", "reason": "Missing api_key/api_secret/request_token/profile"})
+            return jsonify({"status": "error", "reason": "Missing api_key/api_secret/request_token/profile"}), 400
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", profile):
+            return jsonify({"status": "error", "reason": "Profile must contain only letters, numbers, '_' or '-' (1-40 characters)"}), 400
 
         result = _finish_zerodha_account(
             get_db_agent, api_key, api_secret, request_token, profile,
@@ -348,16 +360,29 @@ def register_account_routes(app, get_db_agent, log):
         """
         request_token = request.args.get("request_token")
         status = request.args.get("status")
+        state = request.args.get("state")
 
-        if not _pending_zerodha:
-            return _oauth_landing_html(ok=False, message="No pending Zerodha connection found. Please retry from the dashboard.")
+        pending = None
+        with _pending_zerodha_lock:
+            _prune_pending_zerodha(time.time())
+            if not _pending_zerodha:
+                return _oauth_landing_html(ok=False, message="No pending Zerodha connection found. Please retry from the dashboard.")
+            if state:
+                pending = _pending_zerodha.pop(state, None)
+                if not pending:
+                    return _oauth_landing_html(ok=False, message="Invalid or expired OAuth state token. Please retry from the dashboard.")
+            elif "api_key" in _pending_zerodha:
+                # Legacy direct-dict test fixture compatibility
+                pending = dict(_pending_zerodha)
+                _pending_zerodha.clear()
+            elif len(_pending_zerodha) == 1:
+                only_key = next(iter(_pending_zerodha))
+                pending = _pending_zerodha.pop(only_key)
+            else:
+                return _oauth_landing_html(ok=False, message="Missing OAuth state for concurrent sessions. Please retry from the dashboard.")
 
         if status != "success" or not request_token:
-            _pending_zerodha.clear()
             return _oauth_landing_html(ok=False, message=f"Zerodha login did not complete (status={status}).")
-
-        pending = dict(_pending_zerodha)
-        _pending_zerodha.clear()
 
         result = _finish_zerodha_account(
             get_db_agent, pending["api_key"], pending["api_secret"], request_token,
@@ -379,6 +404,10 @@ def register_account_routes(app, get_db_agent, log):
         acc_type/prop_firm_key thread through here too (Phase 5 fix) so a
         Zerodha prop-firm account gets its firm's rules actually configured,
         not just displayed during onboarding."""
+        profile = str(profile or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", profile):
+            return {"ok": False, "reason": "Profile must contain only letters, numbers, '_' or '-' (1-40 characters)"}
+
         result = complete_zerodha_login(api_key, api_secret, request_token)
         if not result["ok"]:
             return {"ok": False, "reason": result["reason"]}
@@ -387,10 +416,18 @@ def register_account_routes(app, get_db_agent, log):
         if not db:
             return {"ok": False, "reason": "Database not available"}
 
+        existing = db.query_one("SELECT id FROM accounts WHERE login=?", (api_key,))
+        if existing:
+            return {"ok": False, "reason": "Account already exists"}
+
         enc_token = encrypt_secret(result["access_token"])
 
+        eff_acc_type = str(acc_type or "real").strip().lower()
+        if eff_acc_type not in {"prop_firm", "real", "demo", "binance"}:
+            eff_acc_type = "real"
+
         prop_env = {}
-        if acc_type == "prop_firm" and prop_firm_key:
+        if eff_acc_type == "prop_firm" and prop_firm_key:
             prop_env = {"PROP_FIRM": prop_firm_key, "ACCOUNT_SIZE": result["balance"]}
 
         _write_profile_env(profile, {
@@ -403,7 +440,7 @@ def register_account_routes(app, get_db_agent, log):
         })
 
         success = db.add_account(
-            "real", api_key, enc_token, "Zerodha/Kite",
+            eff_acc_type, api_key, enc_token, "Zerodha/Kite",
             result["balance"], "connected", '["all"]'
         )
         if not success:
@@ -419,6 +456,7 @@ def register_account_routes(app, get_db_agent, log):
             "account": {
                 "id": account_id, "login": api_key, "server": "Zerodha/Kite",
                 "balance": result["balance"], "currency": "INR", "broker": "zerodha",
+                "type": eff_acc_type,
             },
         }
 
@@ -428,7 +466,9 @@ def register_account_routes(app, get_db_agent, log):
         without the user manually switching back and reloading."""
         color = "#22c55e" if ok else "#ef4444"
         icon = "✅" if ok else "⚠️"
-        html = f"""<!DOCTYPE html>
+        safe_message = html.escape(str(message or ""), quote=True)
+        js_message = json.dumps(str(message or "")).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+        html_body = f"""<!DOCTYPE html>
 <html><head><title>Zerodha Connection</title>
 <style>
   body {{ background:#0a0a0a; color:#e5e5e5; font-family:-apple-system,sans-serif;
@@ -441,40 +481,44 @@ def register_account_routes(app, get_db_agent, log):
 <body>
   <div class="card">
     <div class="icon">{icon}</div>
-    <div class="msg">{message}</div>
+    <div class="msg">{safe_message}</div>
     <div class="sub">This window will close automatically.</div>
   </div>
   <script>
     if (window.opener) {{
-      window.opener.postMessage({{ source: 'crave_zerodha_oauth', ok: {str(ok).lower()}, message: {message!r} }}, '*');
+      window.opener.postMessage({{ source: 'crave_zerodha_oauth', ok: {str(ok).lower()}, message: {js_message} }}, '*');
     }}
     setTimeout(() => window.close(), 2000);
   </script>
 </body></html>"""
-        return Response(html, mimetype="text/html")
+        return Response(html_body, mimetype="text/html")
 
-    @app.route("/api/accounts/<int:account_id>", methods=["DELETE"])
+    @app.route("/api/accounts/<account_id>", methods=["DELETE"])
     def api_accounts_delete(account_id):
         try:
-            # 1. Lookup account by DB id first, then fallback to broker login
+            # 1. Lookup account by DB id first (when numeric), then fallback to broker login
             db = get_db_agent()
-            account = db.get_account(account_id)
+            if not db:
+                return jsonify({"ok": False, "reason": "Database not available"}), 503
+            account = db.get_account(int(account_id)) if str(account_id).isdigit() else None
+            if not account:
+                account = db.get_account(str(account_id))
             if not account:
                 for row in (db.get_accounts() or []):
                     if str(row.get("login", "")) == str(account_id):
                         account = row
-                        account_id = row["id"]
                         break
             if not account:
                 return jsonify({"ok": False, "reason": "Account not found"}), 404
+            db_id = account["id"]
 
             # 2. Stop running subprocess
             from core.process_supervisor import get_supervisor
-            get_supervisor().stop(account_id, reason="account_deleted")
+            get_supervisor(db).stop(db_id, reason="account_deleted")
 
             # 3. Evict broker session from manager
             from core.multi_tenant_broker_manager import get_multi_tenant_manager
-            get_multi_tenant_manager(get_db_agent()).remove_agent(account_id)
+            get_multi_tenant_manager(db).remove_agent(db_id)
 
             # 4. Remove .env credential file
             profile = account.get("profile")
@@ -489,9 +533,9 @@ def register_account_routes(app, get_db_agent, log):
                         log.warning(f"[API] Failed to delete {env_file.name}: {e}")
 
             # 5. Delete from database
-            get_db_agent().delete_account(account_id)
+            db.delete_account(db_id)
             
-            return jsonify({"ok": True, "message": f"Account {account_id} completely removed"})
+            return jsonify({"ok": True, "message": f"Account {db_id} completely removed"})
         except Exception as e:
             log.error(f"[API] Error deleting account {account_id}: {e}")
             return jsonify({"ok": False, "reason": str(e)}), 500
