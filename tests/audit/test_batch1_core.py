@@ -1,6 +1,6 @@
 """
-Step 0.4b — Audit probe tests for Batch 1 (core, endpoints, debate_engine).
-All tests MUST xfail(strict=True) on unfixed code for the exact stated audit reason.
+Batch 1 Verification Tests (core, endpoints, debate_engine).
+Covers items 1.1 - 1.5 including app.url_map CSRF/token enumeration and route smoke checks.
 """
 from __future__ import annotations
 
@@ -29,7 +29,6 @@ def _close_db(db_obj):
 # ── 1.1: DatabaseManager missing `import os` + repo-wide AST F821 scan ───────
 
 
-@pytest.mark.xfail(strict=True, reason="1.1: core/database_manager.py missing `import os` in _mirror_cloud")
 def test_database_manager_mirror_cloud_and_risk_limits_no_nameerror(tmp_path):
     from core.database_manager import DatabaseManager
 
@@ -163,7 +162,6 @@ def _find_f821_in_file(path: Path) -> list[tuple[int, str]]:
     return hits
 
 
-@pytest.mark.xfail(strict=True, reason="1.1: repo-wide AST F821 finds undefined names in database_manager, debate_engine, quant_server")
 def test_repo_wide_ast_f821_clean():
     pkg_dirs = [
         "core", "brokers", "engines", "risk", "options", "wealth", "config",
@@ -188,7 +186,6 @@ def test_repo_wide_ast_f821_clean():
 # ── 1.2: DebateEngine.quick_market_assessment unbound _emit ──────────────────
 
 
-@pytest.mark.xfail(strict=True, reason="1.2: debate_engine.py:238 quick_market_assessment calls unbound _emit")
 def test_debate_engine_quick_market_assessment_no_unbound_emit(monkeypatch):
     from intelligence.council_v2.debate_engine import DebateEngine
 
@@ -208,14 +205,14 @@ def test_debate_engine_quick_market_assessment_no_unbound_emit(monkeypatch):
 # ── 1.3: Mutating API routes accept cross-origin / unauthenticated requests ──
 
 
-@pytest.mark.xfail(strict=True, reason="1.3: mutating routes in quant_server, account_endpoints_patch, supervisor_endpoints lack _guard")
 def test_all_mutating_routes_reject_untrusted_origin(monkeypatch):
+    import re
     import quant_server
     import core.events as ev_mod
     import core.streak_state as ss_mod
-
-    # Prevent any real DB/state/emergency side effects when probing unguarded routes
     import core.database_manager as dm_mod
+
+    # Prevent any real DB/state/emergency side effects when probing routes
     monkeypatch.setattr(quant_server, "_db", None)
     monkeypatch.setattr(dm_mod, "get_db", lambda: None)
     monkeypatch.setattr(quant_server, "get_db_agent", lambda: None)
@@ -224,40 +221,77 @@ def test_all_mutating_routes_reject_untrusted_origin(monkeypatch):
     monkeypatch.setattr(ev_mod.emergency_stop_event, "set", lambda: None)
 
     client = quant_server.app.test_client()
-    # Enumerate critical mutating routes identified in Batch 1.3
-    mutating_probes = [
-        ("POST", "/api/strategies/create"),
-        ("POST", "/api/strategies/generate_code"),
-        ("POST", "/api/strategies/upload_code"),
-        ("POST", "/api/execution/close"),
-        ("POST", "/api/intelligence/council"),
-        ("POST", "/api/chat"),
-        ("POST", "/api/accounts/mt5/unlock_live"),
-        ("POST", "/api/admin/emergency_stop"),
-        ("POST", "/api/accounts/add"),
-        ("POST", "/api/accounts/zerodha/complete"),
-        ("DELETE", "/api/accounts/1"),
-        ("POST", "/api/accounts/1/launch"),
-        ("POST", "/api/accounts/1/stop"),
-    ]
+
+    # Enumerate EVERY mutating /api/* rule in app.url_map
+    mutating_probes: list[tuple[str, str]] = []
+    for rule in quant_server.app.url_map.iter_rules():
+        if not rule.rule.startswith("/api/"):
+            continue
+        methods = sorted(m for m in (rule.methods or set()) if m in ("POST", "PUT", "DELETE", "PATCH"))
+        if not methods:
+            continue
+        path = re.sub(r"<int:[^>]+>", "1", rule.rule)
+        path = re.sub(r"<[^>]+>", "audit_id", path)
+        for m in methods:
+            mutating_probes.append((m, path))
+
+    assert len(mutating_probes) >= 13
     unguarded = []
     for method, path in mutating_probes:
-        resp = client.open(
-            path,
-            method=method,
-            json={},
-            headers={"Origin": "https://evil.example"},
-        )
-        if resp.status_code != 403:
-            unguarded.append((method, path, resp.status_code))
+        for hdrs, env_base in [
+            ({"Origin": "https://evil.example"}, {}),
+            ({"Origin": "null"}, {}),
+            ({}, {"REMOTE_ADDR": "203.0.113.5"}),
+        ]:
+            resp = client.open(
+                path,
+                method=method,
+                json={},
+                headers=hdrs,
+                environ_base=env_base,
+            )
+            if resp.status_code != 403:
+                unguarded.append((method, path, hdrs or env_base, resp.status_code))
 
-    assert unguarded == [], f"Mutating routes accepted untrusted Origin: {unguarded}"
+    assert unguarded == [], f"Mutating routes accepted untrusted/remote requests: {unguarded}"
+
+
+def test_admin_endpoints_fail_closed_without_valid_token(monkeypatch):
+    import quant_server
+    import core.events as ev_mod
+    import core.streak_state as ss_mod
+    import brokers.mt5_agent as mt5_mod
+
+    monkeypatch.setattr(ss_mod.streak, "_save", lambda: None)
+    monkeypatch.setitem(ss_mod.streak._state, "circuit_breaker_active", False)
+    monkeypatch.setattr(ev_mod.emergency_stop_event, "set", lambda: None)
+    fake_mt5 = MagicMock()
+    fake_mt5.unlock_live.return_value = (True, "unlocked")
+    monkeypatch.setattr(mt5_mod, "get_mt5", lambda: fake_mt5)
+
+    client = quant_server.app.test_client()
+    for ep, body in [
+        ("/api/accounts/mt5/unlock_live", {"phrase": "I UNDERSTAND THE RISK", "login": "123"}),
+        ("/api/admin/emergency_stop", {}),
+    ]:
+        monkeypatch.delenv("CRAVE_API_TOKEN", raising=False)
+        r_unset = client.post(ep, json=body, headers={"Origin": "http://127.0.0.1:8765"})
+        assert r_unset.status_code == 403
+
+        monkeypatch.setenv("CRAVE_API_TOKEN", "secret-audit-tok")
+        r_missing = client.post(ep, json=body, headers={"Origin": "http://127.0.0.1:8765"})
+        assert r_missing.status_code == 403
+
+        r_wrong = client.post(ep, json=body, headers={"Origin": "http://127.0.0.1:8765", "X-CRAVE-Token": "wrong"})
+        assert r_wrong.status_code == 403
+
+        r_ok = client.post(ep, json=body, headers={"Origin": "http://127.0.0.1:8765", "X-CRAVE-Token": "secret-audit-tok"})
+        assert r_ok.status_code == 200
 
 
 # ── 1.4: Zerodha OAuth profile traversal, HTML XSS, missing CSRF state ───────
 
 
-@pytest.mark.xfail(strict=True, reason="1.4: api_zerodha_complete allows profile='../x' traversal and skips validation")
 def test_zerodha_complete_rejects_path_traversal_profile(monkeypatch, tmp_path):
     import quant_server
     import core.account_endpoints_patch as aep
@@ -284,7 +318,6 @@ def test_zerodha_complete_rejects_path_traversal_profile(monkeypatch, tmp_path):
         _close_db(db)
 
 
-@pytest.mark.xfail(strict=True, reason="1.4: /zerodha_redirect interpolates unescaped status into HTML (XSS) and lacks CSRF state")
 def test_zerodha_redirect_escapes_xss_and_isolates_pending_sessions(monkeypatch):
     import quant_server
     import core.account_endpoints_patch as aep
@@ -297,7 +330,6 @@ def test_zerodha_redirect_escapes_xss_and_isolates_pending_sessions(monkeypatch)
     assert payload not in body, "Unescaped XSS payload rendered in _oauth_landing_html"
 
 
-@pytest.mark.xfail(strict=True, reason="1.4: _pending_zerodha is a single global slot overwritten by concurrent onboarding")
 def test_zerodha_pending_session_supports_concurrent_oauth_flows(monkeypatch):
     import quant_server
     import core.account_endpoints_patch as aep
@@ -331,7 +363,6 @@ def test_zerodha_pending_session_supports_concurrent_oauth_flows(monkeypatch):
 # ── 1.5: /api/positions, /api/supabase/config, DELETE /api/accounts/<id> ─────
 
 
-@pytest.mark.xfail(strict=True, reason="1.5: quant_server /api/positions calls _pt.items() on PositionTracker")
 def test_api_positions_reads_position_tracker_via_get_all(monkeypatch):
     import quant_server
     from core.position_tracker import positions as pt
@@ -353,17 +384,17 @@ def test_api_positions_reads_position_tracker_via_get_all(monkeypatch):
     assert any(p["symbol"] == "EURUSD=X" for p in data["positions"])
 
 
-@pytest.mark.xfail(strict=True, reason="1.5: GET /api/supabase/config spawns pusher thread without lock (concurrent GET race)")
 def test_api_supabase_config_idempotent_under_concurrent_get(monkeypatch):
     import quant_server
     import dashboard.supabase_pusher as sp
 
+    import time as _time
     starts = []
-    barrier = threading.Barrier(2)
+    entry_barrier = threading.Barrier(2)
 
     class FakePusher:
         def start(self):
-            barrier.wait(timeout=2)
+            _time.sleep(0.05)
             starts.append(1)
 
     monkeypatch.setenv("SUPABASE_URL", "https://example.supabase.co")
@@ -376,6 +407,7 @@ def test_api_supabase_config_idempotent_under_concurrent_get(monkeypatch):
     def hit():
         try:
             c = quant_server.app.test_client()
+            entry_barrier.wait(timeout=2)
             r = c.get("/api/supabase/config")
             assert r.status_code == 200
         except Exception as exc:
@@ -391,18 +423,14 @@ def test_api_supabase_config_idempotent_under_concurrent_get(monkeypatch):
     assert len(starts) == 1, f"Concurrent GET started pusher {len(starts)} times"
 
 
-@pytest.mark.xfail(strict=True, reason="1.5: DELETE /api/accounts/<id> calls get_supervisor() without db -> TypeError 500")
 def test_delete_account_passes_db_to_get_supervisor(monkeypatch, tmp_path):
     import quant_server
     from core.database_manager import DatabaseManager
     import core.multi_tenant_broker_manager as mtbm
 
     db = DatabaseManager(db_path=str(tmp_path / "del_acc.db"))
-    # Insert directly because add_account currently fails on _mirror_cloud `os` NameError
-    db.execute(
-        "INSERT INTO accounts (account_type, login, password, server, capital, status, broker, profile) "
-        "VALUES ('demo', '777888', 'enc', 'DemoSrv', 10000.0, 'connected', 'mt5', 'auditprof')"
-    )
+    db.add_account("demo", "777888", "enc", "DemoSrv", 10000.0, "connected", '["all"]')
+    db.execute("UPDATE accounts SET broker='mt5', profile='auditprof' WHERE login='777888'")
     row = db.query_one("SELECT id FROM accounts WHERE login='777888'")
     acc_id = row["id"]
 
@@ -419,5 +447,14 @@ def test_delete_account_passes_db_to_get_supervisor(monkeypatch, tmp_path):
         )
         assert resp.status_code == 200
         assert db.get_account(acc_id) is None
+
+        # Also verify string login deletion works
+        db.add_account("demo", "str_login_777", "enc", "DemoSrv2", 10000.0, "connected", '["all"]')
+        resp2 = client.delete(
+            "/api/accounts/str_login_777",
+            headers={"Origin": "http://127.0.0.1:8765"},
+        )
+        assert resp2.status_code == 200
+        assert db.get_account("str_login_777") is None
     finally:
         _close_db(db)

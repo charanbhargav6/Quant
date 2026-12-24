@@ -46,6 +46,70 @@ app = Flask(__name__, static_folder=str(Path(__file__).parent), static_url_path=
 CORS(app, origins=["http://127.0.0.1:8765", "http://localhost:8765", "http://127.0.0.1:8766"])  # Restricted: no wildcard
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
+
+def _allowed_origin_hosts() -> set:
+    req_host = (request.host or "").split(":")[0].lower()
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    if req_host:
+        allowed.add(req_host)
+    from urllib.parse import urlparse
+    for item in os.environ.get("CRAVE_ALLOWED_ORIGINS", "").split(","):
+        s = item.strip()
+        if s:
+            h = (urlparse(s).hostname or "").lower()
+            if h:
+                allowed.add(h)
+    return allowed
+
+
+def _require_admin_token():
+    """Fail-closed token verification for destructive/real-money admin endpoints."""
+    import hmac
+    expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
+    if not expected:
+        return jsonify({"ok": False, "error": "CRAVE_API_TOKEN not configured"}), 403
+    auth_header = str(request.headers.get("X-CRAVE-Token", "") or "")
+    body_token = str((request.get_json(silent=True) or {}).get("token", "") or "")
+    ok_hdr = bool(auth_header) and hmac.compare_digest(auth_header, expected)
+    ok_body = bool(body_token) and hmac.compare_digest(body_token, expected)
+    if not (ok_hdr or ok_body):
+        return jsonify({"ok": False, "error": "Forbidden"}), 403
+    return None
+
+
+@app.before_request
+def _enforce_api_mutation_guard():
+    """Centralized Origin/Referer/localhost CSRF guard for all mutating /api/* routes."""
+    if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
+        return None
+    if not request.path.startswith("/api/"):
+        return None
+    from urllib.parse import urlparse
+    allowed = _allowed_origin_hosts()
+    origin = request.headers.get("Origin")
+    if origin:
+        if origin == "null":
+            if os.environ.get("CRAVE_ALLOW_NULL_ORIGIN") != "1":
+                return jsonify({"ok": False, "error": "Forbidden origin"}), 403
+        else:
+            host = (urlparse(origin).hostname or "").lower()
+            if host not in allowed:
+                return jsonify({"ok": False, "error": "Forbidden origin"}), 403
+    else:
+        referer = request.headers.get("Referer")
+        if referer:
+            ref_host = (urlparse(referer).hostname or "").lower()
+            if ref_host not in allowed:
+                return jsonify({"ok": False, "error": "Forbidden referer"}), 403
+        remote = (request.remote_addr or "").split(":")[0].lower()
+        if remote and remote not in {"127.0.0.1", "::1", "localhost"}:
+            import hmac
+            expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
+            tok = str(request.headers.get("X-CRAVE-Token", "") or "")
+            if not (expected and tok and hmac.compare_digest(tok, expected)):
+                return jsonify({"ok": False, "error": "Forbidden remote client"}), 403
+    return None
+
 @app.errorhandler(404)
 @app.errorhandler(405)
 def _api_json_http_error(err):
@@ -174,6 +238,7 @@ def get_news_events():
 
     # Fetch synchronously (first call or expired)
     _news_refreshing = True
+    events = []
 
     try:
         import requests as req
@@ -1720,7 +1785,7 @@ def api_execution():
 
 @app.route("/api/execution/close", methods=["POST"])
 def api_close_position():
-    data   = request.get_json()
+    data   = request.get_json(silent=True) or {}
     ticket = data.get("ticket")
     reason = data.get("reason", "Manual override via UI")
     if not ticket:
@@ -1764,16 +1829,20 @@ def api_positions():
         pass
     try:
         from core.position_tracker import positions as _pt
-        for sym, pos in (_pt.items() if hasattr(_pt, "items") else {}):
+        seen_tickets = {p.get("ticket") for p in positions if p.get("ticket")}
+        for pos in _pt.get_all():
+            mt5_tk = pos.get("mt5_ticket")
+            if mt5_tk and mt5_tk in seen_tickets:
+                continue
             positions.append({
-                "ticket":      None,
-                "symbol":      sym,
+                "ticket":      mt5_tk,
+                "symbol":      pos.get("symbol"),
                 "direction":   pos.get("direction"),
                 "volume":      pos.get("lot_size"),
                 "entry_price": pos.get("entry_price"),
                 "profit":      None,
                 "open_time":   pos.get("open_time", ""),
-                "type":        "paper",
+                "type":        "paper" if pos.get("is_paper", True) else "live",
                 "ts":          datetime.now(timezone.utc).isoformat(),
             })
     except Exception:
@@ -3507,12 +3576,9 @@ def api_admin():
 
 @app.route("/api/accounts/mt5/unlock_live", methods=["POST"])
 def api_mt5_unlock_live():
-    _api_token = os.environ.get("CRAVE_API_TOKEN", "")
-    if _api_token:
-        auth_header = request.headers.get("X-CRAVE-Token", "")
-        body_token  = (request.get_json(silent=True) or {}).get("token", "")
-        if auth_header != _api_token and body_token != _api_token:
-            return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    denied = _require_admin_token()
+    if denied is not None:
+        return denied
     payload = request.get_json(silent=True) or {}
     phrase = payload.get("phrase", "")
     login_id = payload.get("login")
@@ -3525,13 +3591,9 @@ def api_mt5_unlock_live():
 
 @app.route("/api/admin/emergency_stop", methods=["POST"])
 def api_emergency_stop():
-    # Auth guard: require CRAVE_API_TOKEN if set in env
-    _api_token = os.environ.get("CRAVE_API_TOKEN", "")
-    if _api_token:
-        auth_header = request.headers.get("X-CRAVE-Token", "")
-        body_token  = (request.get_json(silent=True) or {}).get("token", "")
-        if auth_header != _api_token and body_token != _api_token:
-            return jsonify({"ok": False, "error": "Unauthorized"}), 401
+    denied = _require_admin_token()
+    if denied is not None:
+        return denied
     try:
         from core.streak_state import streak
         from core.events import emergency_stop_event
@@ -3551,6 +3613,7 @@ def api_emergency_stop():
 # ─────────────────────────────────────────────────────────────────────────────
 
 _supabase_pusher_started = False
+_supabase_pusher_lock = threading.Lock()
 
 @app.route("/api/supabase/config")
 def api_supabase_config():
@@ -3568,13 +3631,15 @@ def api_supabase_config():
 
     # Auto-start the server-side pusher on first call (if configured)
     if configured and not _supabase_pusher_started:
-        try:
-            from dashboard.supabase_pusher import get_pusher
-            get_pusher().start()
-            _supabase_pusher_started = True
-            log.info("[Server] Supabase pusher auto-started")
-        except Exception as e:
-            log.warning(f"[Server] Supabase pusher start failed: {e}")
+        with _supabase_pusher_lock:
+            if not _supabase_pusher_started:
+                try:
+                    from dashboard.supabase_pusher import get_pusher
+                    get_pusher().start()
+                    _supabase_pusher_started = True
+                    log.info("[Server] Supabase pusher auto-started")
+                except Exception as e:
+                    log.warning(f"[Server] Supabase pusher start failed: {e}")
 
     return jsonify({
         "configured":   configured,
@@ -5452,7 +5517,7 @@ def api_council():
 @app.route("/api/candidates")
 def api_candidates():
     """Alias: candidate strategies (redirects to strategies/candidates)."""
-    return api_strategy_candidates()
+    return api_strategies_candidates()
 
 @app.route("/api/tca/summary")
 def api_tca_summary():
