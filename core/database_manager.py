@@ -21,6 +21,7 @@ TABLES:
   paper_trades  — paper trading specific log
 """
 
+import os
 import sqlite3
 import json
 import uuid
