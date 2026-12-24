@@ -201,11 +201,18 @@ class DebateEngine:
             ctx["market"] = market
         return ctx
 
-    def quick_market_assessment(self, topic: str, context: dict = None) -> dict:
+    def quick_market_assessment(self, topic: str, context: dict = None, on_event=None) -> dict:
         """
         Full multi-agent assessment (Round 1 independent views -> Round 2 cross-exam ->
         Director synthesis) with real strategy/backtest/trade context.
         """
+        def _emit(stage: str, data: dict):
+            if on_event:
+                try:
+                    on_event(stage, data)
+                except Exception:
+                    pass
+
         t0 = time.time()
         ctx = self._enrich_topic_context(topic, context or {})
 
