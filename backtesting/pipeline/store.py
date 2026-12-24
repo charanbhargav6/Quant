@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS holdout_registry(
   symbol TEXT, timeframe TEXT, holdout_start TEXT, holdout_end TEXT, created_at TEXT, job_id TEXT,
   PRIMARY KEY(symbol, timeframe));
 """
-_lock = threading.Lock()
+_lock = threading.RLock()
 class _Conn(sqlite3.Connection):
     """`with conn() as c:` must commit/rollback AND close (plain sqlite3 only commits -> leaked handles)."""
     def __exit__(self, *exc):
@@ -57,12 +57,18 @@ def conn():
     c.execute("PRAGMA busy_timeout=15000")
     key = str(S.DB_PATH)
     if key not in _schema_ready:                 # schema/migrations once per process, not on every call
-        c.execute("PRAGMA journal_mode=WAL")
-        c.executescript(_SCHEMA)
-        cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
-        if "provenance" not in cols:
-            c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
-        _schema_ready.add(key)
+        with _lock:
+            if key not in _schema_ready:
+                try:
+                    c.execute("PRAGMA journal_mode=WAL")
+                    c.executescript(_SCHEMA)
+                    cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
+                    if "provenance" not in cols:
+                        c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
+                    _schema_ready.add(key)
+                except Exception:
+                    c.close()
+                    raise
     return c
 
 def create_job(strategy_ref, symbol, days, params=None, name=None, lineage_id=None) -> str:
@@ -76,6 +82,8 @@ def create_job(strategy_ref, symbol, days, params=None, name=None, lineage_id=No
     job_dir(jid); return jid
 
 def update_job(jid, **cols):
+    if not cols:
+        return
     for k in ("phase_status", "summary", "params", "provenance"):
         if k in cols and not isinstance(cols[k], str): cols[k] = json.dumps(cols[k], default=str)
     with _lock, conn() as c:
@@ -140,12 +148,25 @@ def record_trial(*, job_id="", lineage_id="", strategy_ref="", code_hash="", par
              int(trades or 0), None if sharpe is None else float(sharpe), rjson),
         )
 
-def get_lineage_trials(lineage_id: str, limit: int = 500) -> list[dict]:
+def get_lineage_trials(lineage_id: str, limit: int = None) -> list[dict]:
+    sql = (
+        "SELECT id, created_at, job_id, lineage_id, strategy_ref, code_hash, params_hash,"
+        " symbol, timeframe, data_hash, window_key, split, is_sharpe, oos_sharpe,"
+        " expectancy_r, trades, sharpe, returns_json "
+        "FROM ("
+        "  SELECT *, ROW_NUMBER() OVER ("
+        "    PARTITION BY COALESCE(code_hash, ''), COALESCE(params_hash, '')"
+        "    ORDER BY COALESCE(trades, 0) DESC, id DESC"
+        "  ) AS _rn "
+        "  FROM trials WHERE lineage_id=?"
+        ") WHERE _rn = 1 ORDER BY id DESC"
+    )
+    params = [str(lineage_id)]
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
     with conn() as c:
-        rows = c.execute(
-            "SELECT * FROM trials WHERE lineage_id=? ORDER BY id DESC LIMIT ?",
-            (str(lineage_id), int(limit)),
-        ).fetchall()
+        rows = c.execute(sql, tuple(params)).fetchall()
     return [dict(r) for r in rows]
 
 def count_trials(lineage_id: str = None) -> int:
@@ -220,7 +241,21 @@ def delete_job(jid: str) -> dict:
 # ── live state ───────────────────────────────────────────────────────────────
 class JobState:
     def __init__(self, jid, meta):
-        self.jid = jid; self.dir = job_dir(jid); self.seq = 0; self._t_ev = {}; self._t_snap = 0.0
+        self.jid = jid; self.dir = job_dir(jid); self._t_ev = {}; self._t_snap = 0.0
+        ev_path = self.dir / "events.jsonl"
+        last_seq = 0
+        if ev_path.exists():
+            try:
+                for ln in ev_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if not ln.strip():
+                        continue
+                    try:
+                        last_seq = max(last_seq, int(json.loads(ln).get("seq") or 0))
+                    except Exception:
+                        last_seq += 1
+            except Exception:
+                pass
+        self.seq = last_seq
         self.snap = {"job_id": jid, "status": "running", "created_at": meta.get("created_at"), "started_at": now(),
                      "finished_at": None, "updated_at": now(), "current_phase": None, "overall_progress": 0.0,
                      "strategy_ref": meta["strategy_ref"], "strategy_name": meta["strategy_name"], "symbol": meta["symbol"],
@@ -228,7 +263,7 @@ class JobState:
                                                            "metrics": {}, "started_at": None, "finished_at": None} for p in PHASES},
                      "live": {"trades": 0, "cum_r": 0.0, "progress": 0.0}, "metrics": None, "verdict": None,
                      "verdict_detail": None, "council": {"status": "not_needed"}, "log": [], "error": None, "pid": os.getpid()}
-        self.events = open(self.dir / "events.jsonl", "a", encoding="utf-8", buffering=1)
+        self.events = open(ev_path, "a", encoding="utf-8", buffering=1)
         self._alive = True
         threading.Thread(target=self._beat, daemon=True).start()
         self.flush(force=True)
