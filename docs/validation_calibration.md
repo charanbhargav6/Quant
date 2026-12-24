@@ -1,0 +1,13 @@
+# Validation Calibration Log
+
+Tracks `tools/validator_calibration.py` false-pass rates (`noise`, `mined`) and edge detection power across batches per `EXECUTION_PLAN.md` §0.4.
+
+## Baseline (`pre-audit-fixes` / `c757ab6`, Step 0.3)
+- **`noise` (`n=15`):** `0/15` ROBUST (`0.0%`; stopped at `monte_carlo: 8, backtest: 7`)
+- **`mined` (`n=9` in 90s budget):** `0/9` ROBUST (`0.0%`; stopped at `wfo: 6, monte_carlo: 3`)
+- **`edge` (`drift=0.0002`, `n=15`):** `0/15` ROBUST (`0.0%`)
+- **`edge` (`drift=0.0005`, `n=15`):** `0/15` ROBUST (`0.0%`; stopped at `sensitivity: 8, holdout: 6, multiple_testing: 1`)
+
+## Post-Batch 1 (AST/Sandbox, Store, Causality)
+- **`noise` (`n=15`):** `0/15` ROBUST (`0.0%`, 95% CI `[-0.0%, 20.4%]`; stopped at `monte_carlo: 8, backtest: 7`) — unchanged from baseline.
+- **`mined` (`n=9`):** `0/9` ROBUST (`0.0%`, 95% CI `[0.0%, 29.9%]`; stopped at `wfo: 6, monte_carlo: 3`) — unchanged from baseline.
