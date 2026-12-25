@@ -9,10 +9,18 @@ Simulates multiple BacktestContext instances sharing one equity pool, enforcing:
 """
 from __future__ import annotations
 
+import re
 import numpy as np
 import pandas as pd
 from .engine import BacktestContext, summarize
 from . import settings as S
+
+_FX_USD_FALLBACK = {
+    "USD": 1.0, "USDT": 1.0, "USDC": 1.0,
+    "EUR": 1.08, "GBP": 1.27, "AUD": 0.65, "NZD": 0.60,
+    "CAD": 0.72, "CHF": 1.12, "JPY": 1.0 / 150.0,
+    "SGD": 0.74, "HKD": 0.128, "SEK": 0.095, "NOK": 0.092,
+}
 
 
 class PortfolioBacktest:
@@ -58,7 +66,8 @@ class PortfolioBacktest:
             res = ctx.run(params=params_by_symbol.get(sym), **run_kw)
             per_sym_raw[sym] = res
             t_idx = pd.to_datetime(ctx.t, unit="ns", utc=True)
-            s = pd.Series(ctx.C, index=t_idx).pct_change()
+            s = pd.Series(ctx.C, index=t_idx)
+            s = s[~s.index.duplicated(keep="last")]
             close_series[sym] = s
             # Build causal bar-level strategy return series for same-symbol orthogonal strategy correlation
             realized = np.zeros(ctx.n, dtype=float)
@@ -76,12 +85,13 @@ class PortfolioBacktest:
             bar_r = np.empty(ctx.n, dtype=float)
             bar_r[0] = eq_v[0]
             bar_r[1:] = np.diff(eq_v)
-            strat_ret_series[sym] = pd.Series(bar_r, index=t_idx)
+            s_r = pd.Series(bar_r, index=t_idx)
+            strat_ret_series[sym] = s_r[~s_r.index.duplicated(keep="last")]
 
-        ret_df = pd.DataFrame(close_series).sort_index().fillna(0.0)
-        ret_ns = ret_df.index.asi8
-        ret_cols = {col: ret_df[col].to_numpy(dtype=float) for col in ret_df.columns}
-        sret_df = pd.DataFrame(strat_ret_series).reindex(ret_df.index).fillna(0.0)
+        close_df = pd.DataFrame(close_series).sort_index()
+        ret_ns = close_df.index.asi8
+        close_cols = {col: close_df[col].to_numpy(dtype=float) for col in close_df.columns}
+        sret_df = pd.DataFrame(strat_ret_series).reindex(close_df.index)
         sret_cols = {col: sret_df[col].to_numpy(dtype=float) for col in sret_df.columns}
         cand = []
         for sym, res in per_sym_raw.items():
@@ -104,9 +114,22 @@ class PortfolioBacktest:
             if explicit_rate is not None and float(explicit_rate) > 0:
                 return float(explicit_rate)
             base_s = self._base_sym.get(sym, sym)
-            su = str(base_s or "").upper().replace("/", "")
+            su = re.sub(r"[^A-Z0-9]", "", str(base_s or "").upper().split("=")[0])
             if len(su) >= 6 and su.startswith("USD") and not su.startswith("USDT") and px > 0:
                 return 1.0 / float(px)
+            if len(su) == 6 and su[:3].isalpha() and su[3:6].isalpha():
+                b_ccy, q_ccy = su[:3], su[3:6]
+                if q_ccy not in ("USD",):
+                    for osym, octx in self.contexts.items():
+                        ob = re.sub(r"[^A-Z0-9]", "", str(self._base_sym.get(osym, osym) or "").upper().split("=")[0])
+                        if ob == f"USD{q_ccy}" and len(octx.C) and octx.C[-1] > 0:
+                            return 1.0 / float(octx.C[-1])
+                        if ob == f"{q_ccy}USD" and len(octx.C) and octx.C[-1] > 0:
+                            return float(octx.C[-1])
+                    if b_ccy in _FX_USD_FALLBACK and px > 0:
+                        return _FX_USD_FALLBACK[b_ccy] / float(px)
+                    if q_ccy in _FX_USD_FALLBACK:
+                        return _FX_USD_FALLBACK[q_ccy]
             return 1.0
 
         def _corr(sym_a: str, sym_b: str, ts_ns: int) -> float:
@@ -116,18 +139,28 @@ class PortfolioBacktest:
                 self.corr_mode == "strategy_returns"
                 or (self.corr_mode == "auto" and self._base_sym.get(sym_a) == self._base_sym.get(sym_b))
             )
-            cols = sret_cols if use_strat else ret_cols
             win = max(self.corr_window_bars, 500) if use_strat else self.corr_window_bars
-            a_arr = cols.get(sym_a); b_arr = cols.get(sym_b)
-            if a_arr is None or b_arr is None:
-                return 0.0
             end_i = int(np.searchsorted(ret_ns, int(ts_ns), side="right"))
-            start_i = max(0, end_i - win)
-            if end_i - start_i < 10:
-                return 0.0
-            xa = a_arr[start_i:end_i]; xb = b_arr[start_i:end_i]
-            if use_strat and (int(np.count_nonzero(xa)) < 5 or int(np.count_nonzero(xb)) < 5):
-                return 0.0
+            if use_strat:
+                a_arr = sret_cols.get(sym_a); b_arr = sret_cols.get(sym_b)
+                if a_arr is None or b_arr is None:
+                    return 0.0
+                mask = np.isfinite(a_arr[:end_i]) & np.isfinite(b_arr[:end_i])
+                xa = a_arr[:end_i][mask][-win:]
+                xb = b_arr[:end_i][mask][-win:]
+                if len(xa) < 10 or int(np.count_nonzero(xa)) < 5 or int(np.count_nonzero(xb)) < 5:
+                    return 0.0
+            else:
+                ca = close_cols.get(sym_a); cb = close_cols.get(sym_b)
+                if ca is None or cb is None:
+                    return 0.0
+                mask = np.isfinite(ca[:end_i]) & np.isfinite(cb[:end_i])
+                ca_c = ca[:end_i][mask][-(win + 1):]
+                cb_c = cb[:end_i][mask][-(win + 1):]
+                if len(ca_c) < 11:
+                    return 0.0
+                xa = np.diff(ca_c) / np.maximum(ca_c[:-1], 1e-12)
+                xb = np.diff(cb_c) / np.maximum(cb_c[:-1], 1e-12)
             sa = float(np.std(xa, ddof=1)); sb = float(np.std(xb, ddof=1))
             if sa <= 1e-12 or sb <= 1e-12:
                 return 0.0
@@ -136,10 +169,10 @@ class PortfolioBacktest:
 
         for t in cand:
             t_open = int(t["t"])
-            # Retire closed positions before evaluating new candidate
+            # Retire strictly earlier closed positions before evaluating new candidate (same-bar exits remain open)
             still = []
             for act in active:
-                if act["x"] <= t_open:
+                if act["x"] < t_open:
                     if self.sizing_mode == "compounding":
                         equity = max(0.0, equity + act["_pnl_usd"])
                 else:
@@ -195,7 +228,8 @@ class PortfolioBacktest:
             if self.sizing_mode == "compounding":
                 equity = max(0.0, equity + act["_pnl_usd"])
 
-        eff_risk = float(over.get("risk_per_trade", S.RISK_PER_TRADE))
+        default_risk = float(getattr(next(iter(per_sym_raw.values()))["cfg"], "risk_per_trade", S.RISK_PER_TRADE))
+        eff_risk = float(over.get("risk_per_trade", default_risk))
         metrics = summarize(accepted, risk=eff_risk)
         metrics["live_parity"] = False
         metrics["backtest_only"] = True
@@ -203,6 +237,7 @@ class PortfolioBacktest:
         if self.sizing_mode == "compounding":
             metrics["ending_equity"] = round(equity, 2)
             metrics["compounded_return_pct"] = round(((equity - self.deposit) / max(1e-9, self.deposit)) * 100.0, 2)
+            metrics["return_pct"] = metrics["compounded_return_pct"]
         by_symbol = {
             sym: summarize([t for t in accepted if t["sym"] == sym], risk=eff_risk)
             for sym in self.contexts

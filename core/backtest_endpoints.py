@@ -205,7 +205,10 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
 
     @app.route("/api/backtests", methods=["GET"])
     def bt_list():
-        limit = max(1, min(100, int(request.args.get("limit", 50))))
+        try:
+            limit = max(1, min(100, int(request.args.get("limit", 50))))
+        except (TypeError, ValueError):
+            return jsonify({"error": "limit must be an integer"}), 400
         return jsonify({"jobs": [_public(j) for j in store.list_jobs(limit)]})
 
     @app.route("/api/backtests/run", methods=["POST"])
@@ -270,6 +273,23 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             if not friction_profile and _stress_default and b.get("strict_stress"):
                 friction_profile = "conservative"
 
+            preflight = None
+            try:
+                from backtesting.pipeline.runner import preflight_wfo_days
+                bm_pre = S.BAR_MINUTES_MAP.get(tf) if tf and tf != "auto" else None
+                if bm_pre is None:
+                    sym_hint = (b.get("symbol") or (symbols_raw[0] if symbols_raw else None) or None)
+                    p_strat, p_info = strat_mod.resolve(ref, sym_hint)
+                    decl_tf = str(getattr(p_strat, "TIMEFRAME", None) or p_info.get("timeframe") or "15m").strip().lower()
+                    bm_pre = S.BAR_MINUTES_MAP.get(decl_tf, S.BAR_MINUTES)
+                preflight = preflight_wfo_days(days, bm_pre)
+                if not preflight["ok"] and bool(b.get("strict_preflight") or b.get("reject_short_wfo")):
+                    return jsonify({"error": preflight["message"], "preflight": preflight}), 400
+            except strat_mod.StrategyNotBacktestable:
+                raise
+            except Exception as _pf_exc:
+                log.debug("WFO preflight skipped: %s", _pf_exc)
+
             jid = submit_backtest(
                 ref, (b.get("symbol") or None), days,
                 strategy_refs=strategy_refs or None,
@@ -300,7 +320,12 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             return jsonify({"error": str(e)}), 422
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
-        return jsonify({"job_id": jid, "status": "queued"}), 202
+        resp_body = {"job_id": jid, "status": "queued"}
+        if preflight is not None:
+            resp_body["preflight"] = preflight
+            if not preflight.get("ok", True):
+                resp_body["preflight_warning"] = preflight["message"]
+        return jsonify(resp_body), 202
 
     @app.route("/api/backtests/<job_id>")
     def bt_get(job_id):

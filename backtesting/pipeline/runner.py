@@ -10,7 +10,7 @@ State machine
                                                     -> verdict ROBUST | FAILED_<phase> | INCONCLUSIVE  [status=completed]
 Nothing here ever edits core/strategy_registry.py: promotion to live_ready stays a human decision.
 """
-import argparse, hashlib, inspect, json, logging, os, sys, time, traceback
+import argparse, hashlib, inspect, json, logging, math, os, sys, time, traceback
 from datetime import datetime, timezone
 from pathlib import Path
 try:
@@ -283,20 +283,106 @@ def _daily_sharpe_from_trades(trades: list, all_day_ords: list) -> float:
     return float((np.mean(arr) / sd) * np.sqrt(252.0))
 
 
+def preflight_wfo_days(days: int, bar_minutes: int = None) -> dict:
+    """Validate whether calendar `days` spans enough history for >= MIN_WINDOWS WFO folds at `bar_minutes`."""
+    bm = int(bar_minutes or S.BAR_MINUTES)
+    is_d, oos_d = S.wfo_window_days_for_tf(bm)
+    min_w = int(S.WFO.get("MIN_WINDOWS", 3))
+    warmup_d = max(1, int(math.ceil((300 * bm) / 1440.0)))
+    min_days_needed = is_d + min_w * oos_d + warmup_d
+    ok = int(days) >= min_days_needed
+    msg = (
+        f"WFO history OK ({days}d >= {min_days_needed}d at {bm}m)"
+        if ok
+        else f"WFO requires >= {min_days_needed} days at {bm}m (IS {is_d}d + {min_w}x{oos_d}d OOS + {warmup_d}d warmup); got {days}d"
+    )
+    return {
+        "ok": ok,
+        "days": int(days),
+        "bar_minutes": bm,
+        "is_days": is_d,
+        "oos_days": oos_d,
+        "min_windows": min_w,
+        "min_days_needed": min_days_needed,
+        "message": msg,
+    }
+
+
+def _load_aux_data_for_strategy(
+    symbol: str, strat, days: int, opts: dict, bar_minutes: int, d1_mode: str,
+    contract_override, start_date, end_date, cancel, st=None,
+) -> dict:
+    """Load declared AUX_SYMBOLS and economic blackout events for a single strategy/symbol context."""
+    aux_data = {}
+    aux_syms = list(opts.get("aux_symbols") or getattr(strat, "AUX_SYMBOLS", ()) or ())
+    for asym in aux_syms:
+        if not asym or asym == symbol:
+            continue
+        try:
+            a_dp = (opts.get("data_paths") or {}).get(asym) if isinstance(opts.get("data_paths"), dict) else None
+            abars, _, _, _ = _load_symbol_data(
+                asym, days, opts, a_dp, bar_minutes, d1_mode, contract_override, start_date, end_date, cancel
+            )
+            if abars is not None and not abars.empty:
+                aux_data[asym] = abars
+        except Exception as _ax:
+            if st is not None:
+                st.log(f"aux symbol {asym} load failed: {_ax}", "warn")
+    if opts.get("econ_events"):
+        aux_data["econ_events"] = list(opts["econ_events"])
+    elif opts.get("use_econ_events") or opts.get("enforce_econ_blackout") or (getattr(strat, "EXECUTION_RULES", {}) or {}).get("enforce_econ_blackout"):
+        try:
+            econ_ev = ds.load_econ_events(symbol, start=start_date, end=end_date)
+            if econ_ev:
+                aux_data["econ_events"] = econ_ev
+        except Exception as _ex:
+            if st is not None:
+                st.log(f"econ_events load failed: {_ex}", "warn")
+    return aux_data
+
+
 def _legs_individually_validated(leg_info_map: dict) -> bool:
-    """Return True only if every (strategy_ref, symbol) leg has a completed ROBUST full validation job."""
+    """Return True only if every leg matches a completed ROBUST full job on code_hash, params, timeframe, and holdout_hash."""
     try:
-        jobs = store.list_jobs(200)
+        jobs = store.list_jobs(1000)
     except Exception:
         return False
-    passed_pairs = {
-        (j.get("strategy_ref"), j.get("symbol"))
-        for j in jobs
+    robust_jobs = [
+        j for j in jobs
         if j.get("status") == "completed"
         and j.get("verdict") == "ROBUST"
         and ((j.get("summary") or {}).get("validation_level") in (None, "full"))
-    }
-    return all((v["strategy_ref"], v["symbol"]) in passed_pairs for v in leg_info_map.values())
+    ]
+    for leg in leg_info_map.values():
+        matched = False
+        leg_tf = leg.get("timeframe")
+        leg_ch = leg.get("code_hash")
+        leg_ph = store._hash_obj(leg.get("params") or {}) if leg.get("params") is not None else None
+        leg_hh = leg.get("holdout_hash")
+        for j in robust_jobs:
+            if j.get("strategy_ref") != leg.get("strategy_ref") or j.get("symbol") != leg.get("symbol"):
+                continue
+            prov = j.get("provenance") or {}
+            if leg_tf is not None and prov.get("timeframe") != leg_tf:
+                continue
+            if leg_ch is not None and prov.get("code_hash") != leg_ch:
+                continue
+            if leg_ph is not None:
+                j_params = prov.get("resolved_strategy_params")
+                if j_params is None or store._hash_obj(j_params) != leg_ph:
+                    continue
+            if leg_hh is not None:
+                j_hh = prov.get("holdout_hash")
+                if j_hh is None:
+                    snap = store.read_snapshot(j["id"]) or {}
+                    j_hh = ((snap.get("holdout") or {}).get("audit") or {}).get("holdout_hash")
+                if j_hh != leg_hh:
+                    continue
+            matched = True
+            break
+        if not matched:
+            return False
+    return True
 
 
 def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, symbols: list[str], cancel, strategy_refs: list[str] = None):
@@ -311,9 +397,9 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     _deposit = float(opts.get("deposit", 10000))
     _leverage = int(opts.get("leverage", 100))
     _sizing_mode = str(opts.get("sizing_mode") or "additive_r")
-    _max_open = int(opts.get("max_total_open") or max(5, len(srefs) * 2))
-    _max_heat = float(opts.get("max_portfolio_heat_r") or max(4.0, float(_max_open)))
-    _max_corr = float(opts.get("max_corr") or 0.85)
+    _max_open = int(opts["max_total_open"]) if opts.get("max_total_open") is not None else max(5, len(srefs) * 2)
+    _max_heat = float(opts["max_portfolio_heat_r"]) if opts.get("max_portfolio_heat_r") is not None else max(4.0, float(_max_open))
+    _max_corr = float(opts["max_corr"]) if opts.get("max_corr") is not None else 0.85
     _d1_mode = opts.get("d1_mode") or S.D1_ROLLOVER_MODE
     _contract_override = opts.get("contract_size")
     _tf_opt = str(opts.get("timeframe") or "").strip().lower()
@@ -368,16 +454,22 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             return
         eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
         fric = _resolve_friction(sym, opts, eff_csize is not None and float(eff_csize) > 0)
+        leg_aux = _load_aux_data_for_strategy(
+            sym, sym_strat, days, opts, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel, st=st
+        )
         ctx = BacktestContext(
             bars, sym, sym_strat, contract_size=eff_csize,
             deposit=_deposit, leverage=_leverage,
             commission_per_lot=fric["commission_per_lot"], slippage_frac=fric["slippage_frac"],
             bar_minutes=bar_minutes, d1_mode=_d1_mode,
+            aux_data=leg_aux or None,
         )
-        ctx.base_cfg = ctx.config(**_swap_cost_kwargs(fric))
+        _econ_over = {"enforce_econ_blackout": bool(opts["enforce_econ_blackout"])} if "enforce_econ_blackout" in opts else {}
+        ctx.base_cfg = ctx.config(**_swap_cost_kwargs(fric), **_econ_over)
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
         _cz_seed = int(hashlib.sha256(f"{job['id']}|{sym}|{len(bars)}".encode()).hexdigest()[:8], 16) % (2 ** 31)
-        cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed, bar_minutes=bar_minutes)
+        cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed,
+                             bar_minutes=bar_minutes, aux_data=leg_aux or None)
         if not cz["ok"]:
             st.phase_done("data", "fail", metrics={"quality": qual_map, "causality": {leg_key: cz}})
             for p in PHASES[1:]: st.phase_done(p, "skipped")
@@ -385,7 +477,17 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             return
         contexts[leg_key] = ctx
         bars_map[leg_key] = bars
-        leg_info_map[leg_key] = {"strategy_ref": sref, "strategy_name": sym_info["name"], "symbol": sym, "timeframe": tf_label}
+        _fr = store.get_frozen_holdout(sym, tf_label)
+        _hh = HO.holdout_key(sym, tf_label, _fr["holdout_start"], _fr["holdout_end"]) if _fr else None
+        leg_info_map[leg_key] = {
+            "strategy_ref": sref,
+            "strategy_name": sym_info["name"],
+            "symbol": sym,
+            "timeframe": tf_label,
+            "code_hash": _compute_code_hash(sym_strat),
+            "params": dict(sym_strat.params),
+            "holdout_hash": _hh,
+        }
 
     tf_label = primary_tf_label or "15m"
     bar_minutes = primary_bar_minutes
@@ -408,8 +510,12 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     m["leverage"] = _leverage
     m["by_symbol"] = pf_res["by_symbol"]
     m["skipped_portfolio"] = pf_res["skipped_portfolio"]
-    m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
-    m["ending_balance_usd"] = m.get("ending_equity", round(_deposit + m["net_profit_usd"], 2))
+    if "ending_equity" in m:
+        m["ending_balance_usd"] = round(float(m["ending_equity"]), 2)
+        m["net_profit_usd"] = round(float(m["ending_balance_usd"]) - _deposit, 2)
+    else:
+        m["net_profit_usd"] = round(_deposit * (m.get("return_pct", 0.0) / 100.0), 2)
+        m["ending_balance_usd"] = round(_deposit + m["net_profit_usd"], 2)
 
     # Build per-strategy metrics, correlation matrix, and comparable daily-return diversification benefit
     by_strategy = {}
@@ -493,17 +599,18 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
         return
 
     cancel(); st.phase_start("monte_carlo", "portfolio trade-sequence bootstrap")
-    mc = P.run_monte_carlo(pf_res["trades"], lambda f, msg="": st.phase_progress("monte_carlo", f, msg), cancel)
+    _pf_risk = float(opts.get("risk_per_trade") or next(iter(contexts.values())).base_cfg.risk_per_trade)
+    mc = P.run_monte_carlo(pf_res["trades"], lambda f, msg="": st.phase_progress("monte_carlo", f, msg), cancel, risk=_pf_risk)
     st.phase_done("monte_carlo", mc["status"].lower(), checks=mc["checks"], metrics=mc.get("metrics", {}), reason=mc.get("reason"))
 
     p_ctx = contexts[primary_leg]
     cancel(); st.phase_start("wfo", f"walk-forward on primary leg ({primary_leg})")
     wf = P.run_wfo(p_ctx, lambda f, msg="": st.phase_progress("wfo", f, msg), cancel)
-    st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"))
+    st.phase_done("wfo", wf["status"].lower(), checks=wf["checks"], metrics=wf.get("metrics", {}), reason=wf.get("reason"), detail={"windows": wf.get("windows", [])})
 
     cancel(); st.phase_start("sensitivity", f"parameter sensitivity on primary leg ({primary_leg})")
     se = P.run_sensitivity(p_ctx, lambda f, msg="": st.phase_progress("sensitivity", f, msg), cancel)
-    st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"], metrics=se.get("metrics", {}), reason=se.get("reason"))
+    st.phase_done("sensitivity", se["status"].lower(), checks=se["checks"], metrics=se.get("metrics", {}), reason=se.get("reason"), detail={"params": se.get("params", []), "regimes": se.get("regimes", [])})
 
     stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
     failed = [k for k, v in stat.items() if v == "FAIL"]
@@ -581,6 +688,9 @@ def run_job(jid):
         if tf_mismatch:
             st.log(f"Timeframe mismatch: job runs '{tf_label}' while strategy declares TIMEFRAME='{decl_tf}'", "warn")
         bar_minutes = S.BAR_MINUTES_MAP.get(tf_label, S.BAR_MINUTES)
+        _wfo_pre = preflight_wfo_days(days, bar_minutes)
+        if not _wfo_pre["ok"]:
+            st.log(_wfo_pre["message"], "warn")
 
         # ── Phase 0 · data ────────────────────────────────────────────────
         _data_path = (opts.get("data_path") or "").strip() or None
@@ -620,29 +730,9 @@ def run_job(jid):
             _fric = _resolve_friction(symbol, opts, eff_csize is not None and float(eff_csize) > 0)
             _commission_lot = _fric["commission_per_lot"]
             _slippage_frac = _fric["slippage_frac"]
-            aux_data = {}
-            aux_syms = list(opts.get("aux_symbols") or getattr(strat, "AUX_SYMBOLS", ()) or ())
-            for asym in aux_syms:
-                if not asym or asym == symbol:
-                    continue
-                try:
-                    a_dp = (opts.get("data_paths") or {}).get(asym) if isinstance(opts.get("data_paths"), dict) else None
-                    abars, aq, _, _ = _load_symbol_data(
-                        asym, days, opts, a_dp, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel
-                    )
-                    if abars is not None and not abars.empty:
-                        aux_data[asym] = abars
-                except Exception as _ax:
-                    st.log(f"aux symbol {asym} load failed: {_ax}", "warn")
-            if opts.get("econ_events"):
-                aux_data["econ_events"] = list(opts["econ_events"])
-            elif opts.get("use_econ_events") or opts.get("enforce_econ_blackout") or (getattr(strat, "EXECUTION_RULES", {}) or {}).get("enforce_econ_blackout"):
-                try:
-                    econ_ev = ds.load_econ_events(symbol, start=_start_date, end=_end_date)
-                    if econ_ev:
-                        aux_data["econ_events"] = econ_ev
-                except Exception as _ex:
-                    st.log(f"econ_events load failed: {_ex}", "warn")
+            aux_data = _load_aux_data_for_strategy(
+                symbol, strat, days, opts, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel, st=st
+            )
             ctx = BacktestContext(bars, symbol, strat, contract_size=eff_csize,
                                  deposit=_deposit, leverage=_leverage,
                                  commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
@@ -847,7 +937,7 @@ def run_job(jid):
         # ── Phases 2-4 (use _is_ctx so final holdout stays untouched when holdout_isolate=True) ──
         notify_progress = lambda ph: (lambda f, msg="": st.phase_progress(ph, f, msg))
         cancel(); st.phase_start("monte_carlo", "bootstrap · block bootstrap · missed fills · cost stress")
-        mc = P.run_monte_carlo(res["trades"], notify_progress("monte_carlo"), cancel)
+        mc = P.run_monte_carlo(res["trades"], notify_progress("monte_carlo"), cancel, risk=_is_ctx.base_cfg.risk_per_trade)
         st.phase_done("monte_carlo", mc["status"].lower(), checks=mc["checks"], metrics=mc.get("metrics", {}), reason=mc.get("reason"))
         cancel(); st.phase_start("wfo", "rolling in-sample optimisation → out-of-sample test")
         def _wfo_trial_cb(window, split, params, metrics, trades):
@@ -914,6 +1004,9 @@ def run_job(jid):
                 _holdout_audit = _holdout_res["audit"]
                 stat["holdout"] = _holdout_res["status"]
                 st.snap["holdout"] = {k: _holdout_res[k] for k in ("status", "checks", "metrics", "audit", "reason")}
+                if _holdout_audit and _holdout_audit.get("holdout_hash"):
+                    provenance["holdout_hash"] = _holdout_audit["holdout_hash"]
+                    store.update_job(jid, provenance=provenance)
                 if _holdout_audit["tainted"]:
                     st.log(f"WARNING: holdout {_holdout_audit['holdout_hash']} already used by this lineage (peek #{_holdout_audit['eval_index']})", "warn")
             st.flush(True)
