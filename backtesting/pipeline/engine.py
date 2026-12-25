@@ -11,12 +11,56 @@ Differences from the legacy harness (backtesting/verify_hybrid_backtest.py) — 
   6. Trades whose friction exceeds MAX_COST_R of one R are skipped (untradeable in practice).
 Signals are produced by Strategy.generate() once per parameter set and cached.
 """
+import re
 from dataclasses import dataclass, field, replace
 import numpy as np
 import pandas as pd
 from . import settings as S
 from .gates import get_struct_dir as _get_struct_dir, in_kill_zone as _in_kill_zone
 from .strategies import Strategy, Signals, has_custom_execution_fields
+
+_APPROX_USD_PER_CCY = {
+    "USD": 1.0,
+    "EUR": 1.08,
+    "GBP": 1.27,
+    "AUD": 0.65,
+    "NZD": 0.60,
+    "CHF": 1.13,
+    "CAD": 0.73,
+    "JPY": 1.0 / 150.0,
+    "SGD": 0.74,
+    "HKD": 1.0 / 7.8,
+    "NOK": 0.095,
+    "SEK": 0.096,
+    "MXN": 0.052,
+    "ZAR": 0.055,
+    "TRY": 0.030,
+    "CNH": 0.138,
+    "CNY": 0.138,
+}
+
+
+def quote_to_account_rate(symbol: str, entry_px: float, explicit_rate=None) -> float:
+    """Convert 1 unit of instrument quote currency into USD account currency."""
+    if explicit_rate is not None and float(explicit_rate) > 0:
+        return float(explicit_rate)
+    sym_u = str(symbol or "").upper().strip()
+    for sfx in ("=X", "/", "-", "#"):
+        sym_u = sym_u.replace(sfx, "")
+    sym_u = re.sub(r"\.(M|R|PRO|RAW|ECN)$", "", sym_u)
+    if sym_u.endswith(("USDT", "USDC")):
+        return 1.0
+    if len(sym_u) == 6 and sym_u.isalpha():
+        base, quote = sym_u[:3], sym_u[3:6]
+        if quote == "USD":
+            return 1.0
+        if base == "USD":
+            return (1.0 / float(entry_px)) if entry_px > 0 else 1.0
+        if base in _APPROX_USD_PER_CCY and entry_px > 0:
+            return _APPROX_USD_PER_CCY[base] / float(entry_px)
+        if quote in _APPROX_USD_PER_CCY:
+            return _APPROX_USD_PER_CCY[quote]
+    return 1.0
 
 try:
     from config.config import PARTIAL_BOOKING, get_asset_params, get_effective_min_confidence
@@ -415,13 +459,7 @@ class BacktestContext:
         equity = float(self.deposit)
 
         def _quote_to_acct(entry_px: float) -> float:
-            if cfg.quote_ccy_rate is not None and float(cfg.quote_ccy_rate) > 0:
-                return float(cfg.quote_ccy_rate)
-            sym_u = str(self.symbol or "").upper().replace("/", "")
-            # For USD-base FX pairs (e.g. USDJPY, USDCAD, USDCHF), quote currency is JPY/CAD/CHF -> 1/price USD
-            if len(sym_u) >= 6 and sym_u.startswith("USD") and not sym_u.startswith("USDT") and entry_px > 0:
-                return 1.0 / float(entry_px)
-            return 1.0
+            return quote_to_account_rate(self.symbol, entry_px, cfg.quote_ccy_rate)
 
         def _used_margin():
             if not is_compound or not self.contract_size:
@@ -468,26 +506,33 @@ class BacktestContext:
                     slip_px = 0.5 * (float(self.BAR_SLIPPAGE[eb]) + float(self.BAR_SLIPPAGE[exit_bar]))
                 else:
                     slip_px = 0.5 * cfg.slippage_frac * (sp_arr[eb] + sp_arr[exit_bar])
+                extra_spread_px = 0.0
                 if ask_exit_mode:
                     # Entry spread already paid in entry Ask for longs; exit Ask paid in raw_exit_px for shorts
                     frict_base = slip_px + cfg.commission_px
                     # If not ask_short_triggers, short raw_exit_px is Bid so charge exit spread explicitly
                     if pos["d"] < 0 and not cfg.ask_short_triggers and cfg.use_exit_spread:
                         frict_base += sp_arr[exit_bar]
+                    if abs(cfg.cost_mult - 1.0) > 1e-12:
+                        if pos["d"] > 0:
+                            extra_spread_px = (cfg.cost_mult - 1.0) * sp_arr[eb]
+                        elif cfg.ask_short_triggers:
+                            extra_spread_px = (cfg.cost_mult - 1.0) * sp_arr[exit_bar]
                 else:
                     frict_base = sp_arr[eb] + slip_px + cfg.commission_px
             else:
                 frict_base = 0.0
+                extra_spread_px = 0.0
             if cfg.apply_costs:
                 swap_days = _count_rollover_days(self.t[eb], self.t[exit_bar], cfg.triple_wednesday_swap)
                 swap_r = swap_days * (cfg.swap_long_per_day_r if pos["d"] > 0 else cfg.swap_short_per_day_r)
             else:
                 swap_r = 0.0
-            cost_r = cfg.cost_mult * (frict_base / pos["r"]) + swap_r
+            cost_r = (cfg.cost_mult * frict_base + extra_spread_px) / pos["r"] + swap_r
             sm = pos["size_mult"]
             lots = pos["lots"]
+            q_rate = _quote_to_acct(pos["entry"]) if (is_compound and self.contract_size and lots is not None) else 1.0
             if is_compound and self.contract_size and lots is not None:
-                q_rate = _quote_to_acct(pos["entry"])
                 pnl_usd = (realized_gross - cost_r) * pos["r"] * lots * self.contract_size * q_rate
                 eq_before = max(1e-9, pos["eq_entry"])
                 net_r = pnl_usd / max(1e-9, eq_before * cfg.risk_per_trade)
@@ -515,6 +560,8 @@ class BacktestContext:
             if is_compound:
                 tr_row["pnl_usd"] = round(float(pnl_usd), 2)
                 tr_row["equity_after"] = round(float(equity), 2)
+                tr_row["eq_entry"] = round(float(pos["eq_entry"]), 2)
+                tr_row["quote_ccy_rate"] = round(float(q_rate), 8)
             trades.append(tr_row)
 
         def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, lots):
@@ -740,8 +787,12 @@ class BacktestContext:
         skipped = dict(kill_zone=0, mtf=0, bias=0, confidence=0, grade=0, position_open=0, cost=0, data_gap=0, bad_atr=0)
 
         live_parity, unsupported = detect_live_parity(self.strategy, sig, cfg, self.aux_data)
+        custom_exec = has_custom_execution_fields(sig)
         need_general = (
             (not live_parity)
+            or bool(custom_exec)
+            or cfg.eod_flatten
+            or (sig.slippage_px is not None and np.any(np.isfinite(sig.slippage_px)))
             or cfg.ask_short_triggers or cfg.use_exit_spread or cfg.use_spread_max
             or cfg.swap_long_per_day_r != 0.0 or cfg.swap_short_per_day_r != 0.0
         )
@@ -800,41 +851,70 @@ def _compute_mtm_stats(trades, ctx, risk: float):
     n_bars = ctx.n
     if n_bars < 2 or not trades:
         return None
-    eq_close = np.zeros(n_bars, dtype=float)
-    realized_by_bar = np.zeros(n_bars, dtype=float)
-    open_float = np.zeros(n_bars, dtype=float)
-    worst_bar_float = np.zeros(n_bars, dtype=float)
-    for t in trades:
-        eb = int(t.get("e", int(t["i"]) + 1))
-        xb = int(t.get("xb", min(n_bars - 1, eb + max(0, int(t.get("bars", 1)) - 1))))
-        xb = max(eb, min(n_bars - 1, xb))
-        realized_by_bar[xb] += float(t["r"])
-        ep = float(t.get("ep") or ctx.O[eb])
-        rd = float(t.get("sl_dist") or 0.0)
-        d = int(t["d"])
-        if rd > 0 and xb > eb:
-            if t.get("pnl_usd") is not None and getattr(ctx, "contract_size", None) and t.get("size"):
-                eq_before = max(1e-9, float(t.get("equity_after", 0.0)) - float(t["pnl_usd"]))
-                eff_mult = (float(t["size"]) * rd * float(ctx.contract_size)) / max(1e-9, eq_before * risk)
-            else:
-                eff_mult = float(t.get("size_mult", 1.0))
-            # Floating unrealized R while trade is open prior to exit bar xb
-            sl = slice(eb, xb)
-            flt_c = (d * (ctx.C[sl] - ep) / rd) * eff_mult
-            open_float[sl] += flt_c
-            adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
-            worst_bar_float[sl] += (d * (adv_px - ep) / rd) * eff_mult
-    realized_cum = np.cumsum(realized_by_bar)
-    eq_close = realized_cum + open_float
-    eq_low = realized_cum + np.minimum(open_float, worst_bar_float)
-    eq_low[0] = min(0.0, eq_low[0])
-    peak = np.maximum.accumulate(np.maximum(eq_close, 0.0))
-    mtm_dd_r = float(np.max(peak - np.minimum(eq_close, eq_low)))
+    is_comp = any(t.get("pnl_usd") is not None and t.get("equity_after") is not None for t in trades)
     ts_days = pd.to_datetime(ctx.t, unit="ns", utc=True).normalize()
-    s_eq = pd.Series(eq_close * risk, index=ts_days).groupby(level=0).last()
-    s_ret = s_eq.diff().fillna(s_eq.iloc[0])
+    if is_comp:
+        first_t = min(trades, key=lambda tr: int(tr.get("x", 0)))
+        init_eq = float(getattr(ctx, "deposit", 0.0) or first_t.get("eq_entry") or (float(first_t["equity_after"]) - float(first_t["pnl_usd"])))
+        init_eq = max(1e-9, init_eq)
+        realized_usd = np.zeros(n_bars, dtype=float)
+        flt_usd = np.zeros(n_bars, dtype=float)
+        worst_usd = np.zeros(n_bars, dtype=float)
+        for t in trades:
+            eb = int(t.get("e", int(t["i"]) + 1))
+            xb = int(t.get("xb", min(n_bars - 1, eb + max(0, int(t.get("bars", 1)) - 1))))
+            xb = max(eb, min(n_bars - 1, xb))
+            realized_usd[xb] += float(t["pnl_usd"])
+            ep = float(t.get("ep") or ctx.O[eb])
+            rd = float(t.get("sl_dist") or 0.0)
+            d = int(t["d"])
+            if rd > 0 and xb > eb and getattr(ctx, "contract_size", None) and t.get("size"):
+                q_rate = quote_to_account_rate(getattr(ctx, "symbol", ""), ep, t.get("quote_ccy_rate"))
+                usd_per_px = float(t["size"]) * float(ctx.contract_size) * q_rate
+                sl = slice(eb, xb)
+                flt_usd[sl] += d * (ctx.C[sl] - ep) * usd_per_px
+                adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
+                worst_usd[sl] += d * (adv_px - ep) * usd_per_px
+        eq_usd_close = init_eq + np.cumsum(realized_usd) + flt_usd
+        eq_usd_low = init_eq + np.cumsum(realized_usd) + np.minimum(flt_usd, worst_usd)
+        eq_usd_low[0] = min(init_eq, eq_usd_low[0])
+        peak_usd = np.maximum.accumulate(np.maximum(eq_usd_close, init_eq))
+        mtm_dd_pct_val = float(np.max((peak_usd - np.minimum(eq_usd_close, eq_usd_low)) / np.maximum(1e-9, peak_usd)) * 100.0)
+        mtm_dd_r = mtm_dd_pct_val / max(1e-9, risk * 100.0)
+        s_eq = pd.Series(eq_usd_close, index=ts_days).groupby(level=0).last()
+        s_ret = s_eq.pct_change().fillna((s_eq.iloc[0] - init_eq) / init_eq)
+    else:
+        eq_close = np.zeros(n_bars, dtype=float)
+        realized_by_bar = np.zeros(n_bars, dtype=float)
+        open_float = np.zeros(n_bars, dtype=float)
+        worst_bar_float = np.zeros(n_bars, dtype=float)
+        for t in trades:
+            eb = int(t.get("e", int(t["i"]) + 1))
+            xb = int(t.get("xb", min(n_bars - 1, eb + max(0, int(t.get("bars", 1)) - 1))))
+            xb = max(eb, min(n_bars - 1, xb))
+            realized_by_bar[xb] += float(t["r"])
+            ep = float(t.get("ep") or ctx.O[eb])
+            rd = float(t.get("sl_dist") or 0.0)
+            d = int(t["d"])
+            if rd > 0 and xb > eb:
+                eff_mult = float(t.get("size_mult", 1.0))
+                # Floating unrealized R while trade is open prior to exit bar xb
+                sl = slice(eb, xb)
+                flt_c = (d * (ctx.C[sl] - ep) / rd) * eff_mult
+                open_float[sl] += flt_c
+                adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
+                worst_bar_float[sl] += (d * (adv_px - ep) / rd) * eff_mult
+        realized_cum = np.cumsum(realized_by_bar)
+        eq_close = realized_cum + open_float
+        eq_low = realized_cum + np.minimum(open_float, worst_bar_float)
+        eq_low[0] = min(0.0, eq_low[0])
+        peak = np.maximum.accumulate(np.maximum(eq_close, 0.0))
+        mtm_dd_r = float(np.max(peak - np.minimum(eq_close, eq_low)))
+        mtm_dd_pct_val = mtm_dd_r * risk * 100.0
+        s_eq = pd.Series(eq_close * risk, index=ts_days).groupby(level=0).last()
+        s_ret = s_eq.diff().fillna(s_eq.iloc[0])
     bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES)
-    has_weekends = bool(len(s_ret) > 5 and (s_ret.index.dayofweek >= 5).mean() > 0.15)
+    has_weekends = bool(len(s_ret) > 5 and (s_ret.index.dayofweek >= 5).mean() > 0.22)
     if bm >= 10080:
         ann_periods = 52.0
     elif has_weekends:
@@ -850,7 +930,7 @@ def _compute_mtm_stats(trades, ctx, risk: float):
     mtm_sortino = float(s_ret.mean() / down_dev * np.sqrt(ann_periods)) if down_dev > 0 else (99.0 if s_ret.mean() > 0 else 0.0)
     return {
         "mtm_max_dd_r": round(mtm_dd_r, 3),
-        "mtm_max_dd_pct": round(mtm_dd_r * risk * 100.0, 2),
+        "mtm_max_dd_pct": round(mtm_dd_pct_val, 2),
         "mtm_sharpe": round(mtm_sharpe, 2),
         "mtm_sortino": round(mtm_sortino, 2),
     }
@@ -867,19 +947,37 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
                 "yearly_breakdown": {}}
     r = np.array([t["r"] for t in trades]); rg = np.array([t["rg"] for t in trades])
     order = np.argsort([t["x"] for t in trades], kind="stable"); ro = r[order]
+    is_comp = any(t.get("pnl_usd") is not None and t.get("equity_after") is not None for t in trades)
     cum = np.cumsum(ro); peak = np.maximum.accumulate(np.maximum(cum, 0)); dd_r = float((peak - cum).max())
     gp, gl = r[r > 0].sum(), -r[r < 0].sum()
     sd = r.std(ddof=1) if n > 1 else 0.0
     xs = pd.to_datetime([trades[i]["x"] for i in order], unit="ns", utc=True).normalize()
-    daily = pd.Series(ro * risk, index=xs).groupby(level=0).sum()
+    if is_comp:
+        first_tr = trades[order[0]]
+        eq0 = float(first_tr.get("eq_entry") or (float(first_tr["equity_after"]) - float(first_tr["pnl_usd"])))
+        eq0 = max(1e-9, eq0)
+        eq_end_arr = np.array([float(trades[i]["equity_after"]) for i in order], dtype=float)
+        eq_curve = np.concatenate([[eq0], eq_end_arr])
+        eq_peak = np.maximum.accumulate(eq_curve)
+        max_dd_pct_val = round(float(np.max((eq_peak - eq_curve) / np.maximum(1e-9, eq_peak)) * 100.0), 2)
+        eq_daily = pd.Series(eq_end_arr, index=xs).groupby(level=0).last()
+        full_eq = eq_daily.reindex(pd.date_range(eq_daily.index.min(), eq_daily.index.max(), freq="D", tz="UTC")).ffill()
+        daily = full_eq.pct_change().fillna((full_eq.iloc[0] - eq0) / eq0)
+    else:
+        max_dd_pct_val = round(dd_r * risk * 100, 2)
+        daily = pd.Series(ro * risk, index=xs).groupby(level=0).sum()
     bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES) if ctx is not None else 0
-    ctx_weekends = bool(ctx is not None and ctx.n > 5 and (pd.to_datetime(ctx.t, unit="ns", utc=True).dayofweek >= 5).mean() > 0.15)
+    ctx_weekends = bool(ctx is not None and ctx.n > 5 and (pd.to_datetime(ctx.t, unit="ns", utc=True).dayofweek >= 5).mean() > 0.22)
     if bm >= 10080 and len(daily) > 1:
-        w_s = daily.resample("W-SUN").sum()
-        full = w_s.reindex(pd.date_range(w_s.index.min(), w_s.index.max(), freq="W-SUN", tz="UTC"), fill_value=0.0)
+        if is_comp:
+            w_eq = eq_daily.resample("W-SUN").last().reindex(pd.date_range(eq_daily.index.min(), eq_daily.index.max(), freq="W-SUN", tz="UTC")).ffill()
+            full = w_eq.pct_change().fillna((w_eq.iloc[0] - eq0) / eq0)
+        else:
+            w_s = daily.resample("W-SUN").sum()
+            full = w_s.reindex(pd.date_range(w_s.index.min(), w_s.index.max(), freq="W-SUN", tz="UTC"), fill_value=0.0)
         ann_closed = 52.0
     elif len(daily) > 1:
-        full = daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D", tz="UTC"), fill_value=0.0)
+        full = daily if is_comp else daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D", tz="UTC"), fill_value=0.0)
         if ctx is not None and ctx_weekends:
             ann_closed = 365.0
         else:
@@ -903,12 +1001,16 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
         cur = cur + 1 if v <= 0 else 0; streak = max(streak, cur)
 
     # Extended institutional metrics: CAGR, Calmar, exposure %, MAE/MFE, yearly stats, optional MTM
-    return_pct_val = round(float(r.sum() * risk * 100), 2)
+    if is_comp:
+        tot_frac = float((float(trades[order[-1]]["equity_after"]) - eq0) / eq0)
+        return_pct_val = round(tot_frac * 100.0, 2)
+    else:
+        tot_frac = float(r.sum() * risk)
+        return_pct_val = round(float(r.sum() * risk * 100), 2)
     t_min = min(t["t"] for t in trades)
     x_max = max(t["x"] for t in trades)
     span_ns = (int(ctx.t[-1]) - int(ctx.t[0])) if (ctx is not None and ctx.n > 1) else max(1, x_max - t_min)
     span_days = max(1.0, span_ns / (86_400.0 * 1e9))
-    tot_frac = float(r.sum() * risk)
     if span_days >= 7.0:
         if 1.0 + tot_frac > 0:
             cagr_pct = ((1.0 + tot_frac) ** (365.25 / span_days) - 1.0) * 100.0
@@ -935,22 +1037,28 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
     for y in sorted(set(int(yy) for yy in years)):
         yt = [t for t, yy in zip(trades, years) if int(yy) == y]
         yr = np.array([t["r"] for t in yt])
+        if is_comp:
+            yt_ord = sorted(yt, key=lambda tr: int(tr["x"]))
+            y_eq0 = float(yt_ord[0].get("eq_entry") or (float(yt_ord[0]["equity_after"]) - float(yt_ord[0]["pnl_usd"])))
+            y_ret_pct = round(float(((float(yt_ord[-1]["equity_after"]) - y_eq0) / max(1e-9, y_eq0)) * 100.0), 2)
+        else:
+            y_ret_pct = round(float(yr.sum() * risk * 100), 2)
         yearly[str(y)] = {
             "trades": len(yt),
             "win_rate": round(float((yr > 0).mean() * 100), 2),
             "total_r": round(float(yr.sum()), 3),
-            "return_pct": round(float(yr.sum() * risk * 100), 2),
+            "return_pct": y_ret_pct,
         }
 
     mtm = _compute_mtm_stats(trades, ctx, risk) if ctx is not None else None
-    eff_dd_pct = (mtm["mtm_max_dd_pct"] if mtm and mtm["mtm_max_dd_pct"] > 0 else (dd_r * risk * 100))
+    eff_dd_pct = (mtm["mtm_max_dd_pct"] if mtm and mtm["mtm_max_dd_pct"] > 0 else max_dd_pct_val)
     calmar = (cagr_pct / eff_dd_pct) if eff_dd_pct > 0 else 0.0
 
     out = {"trades": n, "win_rate": round(float((r > 0).mean() * 100), 2), "expectancy_r": round(float(r.mean()), 4),
            "expectancy_gross_r": round(float(rg.mean()), 4), "avg_cost_r": round(float(np.mean([t["c"] for t in trades])), 4),
            "total_r": round(float(r.sum()), 3), "profit_factor": round(float(gp / gl), 3) if gl > 0 else 999.0,
            "return_pct": return_pct_val, "max_dd_r": round(dd_r, 3),
-           "max_dd_pct": round(dd_r * risk * 100, 2), "sharpe": round(sharpe, 2),
+           "max_dd_pct": max_dd_pct_val, "sharpe": round(sharpe, 2),
            "t_stat": round(float(r.mean() / (sd / np.sqrt(n))), 2) if sd > 0 else 0.0,
            "avg_win_r": round(float(r[r > 0].mean()), 3) if (r > 0).any() else 0.0,
            "avg_loss_r": round(float(r[r <= 0].mean()), 3) if (r <= 0).any() else 0.0,
