@@ -101,8 +101,8 @@ def extract_features(symbol: str,
 
         # EMA stack
         ema21  = df_1h['close'].ewm(span=21, adjust=False).mean().iloc[-1]
-        ema50  = df_1h['close'].rolling(50).mean().iloc[-1]
-        ema200 = df_1h['close'].rolling(200).mean().iloc[-1]
+        ema50  = df_1h['close'].ewm(span=50, adjust=False).mean().iloc[-1]
+        ema200 = df_1h['close'].ewm(span=200, adjust=False).mean().iloc[-1]
 
         features["above_ema21"]  = int(close > ema21)
         features["above_ema50"]  = int(close > ema50) if not pd.isna(ema50) else 0
@@ -149,17 +149,21 @@ def extract_features(symbol: str,
         features["pd_position"] = 0.5
 
     # ── Signal quality features ───────────────────────────────────────────
-    features["confidence"]       = context.get("Confidence_Pct", 0)
+    ctx = context if isinstance(context, dict) else {}
+    features["confidence"]       = ctx.get("Confidence_Pct", 0)
+    recent_fvgs = ctx.get("Recent_FVGs", [])
     features["fvg_hit"]          = int(any(
-        f.get("price_inside") for f in context.get("Recent_FVGs", [])
+        isinstance(f, dict) and f.get("price_inside") for f in (recent_fvgs if isinstance(recent_fvgs, list) else [])
     ))
-    features["ob_hit"]           = int(bool(context.get("Order_Blocks")))
+    features["ob_hit"]           = int(bool(ctx.get("Order_Blocks")))
+    liq_sweep = ctx.get("Liquidity_Sweep")
     features["sweep_detected"]   = int(
-        context.get("Liquidity_Sweep", {}).get("sweep_detected", False)
+        bool(liq_sweep.get("sweep_detected", False)) if isinstance(liq_sweep, dict) else bool(liq_sweep)
     )
 
     # RSI divergence type (encoded)
-    rsi_div = context.get("RSI_Divergence", {}).get("divergence", "none")
+    rsi_div_obj = ctx.get("RSI_Divergence")
+    rsi_div = rsi_div_obj.get("divergence", "none") if isinstance(rsi_div_obj, dict) else "none"
     features["rsi_divergence_type"] = {
         "none":                          0,
         "Regular Bullish (Buy Pressure Building)":  1,
@@ -169,7 +173,8 @@ def extract_features(symbol: str,
     }.get(rsi_div, 0)
 
     # Volume signal (encoded)
-    vol_signal = context.get("Volume_Delta", {}).get("signal", "Balanced")
+    vol_obj = ctx.get("Volume_Delta")
+    vol_signal = vol_obj.get("signal", "Balanced") if isinstance(vol_obj, dict) else "Balanced"
     features["volume_signal"] = {
         "Bullish Pressure": 1,
         "Balanced":         0,
@@ -179,11 +184,12 @@ def extract_features(symbol: str,
     }.get(vol_signal, 0)
 
     features["volume_expanding"] = int(
-        context.get("Volume_Delta", {}).get("volume_expanding", False)
+        bool(vol_obj.get("volume_expanding", False)) if isinstance(vol_obj, dict) else False
     )
 
     # Market structure event (encoded)
-    struct_event = context.get("Market_Structure", {}).get("event", "")
+    ms_obj = ctx.get("Market_Structure")
+    struct_event = ms_obj.get("event", "") if isinstance(ms_obj, dict) else str(ms_obj or "")
     features["structure_event"] = _encode_structure(struct_event)
 
     # ── Macro trend (encoded) ──────────────────────────────────────────────

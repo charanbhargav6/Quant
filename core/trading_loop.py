@@ -508,7 +508,7 @@ class TradingLoop:
                             else:
                                 hit_price = entry
                             
-                            sl_dist = abs(entry - original_sl) if abs(entry - original_sl) > 0 else (entry * 0.001)
+                            sl_dist = positions.risk_distance(pos) or (entry * 0.001)
                             r_multiple = (hit_price - entry) / sl_dist if direction in ("buy", "long") else (entry - hit_price) / sl_dist
                             
                             try:
@@ -532,7 +532,7 @@ class TradingLoop:
                 strat_exit = self._process_strategy_open_exit(pos, high, low, current_price)
                 if strat_exit is not None:
                     exit_px, exit_reason = strat_exit
-                    sl_dist_ex = abs(entry - original_sl) or (entry * 0.001)
+                    sl_dist_ex = positions.risk_distance(pos) or (entry * 0.001)
                     r_mult_ex = (exit_px - entry) / sl_dist_ex if direction in ("buy", "long") else (entry - exit_px) / sl_dist_ex
                     logger.info(f"[TradingLoop] Strategy EXIT ({exit_reason}) for {symbol} @ {exit_px}")
                     try:
@@ -546,7 +546,7 @@ class TradingLoop:
                     )
                     continue
 
-                sl_dist = abs(entry - original_sl)
+                sl_dist = positions.risk_distance(pos)
                 if sl_dist <= 0:
                     sl_dist = entry * 0.001
                 
@@ -989,8 +989,8 @@ class TradingLoop:
                         outcome = "win" if (d.get("profit", 0) or 0) > 0 else "loss"
                     break
             entry = float(pos.get("entry_price", 0.0) or 0.0)
-            orig_sl = float(pos.get("original_sl", pos.get("current_sl", entry)) or entry)
-            sl_dist = abs(entry - orig_sl) if abs(entry - orig_sl) > 0 else (entry * 0.001)
+            from core.position_tracker import PositionTracker as _PT
+            sl_dist = _PT.risk_distance(pos) or (entry * 0.001)
             r_mult = ((exit_px - entry) / sl_dist) if pos.get("direction") in ("buy", "long") else ((entry - exit_px) / sl_dist)
             # Reconcile net profit (including commission, swap, fee) into outcome metadata
             net_pnl_usd = None
@@ -1182,7 +1182,7 @@ class TradingLoop:
                 "Current_Price":   bar_close_px,
                 "signal_time":     last_bar_time,
                 "Is_Swing_Trade":  False,
-                "Liquidity_Sweep": False,
+                "Liquidity_Sweep": {"sweep_detected": False},
                 "Order_Blocks":    [],
             }
         except Exception as _se:
@@ -1391,7 +1391,6 @@ class TradingLoop:
             return None
 
         risk_agent = RiskAgent()
-        risk_agent.max_risk_per_trade = risk_pct / 100
 
         equity = self._get_current_equity()
 
@@ -1437,6 +1436,7 @@ class TradingLoop:
             signal         = signal_dict,
             df             = df_primary,
             confidence_pct = confidence,
+            risk_pct       = risk_pct / 100.0,
         )
 
         if not validated.get("approved"):
@@ -1509,7 +1509,9 @@ class TradingLoop:
         validated["max_minlot_risk_mult"] = float(exec_rules.get("max_minlot_risk_mult", _RISK_CFG.get("max_minlot_risk_multiplier", 1.5)))
 
         # Derived reason for MT5 execution tab
-        if context.get("Liquidity_Sweep"):
+        _ls_val = context.get("Liquidity_Sweep")
+        _ls_hit = bool(_ls_val.get("sweep_detected")) if isinstance(_ls_val, dict) else bool(_ls_val)
+        if _ls_hit:
             validated["reason"] = "Liquidity Sweep"
         elif context.get("Recent_FVGs"):
             validated["reason"] = "FVG"
@@ -1807,8 +1809,8 @@ class TradingLoop:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _get_current_equity(self) -> float:
-        """Get real equity from connected broker account (MT5 -> Alpaca -> ACCOUNT_SIZE fallback)."""
-        # MT5 first — primary broker in this engine (supports MT5 Demo & Real)
+        """Get real equity from connected broker accounts (MT5 -> Alpaca -> Binance -> Zerodha -> ACCOUNT_SIZE)."""
+        # 1. MT5 first — primary broker in this engine (supports MT5 Demo & Real)
         try:
             from brokers.mt5_agent import get_mt5
             agent = get_mt5()
@@ -1819,17 +1821,58 @@ class TradingLoop:
         except Exception:
             pass
 
-        # Alpaca fallback (for alpaca-based setups)
+        # 2. Alpaca fallback
         try:
             from core.data_agent import get_data_agent
             da      = get_data_agent()
-            account = da.alpaca.get_account() if da.alpaca else None
-            if account:
+            account = da.alpaca.get_account() if getattr(da, "alpaca", None) else None
+            if account and float(getattr(account, "equity", 0) or 0) > 0:
                 return float(account.equity)
         except Exception:
             pass
 
-        return 10000.0
+        # 3. Binance & 4. Zerodha connected accounts via MultiTenantBrokerManager
+        try:
+            from core.database_manager import get_db
+            from core.multi_tenant_broker_manager import get_multi_tenant_manager
+            db = get_db()
+            mgr = get_multi_tenant_manager(db)
+            accounts = db.get_accounts() or []
+            for target_broker in ("binance", "zerodha"):
+                total_eq = 0.0
+                for acc in accounts:
+                    if (acc.get("broker") or "").lower() != target_broker or acc.get("status") != "connected":
+                        continue
+                    ag = mgr.get_agent(acc["id"])
+                    if ag and hasattr(ag, "get_account_info"):
+                        info = ag.get_account_info()
+                        if info and float(info.get("equity", 0) or 0) > 0:
+                            total_eq += float(info["equity"])
+                if total_eq > 0:
+                    return total_eq
+        except Exception:
+            pass
+
+        # 4b. Singleton Zerodha fallback
+        try:
+            from brokers.zerodha_agent import get_zerodha
+            zr = get_zerodha()
+            if zr and hasattr(zr, "is_authenticated") and zr.is_authenticated() and hasattr(zr, "get_margins"):
+                m = zr.get_margins() or {}
+                eq = float(m.get("net", 0) or 0)
+                if eq > 0:
+                    return eq
+        except Exception:
+            pass
+
+        try:
+            import config.config as cfg_mod
+            fallback = ACCOUNT_SIZE if ACCOUNT_SIZE else getattr(cfg_mod, "ACCOUNT_SIZE", 10000.0)
+            if float(fallback) > 0:
+                return float(fallback)
+        except Exception:
+            pass
+        return float(ACCOUNT_SIZE)
 
     # ─────────────────────────────────────────────────────────────────────────
     # FIX 3 - ML features complete (26 fields)
@@ -1873,39 +1916,44 @@ class TradingLoop:
             session_name = _get_session_name(h)
             feature_context = dict(context) if isinstance(context, dict) else {}
             feature_context["signal_time"] = signal_dt.isoformat()
+            raw_ls = feature_context.get("Liquidity_Sweep")
+            if isinstance(raw_ls, bool):
+                feature_context["Liquidity_Sweep"] = {"sweep_detected": raw_ls}
+            elif not isinstance(raw_ls, dict):
+                feature_context["Liquidity_Sweep"] = {"sweep_detected": False}
+
+            rsi_div_obj = feature_context.get("RSI_Divergence")
+            vol_delta_obj = feature_context.get("Volume_Delta")
+            mkt_struct_obj = feature_context.get("Market_Structure")
+            fvgs_obj = feature_context.get("Recent_FVGs") or []
+            obs_obj = feature_context.get("Order_Blocks") or []
 
             db.save_signal({
                 "signal_id":       sid,
                 "symbol":          symbol,
-                "direction":       "buy" if context.get("Macro_Trend") == "Bullish" else "sell",
+                "direction":       "buy" if feature_context.get("Macro_Trend") == "Bullish" else "sell",
                 "confidence":      confidence,
                 "grade":           grade,
                 "was_traded":      status == "traded",
                 "skip_reason":     reason if status != "traded" else None,
-                "entry_price":     context.get("Current_Price"),
+                "entry_price":     feature_context.get("Current_Price"),
                 "atr":             validated.get("atr") if validated else None,
                 "session":         session_name,
-                "macro_trend":     context.get("Macro_Trend"),
+                "macro_trend":     feature_context.get("Macro_Trend"),
                 "fvg_hit":         any(
                     f.get("price_inside")
-                    for f in context.get("Recent_FVGs", [])
+                    for f in fvgs_obj if isinstance(f, dict)
                 ),
                 "ob_hit":          any(
-                    ob.get("zone", [0,0])[0] <=
-                    context.get("Current_Price", 0) <=
-                    ob.get("zone", [0,1])[1]
-                    for ob in context.get("Order_Blocks", [])
+                    ob.get("zone", [0, 0])[0] <=
+                    (feature_context.get("Current_Price") or 0) <=
+                    ob.get("zone", [0, 1])[1]
+                    for ob in obs_obj if isinstance(ob, dict)
                 ),
-                "sweep_detected":  context.get(
-                    "Liquidity_Sweep", {}
-                ).get("sweep_detected", False),
-                "rsi_divergence":  context.get(
-                    "RSI_Divergence", {}
-                ).get("divergence", "none"),
-                "volume_signal":   context.get("Volume_Delta", {}).get("signal", ""),
-                "structure_event": context.get(
-                    "Market_Structure", {}
-                ).get("event", ""),
+                "sweep_detected":  bool(feature_context["Liquidity_Sweep"].get("sweep_detected", False)),
+                "rsi_divergence":  rsi_div_obj.get("divergence", "none") if isinstance(rsi_div_obj, dict) else "none",
+                "volume_signal":   vol_delta_obj.get("signal", "") if isinstance(vol_delta_obj, dict) else "",
+                "structure_event": mkt_struct_obj.get("event", "") if isinstance(mkt_struct_obj, dict) else "",
                 "signal_time":     signal_dt.isoformat(),
             })
 

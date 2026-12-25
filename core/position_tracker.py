@@ -113,6 +113,31 @@ class PositionTracker:
         except Exception as e:
             logger.debug(f"[Positions] closed_ids save failed: {e}")
 
+    @staticmethod
+    def risk_distance(pos: dict) -> float:
+        """Initial 1R price distance using original_sl -> stop_loss -> current_sl fallback."""
+        if not isinstance(pos, dict):
+            return 0.0
+        try:
+            entry = float(pos.get("entry_price") or pos.get("entry") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if entry <= 0.0:
+            return 0.0
+        for key in ("original_sl", "stop_loss", "current_sl"):
+            raw = pos.get(key)
+            if raw is None:
+                continue
+            try:
+                sl = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if sl > 0.0:
+                dist = abs(entry - sl)
+                if dist > 0.0:
+                    return dist
+        return 0.0
+
     def set_exit_signal(self, trade_id: str, reason: str, current_r: float) -> bool:
         """Mark exit_signal once atomically. Returns True only on first transition."""
         with self._lock:
@@ -140,7 +165,7 @@ class PositionTracker:
             "entry_price":          trade.get("entry") or trade.get("entry_price"),
             "lot_size":             trade["lot_size"],
             "current_sl":           trade["stop_loss"],
-            "original_sl":          trade["stop_loss"],
+            "original_sl":          trade.get("original_sl", trade["stop_loss"]),
             "tp1_price":            trade.get("take_profit_1"),
             "current_tp":           trade.get("take_profit_2") or trade.get("take_profit"),
             "original_tp2":         trade.get("take_profit_2") or trade.get("take_profit"),
@@ -168,6 +193,10 @@ class PositionTracker:
             "last_updated":         datetime.now(timezone.utc).isoformat(),
             "risk_pct":             trade.get("risk_pct", 1.0),
             "signal_id":            trade.get("signal_id"),
+            "mt5_ticket":           trade.get("mt5_ticket") or trade.get("ticket"),
+            "account_login":        trade.get("account_login"),
+            "account_id":           trade.get("account_id"),
+            "binance_order_id":     trade.get("binance_order_id"),
             "event_hedged":         False,
             "event_hedge_pct":      0.0,
             "pre_event_lot_size":   trade["lot_size"],

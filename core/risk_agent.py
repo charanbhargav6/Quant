@@ -10,6 +10,7 @@ FIXES vs v9.0:
 """
 
 import logging
+import os
 import pandas as pd
 import numpy as np
 from datetime import datetime, date, timezone, timedelta
@@ -21,7 +22,8 @@ logger = logging.getLogger("crave.trading.risk")
 class RiskAgent:
     def __init__(self, telegram_agent=None):
         self.telegram               = telegram_agent
-        self.max_risk_per_trade     = 0.02    # fallback — overridden by compound engine
+        self._default_max_risk      = 0.02
+        self.max_risk_per_trade     = 0.02    # fallback — overridden by compound engine when USE_COMPOUNDING=true
         self.max_account_drawdown   = 0.05    # 5% trailing DD kill switch
         self.daily_loss_limit       = 0.02    # 2% max loss per session day
         self.min_rr_ratio           = 1.5     # Minimum acceptable R:R
@@ -157,7 +159,8 @@ class RiskAgent:
 
     def size_position(self, current_equity: float, entry_price: float,
                       stop_loss_price: float, use_kelly: bool = False,
-                      win_rate: float = 0.55) -> float:
+                      win_rate: float = 0.55,
+                      risk_pct: Optional[float] = None) -> float:
         price_risk = abs(entry_price - stop_loss_price)
         if price_risk == 0:
             logger.warning(
@@ -166,8 +169,13 @@ class RiskAgent:
             )
             return 0.0
 
-        # ── v10.5: Use compound engine tier-based risk ────────────────────
-        if self._compound:
+        # Priority: explicit risk_pct > caller-customized max_risk_per_trade >
+        # compounding engine (only when USE_COMPOUNDING=true) > Kelly > default.
+        if risk_pct is not None:
+            risk_fraction = float(risk_pct)
+        elif self.max_risk_per_trade != self._default_max_risk:
+            risk_fraction = float(self.max_risk_per_trade)
+        elif self._compound and os.environ.get("USE_COMPOUNDING", "false").lower() == "true":
             risk_fraction = self._compound.get_risk_pct(current_equity)
         elif use_kelly and len(self.trade_log) >= 20:
             wins  = [t for t in self.trade_log if t['result'] == 'W']
@@ -238,7 +246,8 @@ class RiskAgent:
         return True, "OK", drift
 
     def validate_trade_signal(self, current_equity: float, signal: dict,
-                               df: pd.DataFrame, confidence_pct: int = 50) -> dict:
+                               df: pd.DataFrame, confidence_pct: int = 50,
+                               risk_pct: Optional[float] = None) -> dict:
         """
         Master trade validation.
 
@@ -354,7 +363,7 @@ class RiskAgent:
         else:
             actual_rr = 0.0
 
-        lot_size        = self.size_position(current_equity, entry_price, sl_price)
+        lot_size        = self.size_position(current_equity, entry_price, sl_price, risk_pct=risk_pct)
         price_risk      = sl_dist
         capital_risked  = round(lot_size * price_risk, 2)
         sl_distance_pct = round(sl_dist / entry_price * 100, 3)

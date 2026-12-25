@@ -195,18 +195,72 @@ FIRM_RULES = {
 }
 
 
+_PROFILE_ALIASES = {
+    "ftmo": "ftmo_2step_normal",
+    "fundednext": "fundednext_stellar_2step",
+    "the5ers": "the5ers_high_stakes",
+    "fundingpips": "fundingpips_2step",
+    "fundingpips_1step": "fundingpips_2step_pro",
+    "fundingpips_standard": "fundingpips_2step",
+    "topstep": "topstep_50k",
+    "apex": "apex_50k_trailing",
+}
+
+
+def _rules_from_profile(firm_key: str) -> Optional[dict]:
+    """Resolve rules backed by core.prop_firm_profiles via short-key alias or profile ID."""
+    try:
+        from core.prop_firm_profiles import get_profile
+        pid = _PROFILE_ALIASES.get(firm_key, firm_key)
+        prof = get_profile(pid)
+        if not prof:
+            return None
+        phases = prof.get("phases") or []
+        p0 = phases[0] if phases else {}
+        dd_raw = str(prof.get("drawdown_type") or "static_initial").lower()
+        dd_type = "trailing" if "trailing" in dd_raw else "static"
+        max_loss = prof.get("max_dd_pct")
+        daily_loss = prof.get("daily_dd_pct")
+        target = p0.get("target_pct")
+        return {
+            "name": prof.get("name") or prof.get("firm") or firm_key,
+            "max_loss_pct": (float(max_loss) / 100.0) if max_loss is not None else None,
+            "daily_loss_pct": (float(daily_loss) / 100.0) if daily_loss is not None else None,
+            "profit_target": (float(target) / 100.0) if target is not None else None,
+            "min_trading_days": p0.get("min_days") or 0,
+            "news_restriction": bool((prof.get("news_trade_window_min") or 0) > 0),
+            "drawdown_type": dd_type,
+            "max_trades_per_day": None,
+            "max_position_lots": None,
+            "note": prof.get("notes") or "",
+            "profile_id": prof.get("id"),
+        }
+    except Exception:
+        return None
+
+
 class PropFirmGuard:
     """
     Enforces prop firm rules before every trade.
     Scales risk down as limits approach — never hard-blocks until limit is hit.
     """
 
-    def __init__(self, firm: str = "ftmo", account_size: float = 10000.0):
-        self.firm_key      = firm.lower()
-        self.rules         = FIRM_RULES.get(self.firm_key, FIRM_RULES["ftmo"])
+    def __init__(self, firm: str = "ftmo", account_size: float = 10000.0,
+                 account_id: Optional[object] = None, db=None):
+        self.firm_key      = (firm or "ftmo").lower()
+        if self.firm_key in FIRM_RULES:
+            self.rules = dict(FIRM_RULES[self.firm_key])
+            prof_rules = _rules_from_profile(self.firm_key)
+            if prof_rules:
+                self.rules.setdefault("profile_id", prof_rules.get("profile_id"))
+        else:
+            self.rules = _rules_from_profile(self.firm_key) or dict(FIRM_RULES["ftmo"])
         self.account_size  = account_size       # starting/initial balance
         self.current_equity = account_size
         self.peak_equity   = account_size
+        self._account_id   = account_id
+        self._db           = db
+        self._db_halted_reason: str = ""
 
         # Session tracking
         self._session_day: Optional[object] = None
@@ -224,6 +278,20 @@ class PropFirmGuard:
             f"Max loss: {(self.rules['max_loss_pct'] or 0)*100:.0f}% | "
             f"Daily limit: {(self.rules['daily_loss_pct'] or 0)*100:.0f}%"
         )
+
+    def attach_account(self, account_id, db=None):
+        """Bind a persistent DB account row for durable DD tracking across restarts."""
+        self._account_id = account_id
+        if db is not None:
+            self._db = db
+
+    def _get_db(self):
+        if self._db is not None:
+            return self._db
+        if self._account_id is not None:
+            from core.database_manager import get_db
+            return get_db()
+        return None
 
     # ─────────────────────────────────────────────────────────────────────────
     # EQUITY UPDATE (call every tick/bar)
@@ -252,6 +320,22 @@ class PropFirmGuard:
         # Track trading day for min_days requirement
         self._trading_days.add(session_day)
 
+        # Persist/sync drawdown state via DatabaseManager when bound to an account
+        db_obj = self._get_db()
+        if db_obj is not None and self._account_id is not None:
+            try:
+                ok, reason, meta = db_obj.check_and_update_account_dd(
+                    self._account_id, current_equity, session_day=session_day.isoformat()
+                )
+                if isinstance(meta, dict):
+                    if meta.get("peak_equity"):
+                        self.peak_equity = max(self.peak_equity, float(meta["peak_equity"]))
+                    if meta.get("day_start_equity"):
+                        self._session_start_equity = float(meta["day_start_equity"])
+                self._db_halted_reason = "" if ok else reason
+            except Exception as e:
+                logger.debug(f"[PropFirmGuard] DB DD sync error: {e}")
+
     # ─────────────────────────────────────────────────────────────────────────
     # MAIN TRADE CHECK
     # ─────────────────────────────────────────────────────────────────────────
@@ -271,6 +355,20 @@ class PropFirmGuard:
             "status":          {},
             "firm":            self.rules["name"],
         }
+
+        # ── Persistent DB DD check (when bound to an account) ─────────────
+        db_obj = self._get_db()
+        if db_obj is not None and self._account_id is not None:
+            try:
+                db_ok, db_reason, _ = db_obj.check_and_update_account_dd(
+                    self._account_id, self.current_equity
+                )
+                if not db_ok:
+                    result["allowed"] = False
+                    result["reason"] = db_reason
+                    return result
+            except Exception as e:
+                logger.debug(f"[PropFirmGuard] DB DD check error: {e}")
 
         # ── Paused check ──────────────────────────────────────────────────
         if self._paused_until:
