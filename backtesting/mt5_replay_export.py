@@ -68,6 +68,8 @@ def _safe_volume(
     sl_dist_price: float,
     contract_size: float = 100_000.0,
     entry_price: float = 0.0,
+    quote_ccy_rate: float = None,
+    symbol: str = "",
 ) -> float:
     """
     Calculate lot size risking `risk_frac` of deposit at 1R stop distance,
@@ -75,11 +77,16 @@ def _safe_volume(
     """
     if sl_dist_price <= 1e-9 or contract_size <= 0:
         return 0.01
+    try:
+        from backtesting.pipeline.engine import quote_to_account_rate
+        q_rate = quote_to_account_rate(symbol, entry_price, quote_ccy_rate)
+    except Exception:
+        q_rate = float(quote_ccy_rate) if (quote_ccy_rate is not None and float(quote_ccy_rate) > 0) else 1.0
     risk_usd = max(1.0, float(deposit) * float(risk_frac))
-    vol = risk_usd / (sl_dist_price * contract_size)
+    vol = risk_usd / (sl_dist_price * contract_size * q_rate)
     # Margin cap: do not exceed 50% of buying power
     if entry_price > 0 and leverage > 0:
-        max_margin_vol = (float(deposit) * float(leverage) * 0.5) / (entry_price * contract_size)
+        max_margin_vol = (float(deposit) * float(leverage) * 0.5) / (entry_price * contract_size * q_rate)
         if max_margin_vol > 0:
             vol = min(vol, max_margin_vol)
     return round(max(0.01, min(100.0, vol)), 2)
@@ -90,7 +97,7 @@ def _resolve_mt5_symbol(symbol: str) -> str:
         from backtesting.mt5_tester import resolve_mt5_symbol
         return resolve_mt5_symbol(symbol)
     except Exception:
-        return symbol.replace("=X", "").replace("-", "")
+        return symbol.replace("=X", "").replace("-USD", "USD").replace("USDT", "USD").replace("-", "")
 
 
 def export_crave_replay(
@@ -103,6 +110,7 @@ def export_crave_replay(
     job_id: str = "",
     strategy_name: str = "",
     bar_minutes: int = 0,
+    params: dict = None,
 ) -> dict:
     """
     Write crave_replay.csv + crave_replay_meta.json to MT5 Common Files.
@@ -125,10 +133,11 @@ def export_crave_replay(
     contract_size = float(meta.get("contract_size") or 100_000.0)
     risk_frac = float(getattr(getattr(ctx, "base_cfg", None), "risk_per_trade", 0.01) if ctx else 0.01)
 
+    eff_params = params if params is not None else meta.get("params")
     sig = None
     if ctx is not None:
         try:
-            sig = ctx.signals()
+            sig = ctx.signals(eff_params)
         except Exception:
             sig = None
 
@@ -175,10 +184,15 @@ def export_crave_replay(
                 if tp_d is not None and tp_d > 0:
                     tp_price = max(0.0, entry_price + d * tp_d)
 
-        if t.get("volume"):
-            volume = round(max(0.01, min(100.0, float(t["volume"]))), 2)
+        raw_vol = t.get("volume") if t.get("volume") is not None else t.get("size")
+        if raw_vol is not None and float(raw_vol) > 0:
+            volume = round(max(0.01, min(100.0, float(raw_vol))), 2)
         else:
-            volume = _safe_volume(deposit, leverage, risk_frac, sl_dist, contract_size, entry_price)
+            q_rate = t.get("quote_ccy_rate") or meta.get("quote_ccy_rate") or getattr(getattr(ctx, "base_cfg", None), "quote_ccy_rate", None)
+            volume = _safe_volume(
+                deposit, leverage, risk_frac, sl_dist, contract_size, entry_price,
+                quote_ccy_rate=q_rate, symbol=symbol,
+            )
 
         outcome = str(t.get("o") or t.get("exit_reason") or "timeout")
         # BacktestContext records "x" as the exit bar's OPEN time.

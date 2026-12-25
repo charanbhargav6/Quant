@@ -51,6 +51,10 @@ def plan_split(symbol, timeframe, bars: pd.DataFrame, is_pct: float, embargo_bar
                                               f"(only {is_end} in-sample bars before it); load more days"}
     if ho_end - ho_start < 20:
         return {"available": False, "reason": "frozen holdout slice has < 20 bars in the loaded data"}
+    fr_span_s = max(1.0, (he - hs).total_seconds())
+    cov_s = max(0.0, (min(he, t.iloc[-1]) - max(hs, t.iloc[0])).total_seconds())
+    if cov_s < 0.5 * fr_span_s:
+        return {"available": False, "reason": f"loaded window covers only {cov_s / fr_span_s * 100:.0f}% of frozen holdout ({hs.date()}..{he.date()}); load more days"}
     return {"available": True, "is_end_idx": is_end, "ho_start_idx": ho_start, "ho_end_idx": ho_end,
             "holdout_start": fr["holdout_start"], "holdout_end": fr["holdout_end"], "frozen_now": frozen_now,
             "key": holdout_key(symbol, timeframe, fr["holdout_start"], fr["holdout_end"])}
@@ -83,14 +87,24 @@ def run_holdout(ctx_full, plan: dict, *, job: dict, code_hash: str, symbol: str,
     res = ctx_full.run(params, start=plan["ho_start_idx"], end=plan["ho_end_idx"], exit_end=plan["ho_end_idx"])
     m = summarize(res["trades"], ctx=ctx_full)
     min_tr = max(int(S.WFO.get("MIN_OOS_TRADES", 20)), int(_cfg("HOLDOUT_MIN_TRADES", 30)))
-    if int(m.get("trades", 0) or 0) < min_tr:
+    n = int(m.get("trades", 0) or 0)
+    max_evals = int(_cfg("HOLDOUT_MAX_EVALS", 1))
+    prior_evals = store.count_holdout_evals(job["lineage_id"], plan["key"])
+    if n < min_tr:
+        peeks = store.count_holdout_peeks_global(symbol, timeframe, plan["key"])
+        if prior_evals >= max_evals:
+            req = required_t(peeks)
+            return {"status": "FAIL", "checks": [], "reason": f"holdout already used by this lineage (single-use; only {n} holdout trades < {min_tr})",
+                    "metrics": {"trades": n},
+                    "audit": {"isolated": True, "holdout_hash": plan["key"], "eval_index": prior_evals, "max_evals": max_evals,
+                              "tainted": True, "peek_recorded": False, "global_peeks": peeks, "required_t": round(req, 3),
+                              "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]}}
         # Too few holdout trades to judge: do NOT spend the single look and do NOT expose performance numbers
         # (only the trade count). Without this, an INCONCLUSIVE run burned the holdout and still revealed expectancy/t-stat.
-        n = int(m.get("trades", 0) or 0)
         return {"status": "INCONCLUSIVE", "checks": [], "reason": f"only {n} holdout trades (< {min_tr}); holdout NOT consumed",
                 "metrics": {"trades": n},
                 "audit": {"isolated": True, "holdout_hash": plan["key"], "eval_index": None, "tainted": False, "peek_recorded": False,
-                          "global_peeks": store.count_holdout_peeks_global(symbol, timeframe, plan["key"]),
+                          "global_peeks": peeks,
                           "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]}}
     keep = {k: m[k] for k in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct", "t_stat", "sharpe") if k in m}
     idx = store.record_holdout_eval(job_id=job["id"], lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],

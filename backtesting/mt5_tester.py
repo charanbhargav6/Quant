@@ -15,8 +15,10 @@ open), or target another installed terminal.
 import logging
 import os
 import pathlib
+import re
 import subprocess
 import time
+import uuid
 
 try:
     from dotenv import load_dotenv
@@ -307,7 +309,8 @@ def trigger_mt5_backtest(
     login: int = None,
     server: str = None,
     terminal_path: str = None,
-    relaunch: bool = True,
+    relaunch: bool = False,
+    job_id: str = None,
 ) -> dict:
     """
     Write a tester.ini and launch MT5 terminal in Strategy Tester mode.
@@ -344,15 +347,21 @@ def trigger_mt5_backtest(
     tf = TIMEFRAME_MAP.get(str(timeframe), str(timeframe))
     model = MODEL_MAP.get(str(data_mode).lower(), 0)
 
-    _report_dir = pathlib.Path(report_dir) if report_dir else pathlib.Path("State") / "backtests" / "mt5_reports"
+    try:
+        from backtesting.pipeline import settings as _S
+        _root_dir = pathlib.Path(_S.ROOT)
+    except Exception:
+        _root_dir = pathlib.Path(__file__).resolve().parent.parent
+    _report_dir = pathlib.Path(report_dir) if report_dir else (_root_dir / "State" / "backtests" / "mt5_reports")
     _report_dir.mkdir(parents=True, exist_ok=True)
 
-    _safe_sym = mt5_symbol.replace("=", "_").replace("/", "_")
+    _safe_sym = re.sub(r"[^A-Za-z0-9_.-]", "_", mt5_symbol)
     # MT5 Tester writes Report relative to the terminal data folder
     rel_report_name = f"Reports\\crave_{_safe_sym}_{from_date_mt5}_{to_date_mt5}.html"
     data_dir = _terminal_data_dir(tpath)
     actual_report_path = str(data_dir / rel_report_name) if data_dir else rel_report_name
-    ini_path = (_report_dir / "tester.ini").resolve()
+    _ini_tag = re.sub(r"[^A-Za-z0-9_.-]", "_", str(job_id)) if job_id else f"{_safe_sym}_{uuid.uuid4().hex[:8]}"
+    ini_path = (_report_dir / f"tester_{_ini_tag}.ini").resolve()
 
     lines = [
         "[Tester]",

@@ -27,9 +27,10 @@ def is_crypto(sym: str) -> bool:
     s = sym.upper()
     return s.endswith("USDT") or s.startswith(("BTC", "ETH", "SOL", "XRP", "DOGE")) or s.endswith("-USD")
 
-def sym_dir(sym: str, cache_dir: Path = None) -> Path:
+def sym_dir(sym: str, cache_dir: Path = None, create: bool = True) -> Path:
     d = Path(cache_dir or S.CACHE_DIR) / safe_name(sym)
-    (d / "M1").mkdir(parents=True, exist_ok=True)
+    if create:
+        (d / "M1").mkdir(parents=True, exist_ok=True)
     return d
 
 def _atomic_write(path: Path, writer):
@@ -78,7 +79,7 @@ def read_days(sym: str, start: date, end: date, cache_dir=None) -> pd.DataFrame:
 
 # ── manifest (per-symbol meta.json) ──────────────────────────────────────────
 def load_meta(sym: str, cache_dir=None) -> dict:
-    p = sym_dir(sym, cache_dir) / "meta.json"
+    p = sym_dir(sym, cache_dir, create=False) / "meta.json"
     if p.exists():
         try:
             return json.loads(p.read_text(encoding="utf-8"))
@@ -94,11 +95,18 @@ def compute_dataset_hash(bars: pd.DataFrame) -> str:
     """Deterministic full-content SHA-256 version hash for an OHLCV+spread DataFrame."""
     if bars is None or bars.empty:
         return "empty"
+    t_ns = pd.DatetimeIndex(pd.to_datetime(bars["time"], utc=True)).as_unit("ns").asi8
     h = hashlib.sha256()
-    h.update(f"{len(bars)}:{bars['time'].iloc[0]}:{bars['time'].iloc[-1]}:".encode("utf-8"))
+    h.update(f"{len(bars)}:{int(t_ns[0])}:{int(t_ns[-1])}:".encode("utf-8"))
     cols = [c for c in ("time", "open", "high", "low", "close", "spread", "volume") if c in bars.columns]
     if cols:
-        h.update(pd.util.hash_pandas_object(bars[cols], index=False).to_numpy(dtype="uint64").tobytes())
+        norm = {}
+        for c in cols:
+            if c == "time":
+                norm[c] = t_ns
+            else:
+                norm[c] = pd.to_numeric(bars[c], errors="coerce").to_numpy(dtype="float64")
+        h.update(pd.util.hash_pandas_object(pd.DataFrame(norm), index=False).to_numpy(dtype="uint64").tobytes())
     return h.hexdigest()[:16]
 
 # ── generic OHLCV resampling & CSV/Parquet loader ────────────────────────────
@@ -304,7 +312,7 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
             spread_note = f"converted from points using point={eff_pt}"
         elif spread_units == "auto":
             looks_int = bool(np.allclose(nz.iloc[:200], np.round(nz.iloc[:200]), atol=1e-9))
-            if had_mt5_spread or (looks_int and med_sp > 0.01 * med_close):
+            if looks_int and (had_mt5_spread or med_sp > 0.002 * med_close):
                 eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw)
                 conv_med = med_sp * eff_pt
                 if conv_med >= 0.02 * med_close:
