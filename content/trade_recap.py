@@ -139,13 +139,8 @@ class ContentFactory:
             logger.error(f"[Content] Recap generation failed: {e}")
 
     def _generate_llm_script(self, trade: dict) -> Optional[str]:
-        """Use Jarvis LLM to generate script if available."""
+        """Use unified LLM router to generate script if available."""
         try:
-            from intelligence.jarvis_llm import get_jarvis
-            jarvis = get_jarvis()
-            if not jarvis.is_ready():
-                return None
-
             symbol    = trade.get("symbol", "?").replace("=X","").replace("-USD","")
             direction = trade.get("direction", "?").upper()
             entry     = trade.get("entry_price", 0)
@@ -203,8 +198,11 @@ Write a complete video script with these EXACT sections (use these headers):
 Keep language accessible — this is for beginner-to-intermediate traders.
 Never mention exact account size. Say "made 2R" not "$200"."""
 
-            response = jarvis._client.generate_content(prompt)
-            return response.text.strip()
+            from intelligence.llm_router import get_llm_router
+            text, _prov, _mod = get_llm_router().chat_simple(
+                prompt, max_tokens=1200, temperature=0.5, timeout=25.0
+            )
+            return text.strip() if text else None
 
         except Exception as e:
             logger.debug(f"[Content] LLM script failed: {e}")

@@ -480,10 +480,10 @@ class TelegramInterface:
 
     def _cmd_positions(self, args: str):
         try:
-            from brokers.mt5_agent import get_mt5_agent
+            from brokers.mt5_agent import get_mt5
             from core.position_tracker import positions
             
-            mt5 = get_mt5_agent()
+            mt5 = get_mt5()
             live_pos = mt5.get_positions() if mt5 else []
             
             out_msg = ""

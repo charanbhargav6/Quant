@@ -477,7 +477,7 @@ def run_full_bot(node: str, mode: str):
             if not open_pos:
                 tg.send("📊 No open positions to check correlations.")
                 return
-            syms = list(set(p["symbol"] for p in open_pos.values()))
+            syms = list({p["symbol"] for p in open_pos if isinstance(p, dict) and p.get("symbol")})
             if len(syms) < 2:
                 tg.send("📊 Need 2+ different symbols to check correlation.")
                 return

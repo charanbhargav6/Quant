@@ -272,8 +272,8 @@ class NodeOrchestrator:
         Called when phone temperature enters HOT zone.
         """
         try:
-            from infra.aws_manager import aws
-            aws.start_instance()
+            from infra.aws_manager import get_aws
+            get_aws().start_instance()
             logger.info("[Orchestrator] AWS standby requested due to phone temp.")
         except Exception as e:
             logger.warning(f"[Orchestrator] AWS standby request failed: {e}")
