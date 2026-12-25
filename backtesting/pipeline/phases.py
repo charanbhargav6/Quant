@@ -202,9 +202,11 @@ def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, 
         "p_ruin": round(float((dd_shuf >= G["RUIN_DD_PCT"]).mean()), 4),
     }
     keep_sn = rng_ext.random((n_ext, n)) >= G["DROP_FRAC"]
+    cnt_sn = np.maximum(keep_sn.sum(1), 1)
     noise_sn = rng_ext.uniform(0.0, 0.05, size=(n_ext, n))
     R_sn = (R_shuf * keep_sn) - (noise_sn * keep_sn)
-    e_sn, dd_sn = _boot_stats(R_sn, risk)
+    _, dd_sn = _boot_stats(R_sn, risk)
+    e_sn = R_sn.sum(1) / cnt_sn
     out["skip_noise"] = {
         "drop_frac": G["DROP_FRAC"],
         "p_expectancy_le_0": round(float((e_sn <= 0).mean()), 4),
@@ -280,12 +282,16 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
             clip_is_exits: bool = None, purge_bars: int = None, embargo_bars: int = None,
             trial_hook=None, plateau_selection: bool = False, return_oos_trades: bool = False):
     G = S.WFO; day = 86_400 * 10**9
+    bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES)
+    eff_risk = float(getattr(getattr(ctx, "base_cfg", None), "risk_per_trade", S.RISK_PER_TRADE) or S.RISK_PER_TRADE)
     eff_clip = bool(G.get("CLIP_IS_EXITS", False) if clip_is_exits is None else clip_is_exits)
     eff_purge = int(G.get("PURGE_BARS", 0) if purge_bars is None else purge_bars)
     eff_embargo = int(G.get("EMBARGO_BARS", 0) if embargo_bars is None else embargo_bars)
-    is_days, oos_days = S.wfo_window_days_for_tf(getattr(ctx, "bar_minutes", S.BAR_MINUTES))
+    if embargo_bars is None and bm >= 240:
+        eff_embargo = 0 if eff_clip else max(1, S.scale_bars_from_15m(eff_embargo, bm, min_bars=1))
+    is_days, oos_days = S.wfo_window_days_for_tf(bm)
     internal, uni = param_space(ctx); specs = internal + uni; base = _base(ctx, specs)
-    warm = min(S.scale_bars_from_15m(300, getattr(ctx, "bar_minutes", S.BAR_MINUTES), min_bars=15), ctx.n // 4)
+    warm = min(S.scale_bars_from_15m(300, bm, min_bars=15), ctx.n // 4)
     t_first, t_last = int(ctx.t[warm]), int(ctx.t[ctx.n - 6])
     wins = []; k = 0
     while True:
@@ -317,7 +323,7 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
         for tr in trials:
             tk = tuple(sorted(tr.items()))
             if tk not in win_cache:
-                res = ctx.run(tr, start=a, end=is_end, exit_end=is_exit_end); m = summarize(res["trades"], curve_points=2)
+                res = ctx.run(tr, start=a, end=is_end, exit_end=is_exit_end); m = summarize(res["trades"], curve_points=2, risk=eff_risk)
                 win_cache[tk] = (res, m)
             else:
                 res, m = win_cache[tk]
@@ -341,9 +347,11 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
                 ps = float(np.mean(nbr_scores)) if nbr_scores else sc
                 if ps > best_score:
                     best, best_score, best_is = tr, ps, m
-        if best is None: best, best_is = trials[0], summarize([])
-        oos = ctx.run(best, start=oos_start, end=c, exit_end=oos_exit_end); mo = summarize(oos["trades"], curve_points=2)
-        oos_d = ctx.run(trials[0], start=oos_start, end=c, exit_end=oos_exit_end); md = summarize(oos_d["trades"], curve_points=2)
+        if best is None:
+            best = trials[0]
+            best_is = win_cache[tuple(sorted(best.items()))][1]
+        oos = ctx.run(best, start=oos_start, end=c, exit_end=oos_exit_end); mo = summarize(oos["trades"], curve_points=2, risk=eff_risk)
+        oos_d = ctx.run(trials[0], start=oos_start, end=c, exit_end=oos_exit_end); md = summarize(oos_d["trades"], curve_points=2, risk=eff_risk)
         oos_all += oos["trades"]; oos_def_all += oos_d["trades"]
         is_w.append((best_is["expectancy_r"], best_is["trades"]))
         rows.append({"window": wi + 1, "is_start": pd.Timestamp(ctx.t[a], tz="UTC").strftime("%Y-%m-%d"),
@@ -353,7 +361,7 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
                      "oos_exp": mo["expectancy_r"], "oos_trades": mo["trades"],
                      "oos_default_exp": md["expectancy_r"],
                      "chosen": {k2: v for k2, v in best.items() if base.get(k2) != v}})
-    O, D = summarize(oos_all, curve_points=60), summarize(oos_def_all, curve_points=2)
+    O, D = summarize(oos_all, curve_points=60, risk=eff_risk), summarize(oos_def_all, curve_points=2, risk=eff_risk)
     wn = sum(n for _, n in is_w); is_exp = sum(e * n for e, n in is_w) / wn if wn else 0.0
     wfe = (O["expectancy_r"] / is_exp) if is_exp > 0 else 0.0
     evald = [r for r in rows if r["oos_trades"] > 0]
@@ -411,19 +419,19 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
             out[r] = (float(np.mean([t["r"] for t in tt])), len(tt)) if tt else (None, 0)
         return out
     base_reg = by_regime(br["trades"]); nb_reg = {r: [] for r in range(regs)}
-    rows = []; steps = (-2, -1, 1, 2)
+    rows = []; steps = tuple(G.get("STEPS", (-2, -1, 1, 2)))
     for si, sp in enumerate(specs):
         cancel(); progress(si / (len(specs) + 1), f"nudging {sp.name}")
         vals = {}; shown = []
         for k in steps:
             v = sp.at(base[sp.name], k)
             if v == base[sp.name]: vals[k] = None; continue
-            res = ctx.run({**base, sp.name: v}); ex, nn = _exp(res); vals[k] = ex
+            res = ctx.run({**base, sp.name: v}); ex, nn = _exp(res); vals[k] = 0.0 if ex is None else ex
             shown.append({"step": k, "value": v, "expectancy_r": None if ex is None else round(ex, 4), "trades": nn})
             if abs(k) == 1:
                 for r_, (er, nr) in by_regime(res["trades"]).items():
                     if er is not None and nr >= 5: nb_reg[r_].append(er)
-        cls = classify(e0, vals[-2], vals[-1], vals[1], vals[2])
+        cls = classify(e0, vals.get(-2), vals.get(-1), vals.get(1), vals.get(2))
         rows.append({"param": sp.name, "internal": sp in internal, "base": base[sp.name], "class": cls, "neighbours": shown})
     # joint nudge
     rng = np.random.default_rng(G["SEED"]); joint = []; joint_dead = 0
@@ -509,9 +517,12 @@ def run_sensitivity_heatmap(ctx: BacktestContext, progress=lambda *a, **k: None,
     # build step arrays centred on base
     def _steps(sp, n):
         b = base[sp.name]; lo = sp.lo; hi = sp.hi
-        step_size = (hi - lo) / max(n * 2, 1)
-        raw = [b + step_size * (i - n // 2) for i in range(n)]
-        raw = [min(hi, max(lo, v)) for v in raw]
+        step = getattr(sp, "step", 0) or 0
+        if step > 0:
+            raw = [sp.at(b, i - n // 2) for i in range(n)]
+        else:
+            step_size = (hi - lo) / max(n * 2, 1)
+            raw = [min(hi, max(lo, b + step_size * (i - n // 2))) for i in range(n)]
         if sp.kind == "int": raw = sorted(set(int(round(v)) for v in raw))
         else: raw = sorted(set(round(v, 6) for v in raw))
         return raw or [b]
@@ -619,6 +630,8 @@ def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8, purge_ba
     M = np.asarray(trial_matrix, dtype=float)
     if M.ndim != 2 or M.shape[0] < 16 or M.shape[1] < 2:
         return {"pbo": None, "reason": "need >= 2 trials and >= 16 aligned bars", "splits": 0, "trials": int(M.shape[1]) if M.ndim == 2 else 0}
+    if np.all(np.std(M, axis=0, ddof=1) <= 1e-12):
+        return {"pbo": None, "reason": "zero-variance trials", "splits": 0, "trials": int(M.shape[1])}
     T, K = M.shape
     S_parts = min(max_partitions, max(4, (T // 4) - ((T // 4) % 2)))
     if S_parts % 2 == 1:
@@ -648,8 +661,10 @@ def compute_pbo_cscv(trial_matrix: np.ndarray, max_partitions: int = 8, purge_ba
         sr_is = np.mean(is_mat, axis=0) / is_sd
         sr_oos = np.mean(oos_mat, axis=0) / oos_sd
         best_k = int(np.argmax(sr_is))
-        # Relative OOS rank strictly in (0, 1)
-        rank = float(np.sum(sr_oos <= sr_oos[best_k])) / float(K + 1)
+        # Relative OOS mid-rank strictly in (0, 1)
+        less = float(np.sum(sr_oos < sr_oos[best_k] - 1e-12))
+        eq = float(np.sum(np.abs(sr_oos - sr_oos[best_k]) <= 1e-12))
+        rank = (less + 0.5 * (eq + 1.0)) / float(K + 1)
         rank = min(1.0 - 1e-6, max(1e-6, rank))
         logits.append(math.log(rank / (1.0 - rank)))
     pbo = float(np.mean([l <= 0.0 for l in logits]))
@@ -750,8 +765,9 @@ def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int =
     Re-run strategy on block-resampled synthetic bar returns preserving volatility clustering & spreads
     while destroying long-range serial structure ('no-edge synthetic world' benchmark).
     """
-    if ctx.n < 80 or getattr(ctx, "aux_data", None):
-        reason = "cross-asset aux_data strategy" if getattr(ctx, "aux_data", None) else f"insufficient bars ({ctx.n})"
+    non_cal_aux = {k: v for k, v in (getattr(ctx, "aux_data", None) or {}).items() if k != "econ_events"}
+    if ctx.n < 80 or non_cal_aux:
+        reason = "cross-asset aux_data strategy" if non_cal_aux else f"insufficient bars ({ctx.n})"
         return {"skipped": True, "reason": reason, "n_paths": 0}
     df = ctx.df
     pc = np.maximum(df["close"].to_numpy(float)[:-1], 1e-12)
