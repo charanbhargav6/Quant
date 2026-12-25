@@ -34,8 +34,8 @@ def main():
         for proc in processes:
             try:
                 proc.terminate()
-            except:
-                pass
+            except Exception as e:
+                print(f"[!] Process terminate warning: {e}")
         sys.exit(0)
         
     signal.signal(signal.SIGINT, cleanup)

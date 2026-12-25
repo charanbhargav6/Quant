@@ -12,15 +12,8 @@ from __future__ import annotations
 import re
 import numpy as np
 import pandas as pd
-from .engine import BacktestContext, summarize
+from .engine import BacktestContext, compute_mtm_bar_returns, quote_to_account_rate, summarize
 from . import settings as S
-
-_FX_USD_FALLBACK = {
-    "USD": 1.0, "USDT": 1.0, "USDC": 1.0,
-    "EUR": 1.08, "GBP": 1.27, "AUD": 0.65, "NZD": 0.60,
-    "CAD": 0.72, "CHF": 1.12, "JPY": 1.0 / 150.0,
-    "SGD": 0.74, "HKD": 0.128, "SEK": 0.095, "NOK": 0.092,
-}
 
 
 class PortfolioBacktest:
@@ -70,21 +63,7 @@ class PortfolioBacktest:
             s = s[~s.index.duplicated(keep="last")]
             close_series[sym] = s
             # Build causal bar-level strategy return series for same-symbol orthogonal strategy correlation
-            realized = np.zeros(ctx.n, dtype=float)
-            flt = np.zeros(ctx.n, dtype=float)
-            for tr in res["trades"]:
-                eb = min(ctx.n - 1, max(0, int(tr.get("e", int(tr["i"]) + 1))))
-                xb = min(ctx.n - 1, max(eb, int(tr.get("xb", tr["i"]))))
-                realized[xb] += float(tr["r"])
-                rd = float(tr.get("sl_dist") or 0.0)
-                ep = float(tr.get("ep") or ctx.O[eb])
-                if rd > 0 and xb > eb:
-                    sm_t = float(tr.get("size_mult", 1.0))
-                    flt[eb:xb] += (int(tr["d"]) * (ctx.C[eb:xb] - ep) / rd) * sm_t
-            eq_v = np.cumsum(realized) + flt
-            bar_r = np.empty(ctx.n, dtype=float)
-            bar_r[0] = eq_v[0]
-            bar_r[1:] = np.diff(eq_v)
+            bar_r, _ = compute_mtm_bar_returns(res["trades"], ctx)
             s_r = pd.Series(bar_r, index=t_idx)
             strat_ret_series[sym] = s_r[~s_r.index.duplicated(keep="last")]
 
@@ -110,27 +89,15 @@ class PortfolioBacktest:
         skipped_portfolio = {"max_total_open": 0, "portfolio_heat": 0, "correlation": 0, "margin": 0}
         equity = float(self.deposit)
 
+        peer_prices = {
+            re.sub(r"[^A-Z0-9]", "", str(self._base_sym.get(osym, osym) or "").upper().split("=")[0]): float(octx.C[-1])
+            for osym, octx in self.contexts.items()
+            if len(octx.C) and float(octx.C[-1]) > 0
+        }
+
         def _quote_rate(sym: str, px: float, explicit_rate) -> float:
-            if explicit_rate is not None and float(explicit_rate) > 0:
-                return float(explicit_rate)
             base_s = self._base_sym.get(sym, sym)
-            su = re.sub(r"[^A-Z0-9]", "", str(base_s or "").upper().split("=")[0])
-            if len(su) >= 6 and su.startswith("USD") and not su.startswith("USDT") and px > 0:
-                return 1.0 / float(px)
-            if len(su) == 6 and su[:3].isalpha() and su[3:6].isalpha():
-                b_ccy, q_ccy = su[:3], su[3:6]
-                if q_ccy not in ("USD",):
-                    for osym, octx in self.contexts.items():
-                        ob = re.sub(r"[^A-Z0-9]", "", str(self._base_sym.get(osym, osym) or "").upper().split("=")[0])
-                        if ob == f"USD{q_ccy}" and len(octx.C) and octx.C[-1] > 0:
-                            return 1.0 / float(octx.C[-1])
-                        if ob == f"{q_ccy}USD" and len(octx.C) and octx.C[-1] > 0:
-                            return float(octx.C[-1])
-                    if b_ccy in _FX_USD_FALLBACK and px > 0:
-                        return _FX_USD_FALLBACK[b_ccy] / float(px)
-                    if q_ccy in _FX_USD_FALLBACK:
-                        return _FX_USD_FALLBACK[q_ccy]
-            return 1.0
+            return quote_to_account_rate(base_s, px, explicit_rate, peer_prices=peer_prices)
 
         def _corr(sym_a: str, sym_b: str, ts_ns: int) -> float:
             if sym_a == sym_b:

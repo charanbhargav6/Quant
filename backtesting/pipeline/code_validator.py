@@ -50,6 +50,7 @@ ALLOWED_FROM_STRATEGIES: set[str] = {
     "ParamSpec",
     "GRADE_RANK",
     "OPTIONAL_SIGNAL_FIELDS",
+    "wilder_atr",
 }
 
 _BLOCKED_IO_ATTRS: set[str] = {
@@ -85,6 +86,13 @@ BLOCKED_NAMES: set[str] = {
     "getattr", "setattr", "delattr",
     "globals", "locals", "vars", "dir",
     "memoryview", "object", "type",
+}
+
+BLOCKED_IMPORTS: set[str] = BLOCKED_NAMES | {"http", "ftplib"}
+
+BLOCKED_CALLS: set[str] = {
+    "open", "exec", "eval", "compile", "__import__", "input",
+    "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint",
 }
 
 

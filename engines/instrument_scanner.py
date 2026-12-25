@@ -546,16 +546,8 @@ class InstrumentScanner:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _wilder_atr(self, df: pd.DataFrame, period: int) -> float:
-        if len(df) < period + 1:
-            return 0.0
-        tr  = pd.concat([
-            df['high'] - df['low'],
-            (df['high'] - df['close'].shift()).abs(),
-            (df['low']  - df['close'].shift()).abs(),
-        ], axis=1).max(axis=1)
-        atr = tr.ewm(alpha=1.0/period, adjust=False).mean()
-        val = atr.iloc[-1]
-        return float(val) if not pd.isna(val) else 0.0
+        from core.risk_agent import wilder_atr
+        return wilder_atr(df, period=period, default=0.0)
 
     def _get_ohlcv(self, symbol: str, timeframe: str,
                     limit: int) -> Optional[pd.DataFrame]:

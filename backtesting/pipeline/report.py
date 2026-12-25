@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from . import settings as S, store
+from .engine import quote_to_account_rate
 
 
 def _iso_ts(val) -> str:
@@ -102,28 +103,11 @@ def _compute_capital_suitability(
         med_ep = float(np.median(entries))
         # Estimate quote->USD factor (USD-base FX: 1/px; non-USD FX crosses like EURJPY: approx USD(base)/px)
         sym = str((trades[0] or {}).get("sym") or "").upper().replace("/", "").replace("=X", "").strip()
-        _fx_usd = {
-            "USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CHF": 1.13,
-            "CAD": 0.72, "AUD": 0.65, "NZD": 0.60, "JPY": 1.0 / 150.0,
-            "SGD": 0.74, "HKD": 1.0 / 7.8, "CNH": 1.0 / 7.2,
-            "SEK": 0.095, "NOK": 0.093,
-        }
         q_explicit = next(
             (float(t["quote_ccy_rate"]) for t in trades if t.get("quote_ccy_rate") and float(t["quote_ccy_rate"]) > 0),
             None,
         )
-        if q_explicit is not None:
-            q_rate = q_explicit
-        elif len(sym) == 6 and sym.isalpha() and med_ep > 0 and (sym[:3] in _fx_usd or sym[3:] in _fx_usd):
-            base_ccy, quote_ccy = sym[:3], sym[3:]
-            if quote_ccy == "USD":
-                q_rate = 1.0
-            elif base_ccy == "USD":
-                q_rate = 1.0 / med_ep
-            else:
-                q_rate = _fx_usd.get(base_ccy, 1.0) / med_ep
-        else:
-            q_rate = 1.0
+        q_rate = quote_to_account_rate(sym, med_ep, q_explicit)
         min_lot_risk_usd = 0.01 * p75_sl * csize * q_rate
         min_cap = max(250.0, round(min_lot_risk_usd / max(1e-4, risk), -2))
         # Recommended capital supports >= 0.05 lot granularity and comfortable DD headroom

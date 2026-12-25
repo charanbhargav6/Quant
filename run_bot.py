@@ -736,36 +736,31 @@ def run_full_bot(node: str, mode: str):
             traceback.print_exc()
         
         logger.info("[Main] Shutting down gracefully...")
-        try: trading_loop.stop()
-        except: pass
-        try: dynamic_tp.stop()
-        except: pass
-        try: event_hedge.stop()
-        except: pass
-        try: jarvis_manager.stop()
-        except: pass
-        try: sync.stop()
-        except: pass
-        
-        # Stop infrastructure and intelligence
-        try: 
+        def _safe_stop(label, fn):
+            try:
+                fn()
+            except Exception as exc:
+                logger.debug(f"[Main] {label} stop error: {exc}")
+
+        _safe_stop("trading_loop", trading_loop.stop)
+        _safe_stop("dynamic_tp", dynamic_tp.stop)
+        _safe_stop("event_hedge", event_hedge.stop)
+        _safe_stop("jarvis_manager", jarvis_manager.stop)
+        _safe_stop("sync", sync.stop)
+
+        def _stop_sentinel():
             from intelligence.news_sentinel import get_sentinel
             get_sentinel().stop()
-        except: pass
-        
-        try:
+
+        def _stop_x_scraper():
             from intelligence.x_scraper import get_x_scraper
             get_x_scraper().stop()
-        except: pass
-        
-        try: orchestrator.stop()
-        except: pass
-        
-        try: 
-            tg.send("⏹️ Trading Engine shutdown.")
-            tg.stop()
-        except: pass
-        
+
+        _safe_stop("sentinel", _stop_sentinel)
+        _safe_stop("x_scraper", _stop_x_scraper)
+        _safe_stop("orchestrator", orchestrator.stop)
+        _safe_stop("telegram", lambda: (tg.send("⏹️ Trading Engine shutdown."), tg.stop()))
+
         logger.info("[Main] Shutdown complete.")
 
 

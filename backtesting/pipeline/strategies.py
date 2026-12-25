@@ -122,6 +122,17 @@ def register_strategy(cls):
 
 def _arr(s): return np.asarray(s, dtype="float64")
 
+def wilder_atr(high, low, close, period: int = 14) -> np.ndarray:
+    """Compute Wilder-smoothed ATR (alpha=1/period) causally from OHLC arrays."""
+    hi = np.asarray(high, dtype=float)
+    lo = np.asarray(low, dtype=float)
+    cl = np.asarray(close, dtype=float)
+    if len(cl) == 0:
+        return np.zeros(0, dtype=float)
+    prev_c = np.r_[cl[0], cl[:-1]]
+    tr = np.maximum.reduce([hi - lo, np.abs(hi - prev_c), np.abs(lo - prev_c)])
+    return pd.Series(tr).ewm(alpha=1.0 / max(1, int(period)), adjust=False).mean().to_numpy(dtype=float)
+
 # ── Built-in causal strategy (only LiquiditySweepStrategy is bundled; all others live in strategies_custom/ + State/strategies.json) ──
 try:
     from backtesting.pipeline.strategies_sweep import LiquiditySweepStrategy
@@ -130,7 +141,6 @@ except Exception:
     pass
 
 # ═════════════════════════════════════════════════════════════════════════════
-REGISTRY_MAP = {}
 CANDIDATE_ADAPTERS = {"liquidity_sweep"}
 
 def _registry_def(sid):
@@ -145,16 +155,16 @@ def default_symbol(sdef: dict) -> str:
         from brokers.mt5_agent import SYMBOL_MAP
     except Exception:
         SYMBOL_MAP = {}
-    ins = sdef.get("instruments") or []
-    for i in ins:
-        if i in SYMBOL_MAP: return i
-    if ins:
-        return ins[0]
     try:
-        from backtesting.pipeline.instrument_resolver import resolve_instruments
-        return resolve_instruments(sdef.get("market", "auto"), [])[0]
+        from .instrument_resolver import default_symbol as _resolve_default_symbol
+        return _resolve_default_symbol(
+            sdef.get("market", "auto"),
+            sdef.get("instruments") or [],
+            preferred_symbols=SYMBOL_MAP,
+        )
     except Exception:
-        return "EURUSD=X"
+        ins = sdef.get("instruments") or []
+        return ins[0] if ins else "EURUSD=X"
 
 def _load_candidates():
     try:
@@ -166,7 +176,7 @@ def _load_candidates():
         except Exception:
             return []
 
-def build(kind, key, symbol, params=None):
+def build(key, params=None):
     if key in _REG:
         return _REG[key](params=params)
     raise StrategyNotBacktestable(f"Adapter '{key}' is not registered (only liquidity_sweep or uploaded custom strategies are supported).")
@@ -290,7 +300,7 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
         key = ref.split(":", 1)[1]
         if key not in CANDIDATE_ADAPTERS: raise StrategyNotBacktestable(f"unknown adapter '{key}'")
         sym = symbol or "EURUSD=X"
-        strat = build("native", key, sym)
+        strat = build(key)
         if isinstance(getattr(strat, "meta", None), dict):
             strat.meta.setdefault("symbol", sym)
         return strat, {"name": f"adapter:{key}", "symbol": sym, "kind": "adapter"}
@@ -315,8 +325,7 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
             info["lineage_id"] = sdef.get("lineage_id") or sdef.get("parent_id") or cid
             return strat, info
         if ad in CANDIDATE_ADAPTERS:
-            kind = "native" if ad in _REG else "legacy"
-            return build(kind, ad, sym, sdef.get("params")), {
+            return build(ad, sdef.get("params")), {
                 "name": sdef.get("name", cid),
                 "symbol": sym,
                 "kind": "registry" if sdef.get("live_ready") else "candidate",
@@ -324,24 +333,11 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
                 "live_ready_flag": sdef.get("live_ready"),
                 "candidate": sdef,
             }
-        if cid in REGISTRY_MAP:
-            kind, key = REGISTRY_MAP[cid]
-            return build(kind, key, sym), {
-                "name": sdef.get("name", cid),
-                "symbol": sym,
-                "kind": "registry",
-                "lineage_id": cid,
-                "live_ready_flag": sdef.get("live_ready"),
-            }
         raise StrategyNotBacktestable(
             f"strategy '{sdef.get('name', cid)}' has status '{sdef.get('status')}' and no executable adapter. "
             f"Attach adapter (one of {sorted(CANDIDATE_ADAPTERS)}) or upload Python code before backtesting."
         )
 
-    if ref in REGISTRY_MAP:
-        kind, key = REGISTRY_MAP[ref]
-        sym = symbol or "EURUSD=X"
-        return build(kind, key, sym), {"name": ref, "symbol": sym, "kind": "registry", "lineage_id": ref}
     raise StrategyNotBacktestable(f"strategy '{ref}' not found or has no backtest adapter configured.")
 
 def list_backtestable():
@@ -349,8 +345,6 @@ def list_backtestable():
     for c in _load_candidates():
         sid = str(c.get("id") or "")
         ad = str(c.get("adapter") or "")
-        if not ad and sid in REGISTRY_MAP:
-            ad = REGISTRY_MAP[sid][1]
         sym = default_symbol(c)
         tf = str(c.get("timeframe") or "").strip().lower() or None
         if ad.startswith("custom:"):

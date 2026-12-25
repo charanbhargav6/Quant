@@ -392,18 +392,10 @@ class RegimeClassifier:
             except Exception:
                 pass
 
-            # Log feature importances to neural_memory
+            # Log top feature importances
             try:
                 importances = dict(zip(feature_cols, model.feature_importances_))
                 importances = dict(sorted(importances.items(), key=lambda x: x[1], reverse=True))
-                from src.core.neural_memory import NeuralMemory
-                nm = NeuralMemory()
-                nm.store("regime_feature_importances", {
-                    "importances": importances,
-                    "cv_accuracy": float(cv_scores.mean()),
-                    "n_rows": len(df),
-                    "trained_at": datetime.now(timezone.utc).isoformat(),
-                })
                 top3 = list(importances.items())[:3]
                 logger.info(f"[Regime] Top 3 features: {top3}")
             except Exception as e:

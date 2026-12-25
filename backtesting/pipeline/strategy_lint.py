@@ -3,13 +3,7 @@ Static temporal-safety lint for strategy source (complements code_validator + th
 Flags patterns that look at the future or that are unsafe to execute. Returns a list of issues; severity "error" blocks.
 """
 import ast
-from .code_validator import BLOCKED_NAMES
-
-_BLOCKED_IMPORTS = BLOCKED_NAMES | {"http", "ftplib"}
-_BLOCKED_CALLS = {
-    "open", "exec", "eval", "compile", "__import__", "input",
-    "getattr", "setattr", "delattr", "globals", "locals", "vars", "breakpoint",
-}
+from .code_validator import BLOCKED_CALLS as _BLOCKED_CALLS, BLOCKED_IMPORTS as _BLOCKED_IMPORTS
 
 
 def _eval_const_num(node: ast.AST, env: dict):

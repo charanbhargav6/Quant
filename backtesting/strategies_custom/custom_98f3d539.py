@@ -10,13 +10,7 @@ Fixes CrossAssetPairsStrategy:
 """
 import numpy as np
 import pandas as pd
-from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
-
-
-def _wilder_atr(hi: np.ndarray, lo: np.ndarray, cl: np.ndarray, period: int = 14) -> np.ndarray:
-    prev_c = np.r_[cl[0], cl[:-1]]
-    tr = np.maximum.reduce([hi - lo, np.abs(hi - prev_c), np.abs(lo - prev_c)])
-    return pd.Series(tr).ewm(alpha=1.0 / max(1, period), adjust=False).mean().to_numpy(dtype=float)
+from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy, wilder_atr
 
 
 class GoldEurDivergenceStrategy(Strategy):
@@ -105,7 +99,7 @@ class GoldEurDivergenceStrategy(Strategy):
 
         hi = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
         lo = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
-        atr = _wilder_atr(hi, lo, cl, 14)
+        atr = wilder_atr(hi, lo, cl, 14)
 
         for j in range(start, n):
             zj = z[j]

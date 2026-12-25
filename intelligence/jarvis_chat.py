@@ -12,29 +12,11 @@ import time
 import threading
 from collections import defaultdict, deque
 
-import requests as _req
-
 # ── Rate limiter ──────────────────────────────────────────────────────────────
 _rate_lock  = threading.Lock()
 _rate_store = defaultdict(deque)   # ip → deque of unix timestamps
 RATE_LIMIT  = 10                   # max messages
 RATE_WINDOW = 60                   # per this many seconds
-
-# ── Circuit breaker ───────────────────────────────────────────────────────────
-_model_failures  = defaultdict(int)
-_model_last_fail = defaultdict(float)
-MODEL_COOLDOWN   = 300   # seconds before re-trying a dead model
-
-# Confirmed-working models in order of preference (best -> lightest)
-FALLBACK_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    "groq:llama-3.3-70b-versatile",
-    "groq:llama-3.1-8b-instant",
-    "openrouter:google/gemini-2.0-flash-exp:free",
-    "openrouter:meta-llama/llama-3.3-70b-instruct:free",
-    "ollama:qwen2.5:14b",
-]
 
 # ── Sensitive data regex sanitizer ────────────────────────────────────────────
 _SENSITIVE = [
@@ -138,88 +120,6 @@ def build_context(ctx: dict, msg: str, mt5_agent=None) -> str:
         pass
 
     return "\n".join(lines) or "No live data."
-
-# ── Single model call ─────────────────────────────────────────────────────────
-def call_model(model: str, system: str, msg: str, key: str) -> tuple:
-    """Returns (reply_text, http_status_code)"""
-    
-    # --- Local Ollama Call ---
-    if model.startswith("ollama:"):
-        ollama_model = model.split(":", 1)[1]
-        url = "http://localhost:11434/api/chat"
-        payload = {
-            "model": ollama_model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": msg}
-            ],
-            "stream": False,
-            "options": {"temperature": 0.7}
-        }
-        try:
-            resp = _req.post(url, json=payload, timeout=180)
-            if resp.status_code == 200:
-                text = resp.json()["message"]["content"].strip()
-                return text, 200
-            return f"Ollama Error: {resp.text}", resp.status_code
-        except _req.exceptions.ConnectionError:
-            # Ollama not running
-            return "Ollama is not running locally.", 503
-        except Exception as e:
-            return str(e), 500
-
-    # --- Groq Call (OpenAI-compat) ---
-    if model.startswith("groq:"):
-        import os as _os
-        groq_model = model.split(":", 1)[1]
-        groq_key   = _os.environ.get("GROQ_API_KEY", "").strip()
-        if not groq_key:
-            return "GROQ_API_KEY not set.", 503
-        try:
-            resp = _req.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                json={
-                    "model": groq_model,
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user",   "content": msg},
-                    ],
-                    "max_tokens": 2000,
-                    "temperature": 0.7,
-                },
-                headers={
-                    "Authorization": f"Bearer {groq_key}",
-                    "Content-Type": "application/json",
-                },
-                timeout=30,
-            )
-            if resp.status_code == 200:
-                text = resp.json()["choices"][0]["message"]["content"].strip()
-                return text, 200
-            err = resp.json().get("error", {}).get("message", resp.text[:120])
-            return err, resp.status_code
-        except Exception as e:
-            return str(e), 500
-
-    # --- Google Gemini Call ---
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/"
-        f"models/{model}:generateContent?key={key}"
-    )
-    payload = {
-        "contents": [
-            {"role": "user",  "parts": [{"text": system}]},
-            {"role": "model", "parts": [{"text": "Understood. Jarvis ready."}]},
-            {"role": "user",  "parts": [{"text": msg}]}
-        ],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2000}
-    }
-    resp = _req.post(url, json=payload, timeout=20)
-    if resp.status_code == 200:
-        text = resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        return text, 200
-    err_msg = resp.json().get("error", {}).get("message", "Unknown error")
-    return err_msg, resp.status_code
 
 # ── Main entry point (called from quant_server.py) ────────────────────────────
 def handle_chat(msg: str, ctx: dict, ip: str, api_key: str, mt5_agent=None) -> dict:

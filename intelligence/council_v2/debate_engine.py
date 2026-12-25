@@ -1,11 +1,10 @@
 """
 CRAVE Council v2 — Adversarial Debate Engine
 =============================================
-Orchestrates a 3-round structured debate between 6 specialist agents.
+Orchestrates a structured multi-agent debate between 6 specialist agents.
 
 Round 1 — Independent Analysis  (all 6 agents, no cross-talk)
 Round 2 — Cross-Examination     (DevilsAdvocate + RiskManager challenge Round 1)
-Round 3 — Rebuttals             (challenged agents respond briefly)
 Verdict  — Director synthesises the full transcript into a recommendation
 
 The debate is ADVISORY ONLY.  The result dict contains:
@@ -65,15 +64,9 @@ class DebateEngine:
         r2_time = time.time() - t2
         log.info(f"[Debate] Round 2 complete in {r2_time:.1f}s")
 
-        # ── Round 3: Rebuttals ─────────────────────────────────────────────────
-        log.info("[Debate] Round 3 — Rebuttals")
-        t3 = time.time()
-        round3 = self._run_round3(round1, round2, context)
-        r3_time = time.time() - t3
-
         # ── Director's Verdict ─────────────────────────────────────────────────
         log.info("[Debate] Director — synthesising verdict")
-        transcript = {"round1": round1, "round2": round2, "round3": round3}
+        transcript = {"round1": round1, "round2": round2, "round3": {}}
         verdict = self._director.synthesise(transcript, context)
 
         total_time = time.time() - t0
@@ -105,7 +98,7 @@ class DebateEngine:
             "timing": {
                 "round1_s":    round(r1_time, 1),
                 "round2_s":    round(r2_time, 1),
-                "round3_s":    round(r3_time, 1),
+                "round3_s":    0.0,
                 "total_s":     round(total_time, 1),
             },
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -218,8 +211,7 @@ class DebateEngine:
 
         round1 = self._run_round1(ctx)
         round2 = self._run_round2(round1, ctx)
-        round3 = self._run_round3(round1, round2, ctx)
-        transcript = {"round1": round1, "round2": round2, "round3": round3}
+        transcript = {"round1": round1, "round2": round2, "round3": {}}
         verdict = self._director.synthesise(transcript, ctx)
 
         result = {
@@ -504,42 +496,6 @@ class DebateEngine:
                         "targets": [], "severity": "low", "provider": "none",
                     }
         return results
-
-    def _run_round3(self, round1: dict, round2: dict, context: dict) -> dict:
-        """
-        Agents that were directly challenged write a brief rebuttal.
-        Max 2 rebuttals to keep debate time bounded.
-        """
-        # Collect targeted agents
-        challenged = set()
-        for challenge_data in round2.values():
-            challenged.update(challenge_data.get("targets", []))
-
-        rebuttals = {}
-        with ThreadPoolExecutor(max_workers=3) as ex:
-            futures = {}
-            for name in list(challenged)[:3]:  # cap at 3 rebuttals
-                agent = self._agents.get(name)
-                r1_data = round1.get(name, {})
-                r2_challenges = [
-                    d.get("challenge", "")
-                    for d in round2.values()
-                    if name in d.get("targets", [])
-                ]
-                if agent and hasattr(agent, 'rebut') and r2_challenges:
-                    combined_challenge = " | ".join(r2_challenges)
-                    futures[ex.submit(agent.rebut, combined_challenge, context)] = name
-
-            for future in as_completed(futures):
-                name = futures[future]
-                try:
-                    result = future.result(timeout=25)
-                    if result:
-                        rebuttals[name] = result
-                except Exception as e:
-                    log.debug(f"[Debate] Round 3 rebuttal {name}: {e}")
-
-        return rebuttals
 
 
 # ── Singleton ──────────────────────────────────────────────────────────────────

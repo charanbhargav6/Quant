@@ -47,8 +47,6 @@ class TradeAutopsy:
 
     def __init__(self):
         self._lessons: List[Dict] = self._load_lessons()
-        self._api_key = os.environ.get("GEMINI_API_KEY", "")
-        self._openai_key = os.environ.get("OPENAI_API_KEY", "")
 
     # ─────────────────────────────────────────────────────────────────────────
     # PUBLIC API
@@ -248,48 +246,6 @@ Reply in 3-5 concise sentences. Focus on the actionable lesson."""
             analysis = self._rule_based_analysis(trade, context)
 
         return analysis
-
-    def _call_gemini(self, prompt: str) -> Optional[str]:
-        if not self._api_key:
-            return None
-        try:
-            import requests
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/"
-                f"models/gemini-1.5-flash:generateContent"
-                f"?key={self._api_key}"
-            )
-            resp = requests.post(url, json={
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {"maxOutputTokens": 500, "temperature": 0.3}
-            }, timeout=15)
-            if resp.status_code == 200:
-                data = resp.json()
-                return data["candidates"][0]["content"]["parts"][0]["text"]
-        except Exception as e:
-            logger.debug(f"[Autopsy] Gemini call failed: {e}")
-        return None
-
-    def _call_openai(self, prompt: str) -> Optional[str]:
-        if not self._openai_key:
-            return None
-        try:
-            import requests
-            resp = requests.post("https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {self._openai_key}"},
-                json={
-                    "model": "gpt-4o-mini",
-                    "messages": [{"role": "user", "content": prompt}],
-                    "max_tokens": 500,
-                    "temperature": 0.3,
-                },
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
-        except Exception as e:
-            logger.debug(f"[Autopsy] OpenAI call failed: {e}")
-        return None
 
     def _rule_based_analysis(self, trade: dict, context: dict) -> str:
         """Fallback analysis when no LLM is available."""

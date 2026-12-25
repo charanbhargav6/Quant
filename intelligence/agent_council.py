@@ -15,7 +15,6 @@ import json
 import logging
 import math
 import time
-import requests
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
@@ -29,12 +28,6 @@ class BaseAgent:
     role: str = "Generic"
 
     def __init__(self):
-        self._gemini_key = os.environ.get("GEMINI_API_KEY", "")
-        self._groq_key = os.environ.get("GROQ_API_KEY", "")
-        self._openrouter_key = os.environ.get("OPENROUTER_API_KEY", "")
-        self._openai_compat_key = os.environ.get("COUNCIL_OPENAI_API_KEY", "")
-        self._openai_compat_base = os.environ.get("COUNCIL_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-        self._openai_compat_model = os.environ.get("COUNCIL_OPENAI_MODEL", "gpt-5-mini")
         self._last_call_ok = False
         try:
             from config.config import LLM_COUNCIL
@@ -61,141 +54,6 @@ class BaseAgent:
             logger.warning(f"[Council] {self.name}: LLM router error: {exc}")
 
         self._last_call_ok = False
-        return None
-
-    # ── Groq (ultra-fast, free tier) ─────────────────────────────────────
-    def _call_groq(self, prompt: str, system_prompt: str) -> Optional[str]:
-        if not self._groq_key:
-            return None
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={"Authorization": f"Bearer {self._groq_key}"},
-                json={
-                    "model": "llama-3.3-70b-versatile",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "max_tokens": 400,
-                    "temperature": 0.2,
-                },
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
-            else:
-                logger.debug(f"[Groq] HTTP {resp.status_code}: {resp.text[:120]}")
-        except Exception as e:
-            logger.debug(f"[Groq] Error: {e}")
-        return None
-
-    # ── Gemini (Google AI Studio, free tier) ─────────────────────────────
-    def _call_gemini(self, prompt: str, system_prompt: str) -> Optional[str]:
-        if not self._gemini_key:
-            return None
-        try:
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/"
-                f"models/gemini-flash-latest:generateContent"
-                f"?key={self._gemini_key}"
-            )
-            full_prompt = f"SYSTEM: {system_prompt}\n\nUSER: {prompt}"
-            resp = requests.post(
-                url,
-                json={
-                    "contents": [{"parts": [{"text": full_prompt}]}],
-                    "generationConfig": {"maxOutputTokens": 400, "temperature": 0.2},
-                },
-                timeout=15,
-            )
-            if resp.status_code == 200:
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            else:
-                logger.debug(f"[Gemini] HTTP {resp.status_code}: {resp.text[:120]}")
-        except Exception as e:
-            logger.debug(f"[Gemini] Error: {e}")
-        return None
-
-    # ── OpenAI-compatible provider (user-supplied key) ───────────────────
-    def _call_openai_compat(self, prompt: str, system_prompt: str) -> Optional[str]:
-        if not self._openai_compat_key:
-            return None
-        try:
-            resp = requests.post(
-                f"{self._openai_compat_base}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self._openai_compat_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": self._openai_compat_model,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "max_tokens": 400,
-                    "temperature": 0.2,
-                },
-                timeout=20,
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"].get("content", "")
-            logger.debug(f"[OpenAI-compatible] HTTP {resp.status_code}: {resp.text[:120]}")
-        except Exception as e:
-            logger.debug(f"[OpenAI-compatible] Error: {e}")
-        return None
-
-    # ── Ollama (local, offline backup) ───────────────────────────────────
-    def _call_ollama(self, prompt: str, system_prompt: str) -> Optional[str]:
-        url = self.config.get("ollama_url", "http://localhost:11434/api/generate")
-        model = self.config.get("default_ollama_model", "qwen2.5:14b")
-        full_prompt = f"SYSTEM: {system_prompt}\n\nUSER: {prompt}"
-        try:
-            resp = requests.post(
-                url,
-                json={
-                    "model": model,
-                    "prompt": full_prompt,
-                    "stream": False,
-                    "options": {"temperature": 0.2, "num_predict": 400},
-                },
-                timeout=120,
-            )
-            if resp.status_code == 200:
-                return resp.json().get("response", "")
-        except Exception as e:
-            logger.debug(f"[Ollama] Error: {e}")
-        return None
-
-    # ── OpenRouter (backup, many models) ─────────────────────────────────
-    def _call_openrouter(self, prompt: str, system_prompt: str) -> Optional[str]:
-        if not self._openrouter_key:
-            return None
-        try:
-            resp = requests.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {self._openrouter_key}",
-                    "HTTP-Referer": "https://crave-trading.local",
-                },
-                json={
-                    "model": "meta-llama/llama-3.3-70b-instruct:free",
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "max_tokens": 400,
-                    "temperature": 0.2,
-                },
-                timeout=20,
-            )
-            if resp.status_code == 200:
-                return resp.json()["choices"][0]["message"]["content"]
-            else:
-                logger.debug(f"[OpenRouter] HTTP {resp.status_code}: {resp.text[:120]}")
-        except Exception as e:
-            logger.debug(f"[OpenRouter] Error: {e}")
         return None
 
 

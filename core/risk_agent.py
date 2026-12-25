@@ -19,6 +19,30 @@ from typing import Optional
 logger = logging.getLogger("crave.trading.risk")
 
 
+def wilder_atr_series(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Compute Wilder's smoothed ATR series over an OHLC DataFrame."""
+    high_low = df["high"] - df["low"]
+    high_close = (df["high"] - df["close"].shift()).abs()
+    low_close = (df["low"] - df["close"].shift()).abs()
+    tr = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
+    return tr.ewm(alpha=1.0 / max(1, int(period)), adjust=False).mean()
+
+
+def wilder_atr(df: pd.DataFrame, period: int = 14, default: Optional[float] = None) -> float:
+    """Return latest Wilder ATR value with consistent short-DataFrame fallback."""
+    if len(df) < period + 1:
+        if default is not None:
+            return float(default)
+        return float((df["high"] - df["low"]).mean()) if len(df) > 0 else 0.001
+    val = wilder_atr_series(df, period=period).iloc[-1]
+    if not pd.isna(val):
+        return float(val)
+    if default is not None:
+        return float(default)
+    last_close = float(df["close"].iloc[-1]) if len(df) > 0 else 0.0
+    return last_close * 0.005 if last_close > 0 else 0.001
+
+
 class RiskAgent:
     def __init__(self, telegram_agent=None):
         self.telegram               = telegram_agent
@@ -136,22 +160,7 @@ class RiskAgent:
     # ─────────────────────────────────────────────────────────────────────────
 
     def calculate_atr(self, df: pd.DataFrame, period: int = 14) -> float:
-        if len(df) < period + 1:
-            return (df['high'] - df['low']).mean() if len(df) > 0 else 0.001
-
-        high_low   = df['high'] - df['low']
-        high_close = (df['high'] - df['close'].shift()).abs()
-        low_close  = (df['low']  - df['close'].shift()).abs()
-        tr         = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
-        atr        = tr.ewm(alpha=1.0 / period, adjust=False).mean()
-        val        = atr.iloc[-1]
-        if not pd.isna(val):
-            return val
-        # Instrument-relative fallback: 0.5% of the last close price.
-        # A flat 0.001 causes SL ≈ entry for high-priced assets (e.g. Gold at
-        # $2000), which makes size_position() return 0 and silently skip the trade.
-        last_close = df['close'].iloc[-1] if len(df) > 0 else 0
-        return last_close * 0.005 if last_close > 0 else 0.001
+        return wilder_atr(df, period=period)
 
     # ─────────────────────────────────────────────────────────────────────────
     # POSITION SIZING — unchanged from v9.0

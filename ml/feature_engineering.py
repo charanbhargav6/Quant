@@ -63,7 +63,7 @@ def extract_features(symbol: str,
     Parameters:
       symbol:       Instrument symbol
       df_1h:        1H OHLCV DataFrame at signal time
-      context:      Output from strategy_agent.analyze_market_context()
+      context:      Market context dict (regime, session, and macro metadata)
       session_name: 'london' / 'ny' / 'asian'
     """
     features = {}
@@ -226,15 +226,8 @@ def extract_features(symbol: str,
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _calc_atr(df: pd.DataFrame, period: int = 14) -> float:
-    if len(df) < period + 1:
-        return float((df['high'] - df['low']).mean()) if len(df) > 0 else 0.001
-    tr  = pd.concat([
-        df['high'] - df['low'],
-        (df['high'] - df['close'].shift()).abs(),
-        (df['low']  - df['close'].shift()).abs(),
-    ], axis=1).max(axis=1)
-    val = tr.ewm(alpha=1.0/period, adjust=False).mean().iloc[-1]
-    return float(val) if not pd.isna(val) else 0.001
+    from core.risk_agent import wilder_atr
+    return wilder_atr(df, period=period)
 
 
 def _swing_proximity(df: pd.DataFrame,

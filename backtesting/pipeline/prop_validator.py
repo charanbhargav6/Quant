@@ -27,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 from . import data_store as ds, settings as S
-from .engine import BacktestContext, summarize
+from .engine import BacktestContext, daily_sharpe_from_trades, summarize
 from .portfolio import PortfolioBacktest
 from .strategies import causality_check, resolve
 
@@ -153,29 +153,6 @@ def _flatten_before_weekend(tr: dict, ctx: BacktestContext) -> Tuple[dict, bool]
         "weekend_flattened": True,
     }
     return new_tr, True
-
-
-def _daily_sharpe_from_trades(
-    trades: List[dict],
-    all_day_ords: List[int],
-    risk_by_leg: Optional[Dict[str, float]] = None,
-    default_risk: float = 0.01,
-) -> float:
-    """Compute annualised (252d) Sharpe from a common daily-return calendar across legs."""
-    if not all_day_ords or len(all_day_ords) < 5:
-        return 0.0
-    day_ret: Dict[int, float] = {d: 0.0 for d in all_day_ords}
-    for tr in trades:
-        d_ord = int(int(tr["x"]) // 86_400_000_000_000)
-        if d_ord in day_ret:
-            lk = str(tr.get("leg_key") or tr.get("sym") or "")
-            rf = float((risk_by_leg or {}).get(lk, default_risk))
-            day_ret[d_ord] += float(tr["r"]) * rf
-    arr = np.asarray([day_ret[d] for d in all_day_ords], dtype=float)
-    sd = float(np.std(arr, ddof=1)) if len(arr) >= 5 else 0.0
-    if sd <= 1e-12:
-        return 0.0
-    return float((np.mean(arr) / sd) * np.sqrt(252.0))
 
 
 def _prepare_legs_and_trades(
@@ -495,12 +472,12 @@ def _prepare_legs_and_trades(
         cal_days = sorted(all_bar_days) if all_bar_days else sorted({int(int(tr["x"]) // 86_400_000_000_000) for tr in raw_trades})
         risk_by_leg = {lk: float(meta_l["risk_per_trade_pct"]) / 100.0 for lk, meta_l in leg_meta.items()}
         single_daily_sh = [
-            _daily_sharpe_from_trades(leg_single_trades[lk], cal_days, {lk: risk_by_leg[lk]})
+            daily_sharpe_from_trades(leg_single_trades[lk], cal_days, {lk: risk_by_leg[lk]}, default_risk=0.01)
             for lk in contexts
         ]
         best_single_sh = max(single_daily_sh, default=0.0)
         comb_dd = float(comb_m.get("max_dd_pct") or 0.0)
-        comb_sh = _daily_sharpe_from_trades(raw_trades, cal_days, risk_by_leg)
+        comb_sh = daily_sharpe_from_trades(raw_trades, cal_days, risk_by_leg, default_risk=0.01)
         diversification = {
             "combined_max_dd_pct": round(comb_dd, 2),
             "worst_single_max_dd_pct": round(worst_single_dd, 2),
@@ -628,7 +605,7 @@ def _simulate_accounts(
     cons_pct = profile.get("consistency_max_day_pct")
     max_risk_cap = profile.get("max_risk_per_trade_pct")
 
-    def _usd_risk(tr: dict, bal_ref: float) -> float:
+    def _usd_risk(tr: dict) -> float:
         base_pct = float(risk_override_pct) if risk_override_pct is not None else float(tr["leg_risk_pct"])
         eff_pct = base_pct * float(risk_mult)
         if max_risk_cap is not None:
@@ -747,7 +724,7 @@ def _simulate_accounts(
                 if tidx not in phase_open_ids or tidx in missed_ids:
                     continue
                 active_today = True
-                ur = _usd_risk(tr, init_bal)
+                ur = _usd_risk(tr)
                 lo_u = (lo_v - stress_slip) * ur
                 hi_u = (hi_v - stress_slip) * ur
                 real_u = (float(tr["r"]) - stress_slip) * ur
@@ -842,7 +819,7 @@ def _simulate_accounts(
                     continue
                 phase_open_ids.discard(tidx)
                 eff_r = float(tr["r"]) - stress_slip
-                pnl_usd = eff_r * _usd_risk(tr, init_bal)
+                pnl_usd = eff_r * _usd_risk(tr)
                 bal += pnl_usd
                 day_realized += pnl_usd
                 total_trades_eval += 1

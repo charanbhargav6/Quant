@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 from . import settings as S
 _log = logging.getLogger("bt.phases")
-from .engine import BacktestContext, summarize, UNIVERSAL
+from .engine import BacktestContext, compute_mtm_bar_returns, summarize, UNIVERSAL
 from .strategies import ParamSpec
 
 def check(name, value, op, thr, note=""):
@@ -717,22 +717,8 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
     col_returns, holds = [], []
     for tr in cands:
         res = ctx.run(tr)
-        realized = np.zeros(ctx.n, dtype=float)
-        flt = np.zeros(ctx.n, dtype=float)
-        for t in res["trades"]:
-            eb = min(ctx.n - 1, max(0, int(t.get("e", int(t["i"]) + 1))))
-            xb = min(ctx.n - 1, max(eb, int(t.get("xb", t["i"]))))
-            holds.append(xb - eb)
-            realized[xb] += float(t["r"])
-            rd = float(t.get("sl_dist") or 0.0)
-            ep = float(t.get("ep") or ctx.O[eb])
-            if rd > 0 and xb > eb:
-                sm = float(t.get("size_mult", 1.0))
-                flt[eb:xb] += (int(t["d"]) * (ctx.C[eb:xb] - ep) / rd) * sm
-        eq_vec = np.cumsum(realized) + flt
-        vec = np.empty(ctx.n, dtype=float)
-        vec[0] = eq_vec[0]
-        vec[1:] = np.diff(eq_vec)
+        vec, tr_holds = compute_mtm_bar_returns(res["trades"], ctx)
+        holds.extend(tr_holds)
         col_returns.append(vec)
     cand_keys = {(code_hash or "", _store._hash_obj(p)) for p in cands}
     n_total = max(1, len(set(best_rec) | cand_keys))

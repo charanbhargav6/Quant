@@ -105,13 +105,6 @@ class BaseSpecialist:
         """
         return {"challenge": "N/A", "targets": [], "severity": "low", "provider": "skip"}
 
-    def rebut(self, challenge: str, context: dict) -> Optional[str]:
-        """
-        Round 3A — respond to a challenge targeting this agent.
-        Returns rebuttal string or None if not challenged.
-        """
-        return None
-
 
 # ── Agent 1: Quant Analyst ─────────────────────────────────────────────────────
 

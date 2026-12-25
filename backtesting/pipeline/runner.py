@@ -25,7 +25,7 @@ from .store import JobState, Cancelled
 from .strategies import resolve, causality_check, StrategyNotBacktestable, ParamSpec
 from . import holdout as HO
 from .strategy_lint import lint_strategy_source, has_blocking_issues
-from .engine import BacktestContext, summarize
+from .engine import BacktestContext, daily_sharpe_from_trades, summarize
 from . import phases as P
 from . import mt5_downloader as dl, data_store as ds
 
@@ -265,22 +265,6 @@ def _load_symbol_data(symbol: str, days: int, opts: dict, data_path: str, bar_mi
                 dsum = {"mt5_used": False, "warning": str(ex)}
         bars, q, meta = ds.load_bars(symbol, days, end=end_date, start=start_date, bar_minutes=bar_minutes, d1_mode=d1_mode)
     return bars, q, meta, dsum
-
-
-def _daily_sharpe_from_trades(trades: list, all_day_ords: list) -> float:
-    """Comparable daily-return Sharpe (annualised sqrt(252)) over a shared trading-day calendar."""
-    if not all_day_ords or len(all_day_ords) < 5:
-        return 0.0
-    day_r = {d: 0.0 for d in all_day_ords}
-    for tr in trades:
-        d_ord = int(int(tr["x"]) // 86_400_000_000_000)
-        if d_ord in day_r:
-            day_r[d_ord] += float(tr["r"])
-    arr = np.asarray([day_r[d] for d in all_day_ords], dtype=float)
-    sd = float(np.std(arr, ddof=1)) if len(arr) >= 5 else 0.0
-    if sd <= 1e-12:
-        return 0.0
-    return float((np.mean(arr) / sd) * np.sqrt(252.0))
 
 
 def preflight_wfo_days(days: int, bar_minutes: int = None) -> dict:
@@ -543,8 +527,8 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             cm = df_c.corr().fillna(0.0)
             corr_matrix = {k1: {k2: round(float(cm.loc[k1, k2]), 3) for k2 in cm.columns} for k1 in cm.columns}
     cal_days = sorted(all_bar_days) if all_bar_days else sorted({int(int(tr["x"]) // 86_400_000_000_000) for tr in pf_res["trades"]})
-    single_leg_daily_sh = [_daily_sharpe_from_trades(leg_trades_map[lk], cal_days) for lk in contexts]
-    comb_daily_sh = _daily_sharpe_from_trades(pf_res["trades"], cal_days)
+    single_leg_daily_sh = [daily_sharpe_from_trades(leg_trades_map[lk], cal_days, default_risk=1.0) for lk in contexts]
+    comb_daily_sh = daily_sharpe_from_trades(pf_res["trades"], cal_days, default_risk=1.0)
     worst_dd = max(single_leg_dds) if single_leg_dds else 0.0
     best_sh = max(single_leg_daily_sh) if single_leg_daily_sh else 0.0
     diversification = {

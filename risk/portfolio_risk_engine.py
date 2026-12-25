@@ -39,6 +39,7 @@ CURRENCY EXPOSURE:
 """
 
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -199,12 +200,10 @@ class PortfolioRiskEngine:
         return True, "OK"
 
     def _empirical_corr(self, sym_a: str, sym_b: str, window_bars: int = 96) -> Optional[float]:
-        """Compute rolling 1H return correlation using MarketDataRouter (1h cache)."""
+        """Compute rolling 1H return correlation via unified CorrelationEngine helper (1h cache)."""
         if sym_a == sym_b:
             return 1.0
         import time as _time
-        import numpy as np
-        import pandas as pd
 
         key = tuple(sorted((sym_a, sym_b)))
         now_s = _time.time()
@@ -212,30 +211,12 @@ class PortfolioRiskEngine:
             return self._corr_cache[key]
 
         try:
-            from data.market_data_router import get_data_router
-            router = get_data_router()
-            df_a = router.get_ohlcv(sym_a, "1h", limit=window_bars + 10)
-            df_b = router.get_ohlcv(sym_b, "1h", limit=window_bars + 10)
-            if df_a is not None and df_b is not None and len(df_a) >= 20 and len(df_b) >= 20:
-                if "time" in df_a.columns and "time" in df_b.columns:
-                    sa = pd.Series(
-                        df_a["close"].to_numpy(dtype=float),
-                        index=pd.to_datetime(df_a["time"], utc=True),
-                    ).pct_change().dropna()
-                    sb = pd.Series(
-                        df_b["close"].to_numpy(dtype=float),
-                        index=pd.to_datetime(df_b["time"], utc=True),
-                    ).pct_change().dropna()
-                    joined = pd.concat([sa, sb], axis=1, join="inner").dropna().tail(window_bars)
-                    if len(joined) >= 15:
-                        xa = joined.iloc[:, 0].to_numpy(dtype=float)
-                        xb = joined.iloc[:, 1].to_numpy(dtype=float)
-                        if np.std(xa, ddof=1) > 1e-12 and np.std(xb, ddof=1) > 1e-12:
-                            v = float(np.corrcoef(xa, xb)[0, 1])
-                            if np.isfinite(v):
-                                self._corr_cache[key] = v
-                                self._corr_ts[key] = now_s
-                                return v
+            from engines.correlation_engine import compute_empirical_pair_correlation
+            v = compute_empirical_pair_correlation(sym_a, sym_b, window_bars=window_bars)
+            if v is not None and math.isfinite(v):
+                self._corr_cache[key] = float(v)
+                self._corr_ts[key] = now_s
+                return float(v)
         except Exception as e:
             logger.debug(f"[PortfolioRisk] Empirical corr failed {sym_a}/{sym_b}: {e}")
 

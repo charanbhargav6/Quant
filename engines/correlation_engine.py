@@ -224,36 +224,68 @@ class CorrelationEngine:
         return 0.0  # Unknown pair — assume uncorrelated
 
     def _compute_correlation(self, sym_a: str, sym_b: str) -> Optional[float]:
-        """
-        Compute rolling 50-period return correlation from 1H data.
-        """
-        try:
-            import yfinance as yf
+        """Compute rolling 1H return correlation via unified empirical correlation helper."""
+        return compute_empirical_pair_correlation(
+            sym_a, sym_b, window_bars=50, allow_yf_fallback=True
+        )
 
-            df_a = yf.Ticker(sym_a).history(period="10d", interval="1h")
-            df_b = yf.Ticker(sym_b).history(period="10d", interval="1h")
 
-            if df_a is None or df_b is None:
-                return None
-            if len(df_a) < 30 or len(df_b) < 30:
-                return None
+def compute_empirical_pair_correlation(
+    sym_a: str,
+    sym_b: str,
+    window_bars: int = 96,
+    allow_yf_fallback: bool = False,
+) -> Optional[float]:
+    """Compute aligned 1H return correlation via MarketDataRouter (optional yfinance fallback)."""
+    if sym_a == sym_b:
+        return 1.0
+    try:
+        from data.market_data_router import get_data_router
+        router = get_data_router()
+        df_a = router.get_ohlcv(sym_a, "1h", limit=window_bars + 10)
+        df_b = router.get_ohlcv(sym_b, "1h", limit=window_bars + 10)
+        if df_a is not None and df_b is not None and len(df_a) >= 20 and len(df_b) >= 20:
+            if "time" in df_a.columns and "time" in df_b.columns:
+                sa = pd.Series(
+                    df_a["close"].to_numpy(dtype=float),
+                    index=pd.to_datetime(df_a["time"], utc=True),
+                ).pct_change().dropna()
+                sb = pd.Series(
+                    df_b["close"].to_numpy(dtype=float),
+                    index=pd.to_datetime(df_b["time"], utc=True),
+                ).pct_change().dropna()
+                joined = pd.concat([sa, sb], axis=1, join="inner").dropna().tail(window_bars)
+                if len(joined) >= 15:
+                    xa = joined.iloc[:, 0].to_numpy(dtype=float)
+                    xb = joined.iloc[:, 1].to_numpy(dtype=float)
+                    if np.std(xa, ddof=1) > 1e-12 and np.std(xb, ddof=1) > 1e-12:
+                        v = float(np.corrcoef(xa, xb)[0, 1])
+                        if np.isfinite(v):
+                            return v
+    except Exception as e:
+        logger.debug(f"[Correlation] Router corr failed for {sym_a}/{sym_b}: {e}")
 
-            ret_a = df_a["Close"].pct_change().dropna().values[-50:]
-            ret_b = df_b["Close"].pct_change().dropna().values[-50:]
-
-            min_len = min(len(ret_a), len(ret_b))
-            if min_len < 20:
-                return None
-
-            ret_a = ret_a[-min_len:]
-            ret_b = ret_b[-min_len:]
-
-            corr = float(np.corrcoef(ret_a, ret_b)[0, 1])
-            return corr if not np.isnan(corr) else 0.0
-
-        except Exception as e:
-            logger.debug(f"[Correlation] Compute failed for {sym_a}/{sym_b}: {e}")
+    if not allow_yf_fallback:
+        return None
+    try:
+        import yfinance as yf
+        df_a = yf.Ticker(sym_a).history(period="10d", interval="1h")
+        df_b = yf.Ticker(sym_b).history(period="10d", interval="1h")
+        if df_a is None or df_b is None or len(df_a) < 30 or len(df_b) < 30:
             return None
+        ret_a = df_a["Close"].pct_change().dropna().values[-window_bars:]
+        ret_b = df_b["Close"].pct_change().dropna().values[-window_bars:]
+        min_len = min(len(ret_a), len(ret_b))
+        if min_len < 20:
+            return None
+        xa, xb = ret_a[-min_len:], ret_b[-min_len:]
+        if np.std(xa, ddof=1) <= 1e-12 or np.std(xb, ddof=1) <= 1e-12:
+            return 0.0
+        corr = float(np.corrcoef(xa, xb)[0, 1])
+        return corr if not np.isnan(corr) else 0.0
+    except Exception as e:
+        logger.debug(f"[Correlation] yf fallback failed for {sym_a}/{sym_b}: {e}")
+        return None
 
 
 # ── Singleton ──────────────────────────────────────────────────────────────

@@ -37,19 +37,20 @@ AUTO_BASKET: list[str] = ["EURUSD=X", "XAUUSD=X", "BTC-USD"]
 ENABLED_MARKETS: set[str] = {"forex", "gold", "crypto", "silver"}
 
 
-def resolve_instruments(market: str, instruments: list[str]) -> list[str]:
+def resolve_instruments(market: str, instruments: list[str], preferred_symbols=None) -> list[str]:
     """
     Return the instrument list for a strategy.
 
     Priority:
-        1. User-specified instruments (non-empty list) → returned as-is
+        1. User-specified instruments (non-empty list) → returned as-is (with preferred_symbols prioritised first if supplied)
         2. Market with known benchmarks                → MARKET_BENCHMARKS[market]
         3. "auto" or unknown / disabled market         → AUTO_BASKET
 
     Parameters
     ----------
-    market      : market label from strategy spec, e.g. "forex", "gold", "auto"
-    instruments : user-provided list (may be empty / None)
+    market            : market label from strategy spec, e.g. "forex", "gold", "auto"
+    instruments       : user-provided list (may be empty / None)
+    preferred_symbols : optional collection of symbols to prioritize when choosing from user instruments
 
     Returns
     -------
@@ -57,6 +58,10 @@ def resolve_instruments(market: str, instruments: list[str]) -> list[str]:
     """
     # 1. User explicitly chose instruments
     if instruments:
+        if preferred_symbols:
+            pref = [i for i in instruments if i in preferred_symbols]
+            if pref:
+                return pref + [i for i in instruments if i not in preferred_symbols]
         return list(instruments)
 
     # 2. Known enabled market with benchmarks
@@ -71,10 +76,10 @@ def resolve_instruments(market: str, instruments: list[str]) -> list[str]:
     return list(AUTO_BASKET)
 
 
-def default_symbol(market: str, instruments: list[str]) -> str:
+def default_symbol(market: str, instruments: list[str], preferred_symbols=None) -> str:
     """
     Return the primary (first) symbol for a strategy.
 
     Equivalent to resolve_instruments(...)[0].
     """
-    return resolve_instruments(market, instruments)[0]
+    return resolve_instruments(market, instruments, preferred_symbols=preferred_symbols)[0]

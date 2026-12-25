@@ -40,7 +40,7 @@ _APPROX_USD_PER_CCY = {
 }
 
 
-def quote_to_account_rate(symbol: str, entry_px: float, explicit_rate=None) -> float:
+def quote_to_account_rate(symbol: str, entry_px: float, explicit_rate=None, peer_prices: dict = None) -> float:
     """Convert 1 unit of instrument quote currency into USD account currency."""
     if explicit_rate is not None and float(explicit_rate) > 0:
         return float(explicit_rate)
@@ -56,6 +56,13 @@ def quote_to_account_rate(symbol: str, entry_px: float, explicit_rate=None) -> f
             return 1.0
         if base == "USD":
             return (1.0 / float(entry_px)) if entry_px > 0 else 1.0
+        if peer_prices:
+            p_uq = peer_prices.get(f"USD{quote}")
+            if p_uq is not None and float(p_uq) > 0:
+                return 1.0 / float(p_uq)
+            p_qu = peer_prices.get(f"{quote}USD")
+            if p_qu is not None and float(p_qu) > 0:
+                return float(p_qu)
         if base in _APPROX_USD_PER_CCY and entry_px > 0:
             return _APPROX_USD_PER_CCY[base] / float(entry_px)
         if quote in _APPROX_USD_PER_CCY:
@@ -846,6 +853,71 @@ class BacktestContext:
 # ── metrics ──────────────────────────────────────────────────────────────────
 def _iso(ns): return pd.Timestamp(int(ns), tz="UTC").strftime("%Y-%m-%dT%H:%M:%SZ")
 
+def _accumulate_mtm_r(trades: list, ctx, include_worst: bool = False):
+    """Accumulate per-bar realized R, open floating R, optional worst-bar R, and bar hold lengths."""
+    n_bars = int(ctx.n)
+    realized = np.zeros(n_bars, dtype=float)
+    open_float = np.zeros(n_bars, dtype=float)
+    worst_float = np.zeros(n_bars, dtype=float) if include_worst else None
+    holds = []
+    if n_bars <= 0:
+        return realized, open_float, worst_float, holds
+    for t in trades:
+        eb = min(n_bars - 1, max(0, int(t.get("e", int(t["i"]) + 1))))
+        default_xb = min(n_bars - 1, eb + max(0, int(t.get("bars", 1)) - 1)) if "bars" in t else int(t.get("i", eb))
+        xb = max(eb, min(n_bars - 1, int(t.get("xb", default_xb))))
+        holds.append(xb - eb)
+        realized[xb] += float(t["r"])
+        ep = float(t.get("ep") or ctx.O[eb])
+        rd = float(t.get("sl_dist") or 0.0)
+        d = int(t["d"])
+        if rd > 0 and xb > eb:
+            eff_mult = float(t.get("size_mult", 1.0))
+            sl = slice(eb, xb)
+            open_float[sl] += (d * (ctx.C[sl] - ep) / rd) * eff_mult
+            if include_worst:
+                adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
+                worst_float[sl] += (d * (adv_px - ep) / rd) * eff_mult
+    return realized, open_float, worst_float, holds
+
+
+def compute_mtm_bar_returns(trades: list, ctx) -> tuple[np.ndarray, list[int]]:
+    """Return bar-by-bar mark-to-market R-return vector and trade hold durations (bars)."""
+    n_bars = int(ctx.n)
+    if n_bars <= 0:
+        return np.zeros(0, dtype=float), []
+    realized, flt, _, holds = _accumulate_mtm_r(trades, ctx, include_worst=False)
+    eq_vec = np.cumsum(realized) + flt
+    bar_r = np.empty(n_bars, dtype=float)
+    bar_r[0] = eq_vec[0]
+    if n_bars > 1:
+        bar_r[1:] = np.diff(eq_vec)
+    return bar_r, holds
+
+
+def daily_sharpe_from_trades(
+    trades: list,
+    all_day_ords: list,
+    risk_by_leg: dict = None,
+    default_risk: float = 1.0,
+) -> float:
+    """Compute annualised (252d) Sharpe over a shared calendar of day ordinals."""
+    if not all_day_ords or len(all_day_ords) < 5:
+        return 0.0
+    day_ret = {d: 0.0 for d in all_day_ords}
+    for tr in trades:
+        d_ord = int(int(tr["x"]) // 86_400_000_000_000)
+        if d_ord in day_ret:
+            lk = str(tr.get("leg_key") or tr.get("sym") or "")
+            rf = float((risk_by_leg or {}).get(lk, default_risk))
+            day_ret[d_ord] += float(tr["r"]) * rf
+    arr = np.asarray([day_ret[d] for d in all_day_ords], dtype=float)
+    sd = float(np.std(arr, ddof=1)) if len(arr) >= 5 else 0.0
+    if sd <= 1e-12:
+        return 0.0
+    return float((np.mean(arr) / sd) * np.sqrt(252.0))
+
+
 def _compute_mtm_stats(trades, ctx, risk: float):
     """Bar-by-bar mark-to-market equity stats using open trades across bar closes."""
     n_bars = ctx.n
@@ -884,26 +956,7 @@ def _compute_mtm_stats(trades, ctx, risk: float):
         s_eq = pd.Series(eq_usd_close, index=ts_days).groupby(level=0).last()
         s_ret = s_eq.pct_change().fillna((s_eq.iloc[0] - init_eq) / init_eq)
     else:
-        eq_close = np.zeros(n_bars, dtype=float)
-        realized_by_bar = np.zeros(n_bars, dtype=float)
-        open_float = np.zeros(n_bars, dtype=float)
-        worst_bar_float = np.zeros(n_bars, dtype=float)
-        for t in trades:
-            eb = int(t.get("e", int(t["i"]) + 1))
-            xb = int(t.get("xb", min(n_bars - 1, eb + max(0, int(t.get("bars", 1)) - 1))))
-            xb = max(eb, min(n_bars - 1, xb))
-            realized_by_bar[xb] += float(t["r"])
-            ep = float(t.get("ep") or ctx.O[eb])
-            rd = float(t.get("sl_dist") or 0.0)
-            d = int(t["d"])
-            if rd > 0 and xb > eb:
-                eff_mult = float(t.get("size_mult", 1.0))
-                # Floating unrealized R while trade is open prior to exit bar xb
-                sl = slice(eb, xb)
-                flt_c = (d * (ctx.C[sl] - ep) / rd) * eff_mult
-                open_float[sl] += flt_c
-                adv_px = ctx.L[sl] if d > 0 else ctx.H[sl]
-                worst_bar_float[sl] += (d * (adv_px - ep) / rd) * eff_mult
+        realized_by_bar, open_float, worst_bar_float, _ = _accumulate_mtm_r(trades, ctx, include_worst=True)
         realized_cum = np.cumsum(realized_by_bar)
         eq_close = realized_cum + open_float
         eq_low = realized_cum + np.minimum(open_float, worst_bar_float)

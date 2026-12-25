@@ -47,31 +47,7 @@ from typing import Optional
 logger = logging.getLogger("crave.prop_firm_guard")
 
 # ── Firm rules database (verified April 2026) ─────────────────────────────
-FIRM_RULES = {
-    "ftmo": {
-        "name":            "FTMO",
-        "max_loss_pct":    0.10,   # 10% of starting balance (static — key advantage)
-        "daily_loss_pct":  0.05,   # 5% of starting balance
-        "profit_target":   0.10,   # 10% Phase 1, 5% Phase 2
-        "min_trading_days": 4,
-        "news_restriction": True,  # no trading 2min before/after high-impact news
-        "drawdown_type":   "static",  # calculated from STARTING balance, not peak
-        "max_trades_per_day": None,
-        "max_position_lots": None,
-        "note": "Static drawdown = biggest advantage. Build cushion aggressively.",
-    },
-    "fundednext": {
-        "name":            "FundedNext",
-        "max_loss_pct":    0.10,
-        "daily_loss_pct":  0.05,
-        "profit_target":   0.08,
-        "min_trading_days": 5,
-        "news_restriction": False,  # Stellar plan allows news trading
-        "drawdown_type":   "static",
-        "max_trades_per_day": None,
-        "max_position_lots": None,
-        "note": "Best profit split (95%) on Stellar plan. Lower fees than FTMO.",
-    },
+_BASE_FIRM_RULES = {
     "the5ers": {
         "name":            "The5ers Hyper",
         "max_loss_pct":    0.06,   # Tighter — 6% max
@@ -144,18 +120,6 @@ FIRM_RULES = {
         "max_position_lots": None,
         "note": "India broker. SEBI intraday margin rules apply.",
     },
-    "fundingpips": {
-        "name":            "Funding Pips (2-Step Pro)",
-        "max_loss_pct":    0.06,   # 6% max overall drawdown
-        "daily_loss_pct":  0.03,   # 3% daily loss limit — STRICT
-        "profit_target":   0.08,   # 8% Phase 1, 5% Phase 2
-        "min_trading_days": 3,
-        "news_restriction": False,  # Funding Pips allows news trading
-        "drawdown_type":   "static",
-        "max_trades_per_day": None,
-        "max_position_lots": None,
-        "note": "2-Step Pro: Tightest limits (3% daily, 6% max). Static drawdown. 80% profit split.",
-    },
     "fundingpips_1step": {
         "name":            "Funding Pips (1-Step)",
         "max_loss_pct":    0.06,   # 6% max
@@ -167,18 +131,6 @@ FIRM_RULES = {
         "max_trades_per_day": None,
         "max_position_lots": None,
         "note": "1-Step: Single phase, 10% target, 3% daily, 6% max. 80% split.",
-    },
-    "fundingpips_standard": {
-        "name":            "Funding Pips (2-Step Standard)",
-        "max_loss_pct":    0.10,   # 10% max
-        "daily_loss_pct":  0.05,   # 5% daily
-        "profit_target":   0.08,   # 8% Phase 1
-        "min_trading_days": 3,
-        "news_restriction": False,
-        "drawdown_type":   "static",
-        "max_trades_per_day": None,
-        "max_position_lots": None,
-        "note": "2-Step Standard: More relaxed (5% daily, 10% max). 80% split.",
     },
     "fundingpips_zero": {
         "name":            "Funding Pips (Zero)",
@@ -194,24 +146,26 @@ FIRM_RULES = {
     },
 }
 
-
 _PROFILE_ALIASES = {
     "ftmo": "ftmo_2step_normal",
     "fundednext": "fundednext_stellar_2step",
     "the5ers": "the5ers_high_stakes",
-    "fundingpips": "fundingpips_2step",
-    "fundingpips_1step": "fundingpips_2step_pro",
+    "fundingpips": "fundingpips_2step_pro",
     "fundingpips_standard": "fundingpips_2step",
     "topstep": "topstep_50k",
     "apex": "apex_50k_trailing",
 }
+_SYNCED_PROFILE_KEYS = ("ftmo", "fundednext", "fundingpips", "fundingpips_standard")
 
 
 def _rules_from_profile(firm_key: str) -> Optional[dict]:
     """Resolve rules backed by core.prop_firm_profiles via short-key alias or profile ID."""
     try:
         from core.prop_firm_profiles import get_profile
-        pid = _PROFILE_ALIASES.get(firm_key, firm_key)
+        key = str(firm_key or "").strip().lower()
+        if not key:
+            return None
+        pid = _PROFILE_ALIASES.get(key, key)
         prof = get_profile(pid)
         if not prof:
             return None
@@ -239,6 +193,33 @@ def _rules_from_profile(firm_key: str) -> Optional[dict]:
         return None
 
 
+def _build_firm_rules() -> dict:
+    """Build FIRM_RULES cleanly from core.prop_firm_profiles plus broker/guard presets."""
+    rules = {}
+    for key in _SYNCED_PROFILE_KEYS:
+        prof_rules = _rules_from_profile(key)
+        if prof_rules:
+            rules[key] = prof_rules
+    rules.update({k: dict(v) for k, v in _BASE_FIRM_RULES.items()})
+    return rules
+
+
+FIRM_RULES = _build_firm_rules()
+
+
+def get_firm_rules(firm_key: Optional[str]) -> Optional[dict]:
+    """Resolve rules for either a short key (`ftmo`) or a prop_firm_profiles ID (`e8_one`)."""
+    key = str(firm_key or "").strip().lower()
+    if not key:
+        return None
+    if key in _SYNCED_PROFILE_KEYS or key not in FIRM_RULES:
+        prof_rules = _rules_from_profile(key)
+        if prof_rules:
+            return prof_rules
+    base = FIRM_RULES.get(key)
+    return dict(base) if base else None
+
+
 class PropFirmGuard:
     """
     Enforces prop firm rules before every trade.
@@ -248,13 +229,13 @@ class PropFirmGuard:
     def __init__(self, firm: str = "ftmo", account_size: float = 10000.0,
                  account_id: Optional[object] = None, db=None):
         self.firm_key      = (firm or "ftmo").lower()
-        if self.firm_key in FIRM_RULES:
+        if self.firm_key in FIRM_RULES and self.firm_key not in _SYNCED_PROFILE_KEYS:
             self.rules = dict(FIRM_RULES[self.firm_key])
             prof_rules = _rules_from_profile(self.firm_key)
             if prof_rules:
                 self.rules.setdefault("profile_id", prof_rules.get("profile_id"))
         else:
-            self.rules = _rules_from_profile(self.firm_key) or dict(FIRM_RULES["ftmo"])
+            self.rules = get_firm_rules(self.firm_key) or dict(FIRM_RULES.get("ftmo", {}))
         self.account_size  = account_size       # starting/initial balance
         self.current_equity = account_size
         self.peak_equity   = account_size

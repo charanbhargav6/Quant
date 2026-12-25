@@ -20,13 +20,7 @@ from typing import List, Tuple
 import numpy as np
 import pandas as pd
 
-from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
-
-
-def _wilder_atr_np(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int = 14) -> np.ndarray:
-    prev_c = np.r_[close[0], close[:-1]]
-    tr = np.maximum.reduce([high - low, np.abs(high - prev_c), np.abs(low - prev_c)])
-    return pd.Series(tr).ewm(alpha=1.0 / period, adjust=False).mean().to_numpy(dtype=float)
+from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy, wilder_atr
 
 
 def _cluster_levels(values: List[float], tol: float, min_touches: int = 2) -> List[float]:
@@ -107,7 +101,7 @@ class LiquiditySweepStrategy(Strategy):
         hi = df["high"].to_numpy(dtype=float)
         lo = df["low"].to_numpy(dtype=float)
         cl = df["close"].to_numpy(dtype=float)
-        atr = _wilder_atr_np(hi, lo, cl, 14)
+        atr = wilder_atr(hi, lo, cl, 14)
 
         bodies = np.abs(cl - op)
         avg_body = pd.Series(bodies).rolling(20, min_periods=5).mean().to_numpy(dtype=float)

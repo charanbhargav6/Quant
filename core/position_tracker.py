@@ -587,13 +587,13 @@ class PositionTracker:
         try:
             from infra.node_orchestrator import orchestrator
             my_node = orchestrator.get_active_node()
-        except:
+        except Exception:
             my_node = "unknown"
-            
+
         try:
             from data.market_data_router import get_data_router
             router = get_data_router()
-        except:
+        except Exception:
             router = None
             
         if not positions_snapshot:

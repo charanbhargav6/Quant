@@ -14,7 +14,7 @@ import win32api
 import win32con
 import win32gui
 from infra.node_orchestrator import orchestrator
-from infra.aws_manager import aws
+from infra.aws_manager import get_aws
 
 logger = logging.getLogger("crave.sleep_watcher")
 
@@ -24,7 +24,7 @@ def _on_sleep(reason="Sleep/Shutdown Event"):
     
     # Fire AWS start API call immediately
     logger.info("[SleepWatcher] Firing AWS start command...")
-    aws().start_instance(wait=False)
+    get_aws().start_instance(wait=False)
     
     # Tell orchestrator to immediately hand over power
     orchestrator.trigger_failover("laptop", f"Laptop {reason}")
@@ -60,9 +60,9 @@ def start_watcher():
     # Pre-warm AWS connection and cache instance ID so start is instant on sleep
     def _warm_aws():
         try:
-            aws()._get_instance_id()
-        except Exception:
-            pass
+            get_aws()._get_instance_id()
+        except Exception as e:
+            logger.debug(f"[SleepWatcher] AWS pre-warm skipped: {e}")
     threading.Thread(target=_warm_aws, daemon=True).start()
 
     def _loop():

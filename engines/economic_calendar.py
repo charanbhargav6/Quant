@@ -509,6 +509,53 @@ class EconomicCalendar:
         except Exception as exc:
             logger.debug(f"[EconCal] Cache save failed: {exc}")
 
+    _COUNTRY_TO_CCY = {
+        "US": "USD", "EU": "EUR", "EZ": "EUR", "GB": "GBP", "UK": "GBP",
+        "JP": "JPY", "IN": "INR", "CA": "CAD", "AU": "AUD", "NZ": "NZD", "CH": "CHF",
+    }
+
+    def check_red_folder(self, currencies=("USD",), window_mins: int = 90) -> Dict[str, Any]:
+        """Return nearest high/critical event within ``window_mins`` for requested currencies."""
+        if isinstance(currencies, str):
+            currencies = (currencies,)
+        currencies_upper = [str(c).strip().upper() for c in currencies if str(c).strip()] or ["USD"]
+        try:
+            self._maybe_refresh()
+        except Exception as exc:
+            logger.debug(f"[EconCal] check_red_folder refresh skipped: {exc}")
+
+        now = datetime.now(timezone.utc)
+        upcoming: List[Dict[str, Any]] = []
+        for ev in self._all_events():
+            impact = str(ev.get("impact_tier") or ev.get("impact") or "").lower()
+            if impact not in ("critical", "high"):
+                continue
+            ev_ccy = str(ev.get("currency") or "").strip().upper()
+            if not ev_ccy:
+                ev_ccy = self._COUNTRY_TO_CCY.get(str(ev.get("country") or "").strip().upper(), "")
+            if not any(c in ev_ccy for c in currencies_upper):
+                continue
+            dt = _parse_utc(ev.get("event_utc") or ev.get("datetime"))
+            if dt is None:
+                continue
+            mins_away = int((dt - now).total_seconds() / 60)
+            if abs(mins_away) <= int(window_mins):
+                upcoming.append({
+                    "is_danger": True,
+                    "event_name": ev.get("title") or ev.get("name") or "Unknown",
+                    "currency": ev_ccy,
+                    "time_to_event_mins": mins_away,
+                })
+
+        if upcoming:
+            nearest = min(upcoming, key=lambda e: abs(e["time_to_event_mins"]))
+            logger.warning(
+                f"[EconCal] RED FOLDER: {nearest['event_name']} "
+                f"({nearest['currency']}) in {nearest['time_to_event_mins']}min"
+            )
+            return nearest
+        return {"is_danger": False, "event_name": "No immediate threats."}
+
     def upcoming_summary(self) -> str:
         events = self.get_upcoming_events(hours=24)
         if not events:

@@ -9,13 +9,7 @@ Improvements over VolBreakoutSqueezeStrategy:
 """
 import numpy as np
 import pandas as pd
-from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
-
-
-def _wilder_atr(hi: np.ndarray, lo: np.ndarray, cl: np.ndarray, period: int = 14) -> np.ndarray:
-    prev_c = np.r_[cl[0], cl[:-1]]
-    tr = np.maximum.reduce([hi - lo, np.abs(hi - prev_c), np.abs(lo - prev_c)])
-    return pd.Series(tr).ewm(alpha=1.0 / max(1, period), adjust=False).mean().to_numpy(dtype=float)
+from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy, wilder_atr
 
 
 class VolBreakoutSqueezeV2Strategy(Strategy):
@@ -73,7 +67,7 @@ class VolBreakoutSqueezeV2Strategy(Strategy):
         cl = pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)
         cl_s = pd.Series(cl)
 
-        atr = _wilder_atr(hi, lo, cl, 14)
+        atr = wilder_atr(hi, lo, cl, 14)
         mid = cl_s.rolling(bb_len, min_periods=bb_len).mean().to_numpy(dtype=float)
         sd = cl_s.rolling(bb_len, min_periods=bb_len).std(ddof=0).to_numpy(dtype=float)
 

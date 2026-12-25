@@ -37,12 +37,8 @@ def fetch_data(symbol, period="2y"):
     return df
 
 def calculate_atr(df, period=14):
-    tr = pd.concat([
-        df['high'] - df['low'],
-        (df['high'] - df['close'].shift()).abs(),
-        (df['low'] - df['close'].shift()).abs(),
-    ], axis=1).max(axis=1)
-    return tr.ewm(alpha=1.0/period, adjust=False).mean()
+    from core.risk_agent import wilder_atr_series
+    return wilder_atr_series(df, period=period)
 
 def generate_future_labels(df):
     """

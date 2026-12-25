@@ -77,7 +77,7 @@ def _tz_localize_utc(df: pd.DataFrame) -> pd.DataFrame:
     """
     FIX v9.1: Ensure all 'time' columns are UTC-aware.
     Binance returns naive datetimes; Alpaca returns tz-aware.
-    Mixing them causes TypeError when StrategyAgent compares timestamps.
+    Mixing them causes TypeError when strategies compare timestamps.
     """
     if df['time'].dt.tz is None:
         df['time'] = df['time'].dt.tz_localize('UTC')
@@ -531,93 +531,10 @@ class DataAgent:
     def check_red_folder(self,
                          currencies: Union[str, tuple, list] = ("USD",),
                          window_mins: int = 90) -> dict:
-        """
-        ForexFactory XML high-impact event scanner.
-
-        FIX v9.1: Now accepts multiple currencies.
-        WHY: If you call check_red_folder("USD") while trading EURUSD,
-        you'll miss ECB rate decisions and EU CPI prints that move the pair
-        200-300 pips. Both sides of a pair need to be checked.
-
-        Usage:
-            check_red_folder("USD")               # single currency (backward compat)
-            check_red_folder(("EUR", "USD"))       # pair-aware — checks both
-            check_red_folder(["GBP", "USD"])       # list syntax also works
-
-        Returns the nearest high-impact event across ALL specified currencies.
-        """
-        if isinstance(currencies, str):
-            currencies = (currencies,)  # backward compat: single string still works
-
-        currencies_upper = [c.strip().upper() for c in currencies]
-        logger.info(f"[DataAgent] Checking red-folder for {currencies_upper}...")
-
+        """Delegate pair-aware red-folder checks to the unified EconomicCalendar."""
         try:
-            import xml.etree.ElementTree as ET
-
-            url = "https://nfs.faireconomy.media/ff_calendar_thisweek.xml"
-            r   = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
-            if r.status_code != 200:
-                return {"is_danger": False, "event_name": "Calendar unavailable."}
-
-            root            = ET.fromstring(r.text)
-            now             = datetime.now(timezone.utc)
-            upcoming_events = []
-
-            for ev in root.findall(".//event"):
-                ev_currency = ev.findtext("country", "").strip().upper()
-                impact      = ev.findtext("impact", "").strip()
-
-                # FIX: Check if the event's currency is in ANY of our watched currencies
-                if not any(c in ev_currency for c in currencies_upper):
-                    continue
-                if impact != "High":
-                    continue
-
-                name     = ev.findtext("title", "Unknown").strip()
-                date_str = ev.findtext("date", "").strip()
-                time_str = ev.findtext("time", "").strip()
-
-                mins_away = None
-                if date_str and time_str and time_str.lower() != "all day":
-                    try:
-                        from zoneinfo import ZoneInfo
-                        eastern = ZoneInfo("America/New_York")
-                        ev_dt   = datetime.strptime(
-                            f"{date_str} {time_str}", "%m-%d-%Y %I:%M%p"
-                        )
-                        ev_dt     = ev_dt.replace(tzinfo=eastern)
-                        mins_away = int(
-                            (ev_dt.astimezone(timezone.utc) - now).total_seconds() / 60
-                        )
-                    except Exception:
-                        try:
-                            ev_dt   = datetime.strptime(
-                                f"{date_str} {time_str}", "%m-%d-%Y %I:%M%p"
-                            )
-                            ev_dt     = ev_dt.replace(tzinfo=timezone.utc)
-                            mins_away = int((ev_dt - now).total_seconds() / 60)
-                        except Exception:
-                            pass
-
-                if mins_away is not None and abs(mins_away) <= window_mins:
-                    upcoming_events.append({
-                        "is_danger":          True,
-                        "event_name":         name,
-                        "currency":           ev_currency,
-                        "time_to_event_mins": mins_away,
-                    })
-
-            if upcoming_events:
-                nearest = min(upcoming_events, key=lambda e: abs(e['time_to_event_mins']))
-                logger.warning(
-                    f"[DataAgent] RED FOLDER: {nearest['event_name']} "
-                    f"({nearest['currency']}) in {nearest['time_to_event_mins']}min"
-                )
-                return nearest
-
-            return {"is_danger": False, "event_name": "No immediate threats."}
-
+            from engines.economic_calendar import get_calendar
+            return get_calendar().check_red_folder(currencies=currencies, window_mins=window_mins)
         except Exception as e:
             logger.debug(f"[DataAgent] Red folder error (ignoring): {e}")
             return {"is_danger": False, "event_name": "Calendar unavailable."}
@@ -663,7 +580,7 @@ class DataAgent:
 
         FIX 1 v9.1 — DST: London opens at 07:00 UTC in winter (GMT) but
         08:00 UTC in summer (BST). Fixed UTC hour comparison missed this.
-        Now uses ZoneInfo, consistent with strategy_agent_v9_1.py.
+        Uses ZoneInfo for DST-accurate session detection.
 
         FIX 2 v9.1 — Boolean logic bug:
         OLD: bool(sessions and "Asian" not in sessions or overlap)

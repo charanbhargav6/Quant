@@ -309,8 +309,8 @@ class SupabasePusher:
                         ]
                         closed_ids |= set(stale_ids)
                         self._positions_cleaned_once = True
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug(f"[Pusher] stale open-position cleanup error: {e}")
             if closed_ids:
                 self._delete_where("crave_open_positions", "trade_id", list(closed_ids))
                 for cid in closed_ids:
@@ -381,8 +381,8 @@ class SupabasePusher:
                 if db:
                     try:
                         db.save_trade({**row, "lot_size": row["volume"]})
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        logger.debug(f"[Pusher] DB save_trade error for {tid}: {e}")
                 self._synced_closed.add(tid)
         except Exception as e:
             logger.debug(f"[Pusher] _sync_mt5_closed_trades: {e}")
@@ -754,8 +754,8 @@ class SupabasePusher:
                 accts = db.get_accounts() or []
                 self.push_accounts_snapshot(accts)
                 counts["accounts"] = len(accts)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[Pusher] push_accounts_snapshot error: {e}")
             try:
                 recent = db.get_recent_trades(limit=50, is_paper=None) or []
                 for tr in recent:
@@ -764,8 +764,8 @@ class SupabasePusher:
                         self.push_trade(tr)
                         self._synced_closed.add(tid)
                         counts["trades"] += 1
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[Pusher] push_trade sync error: {e}")
 
         # 2. Strategies registry
         try:
@@ -773,8 +773,8 @@ class SupabasePusher:
             strats = list_strategies() or []
             self.push_strategies_snapshot(strats)
             counts["strategies"] = len(strats)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[Pusher] push_strategies_snapshot error: {e}")
 
         # 3. Completed backtests (latest 20)
         try:
@@ -784,8 +784,8 @@ class SupabasePusher:
                 if snap and snap.get("status") in _bt_store.TERMINAL:
                     self.push_backtest_result(snap)
                     counts["backtests"] += 1
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[Pusher] push_backtest_result error: {e}")
 
         # 4. Completed prop validations (latest 20)
         try:
@@ -796,8 +796,8 @@ class SupabasePusher:
                     if doc.get("status") == "completed":
                         self.push_prop_eval(doc)
                         counts["prop_evals"] += 1
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[Pusher] push_prop_eval error: {e}")
 
         self._last_full_sync_ts = datetime.now(timezone.utc).isoformat()
         self._last_health_ts = 0.0
@@ -868,8 +868,8 @@ class SupabasePusher:
             if now - full_last >= 600:
                 try:
                     self.sync_all_local_to_cloud()
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug(f"[Pusher] periodic full sync error: {e}")
                 full_last = now
 
             if now - hb_last >= self.HEARTBEAT_INTERVAL_S:

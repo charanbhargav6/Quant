@@ -25,12 +25,7 @@
   };
 
   const esc = s => (global.escHtml ? global.escHtml(s) : String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
-  const base = () => {
-    if (typeof global.apiBase === 'function') return global.apiBase();
-    const b = (global.CRAVE_API_BASE || '').replace(/\/$/, '');
-    if (b) return b;
-    return location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:8765';
-  };
+  const base = () => (typeof global.apiBase === 'function' ? global.apiBase() : ((global.CRAVE_API_BASE || '').replace(/\/$/, '') || (location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:8765')));
   async function api(path, opt = {}) {
     const h = { 'Content-Type': 'application/json' };
     if (global.CRAVE_API_TOKEN) h['X-CRAVE-Token'] = global.CRAVE_API_TOKEN;
