@@ -54,8 +54,6 @@ class VolBreakoutSqueezeV2Strategy(Strategy):
         out = Signals.empty(n)
         out.trail_atr_mult = np.full(n, np.nan, dtype=float)
         out.max_hold_bars = np.full(n, np.nan, dtype=float)
-        if n < 100 or "time" not in df.columns:
-            return out
 
         bb_len = int(self.params.get("bb_len", 20))
         kc_mult = float(self.params.get("kc_mult", 2.0))
@@ -65,6 +63,10 @@ class VolBreakoutSqueezeV2Strategy(Strategy):
         sl_mult = float(self.params.get("sl_atr_mult", 2.25))
         tr_mult = float(self.params.get("trail_atr_mult", 2.5))
         max_hold = float(self.params.get("max_hold_bars", 36))
+
+        start = max(bb_len + sq_bars + 5, ema_slow_n + 5)
+        if n <= start or "time" not in df.columns:
+            return out
 
         hi = pd.to_numeric(df["high"], errors="coerce").to_numpy(dtype=float)
         lo = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
@@ -94,7 +96,6 @@ class VolBreakoutSqueezeV2Strategy(Strategy):
         sum_chg = cl_s.diff().abs().rolling(14, min_periods=14).sum()
         er = (net_chg / sum_chg.replace(0.0, np.nan)).fillna(0.0).to_numpy(dtype=float)
 
-        start = max(bb_len + sq_bars + 5, ema_slow_n + 5)
         for j in range(start, n):
             atr_j = atr[j]
             if not (np.isfinite(atr_j) and atr_j > 0):

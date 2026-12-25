@@ -58,7 +58,16 @@ class GoldEurDivergenceStrategy(Strategy):
         out.tp_dist = np.full(n, np.nan, dtype=float)
         out.exit_signal = np.zeros(n, dtype=np.int8)
         out.max_hold_bars = np.full(n, np.nan, dtype=float)
-        if n < 100 or "time" not in df.columns:
+
+        lb = int(self.params.get("lookback", 72))
+        entry_z = float(self.params.get("entry_z", 2.0))
+        exit_z = float(self.params.get("exit_z", 0.25))
+        sl_mult = float(self.params.get("sl_atr_mult", 2.25))
+        tp_mult = float(self.params.get("tp_atr_mult", 3.50))
+        max_hold = float(self.params.get("max_hold_bars", 48))
+        start = max(lb + 3, 4)
+
+        if n <= start or "time" not in df.columns:
             return out
 
         aux_map = (data_ctx or {}).get("aux") or {}
@@ -70,13 +79,6 @@ class GoldEurDivergenceStrategy(Strategy):
         if bench_df is None or "time" not in bench_df.columns:
             return out
 
-        lb = int(self.params.get("lookback", 72))
-        entry_z = float(self.params.get("entry_z", 2.0))
-        exit_z = float(self.params.get("exit_z", 0.25))
-        sl_mult = float(self.params.get("sl_atr_mult", 2.25))
-        tp_mult = float(self.params.get("tp_atr_mult", 3.50))
-        max_hold = float(self.params.get("max_hold_bars", 48))
-
         t_main = pd.DatetimeIndex(pd.to_datetime(df["time"], utc=True)).as_unit("ns")
         t_bench = pd.DatetimeIndex(pd.to_datetime(bench_df["time"], utc=True)).as_unit("ns")
         main_tbl = pd.DataFrame({"ts": t_main.asi8, "cl": pd.to_numeric(df["close"], errors="coerce").to_numpy(dtype=float)})
@@ -86,7 +88,7 @@ class GoldEurDivergenceStrategy(Strategy):
         cl = aligned["cl"].to_numpy(dtype=float)
         bcl = aligned["bcl"].to_numpy(dtype=float)
         valid = np.isfinite(cl) & (cl > 0) & np.isfinite(bcl) & (bcl > 0)
-        if valid.sum() < lb + 10:
+        if valid.sum() < start:
             return out
 
         log_a = pd.Series(np.where(valid, np.log(np.maximum(cl, 1e-12)), np.nan))
@@ -105,7 +107,7 @@ class GoldEurDivergenceStrategy(Strategy):
         lo = pd.to_numeric(df["low"], errors="coerce").to_numpy(dtype=float)
         atr = _wilder_atr(hi, lo, cl, 14)
 
-        for j in range(lb + 3, n):
+        for j in range(start, n):
             zj = z[j]
             zp = z[j - 1]
             atr_j = atr[j]

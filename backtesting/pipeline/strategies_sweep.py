@@ -89,8 +89,6 @@ class LiquiditySweepStrategy(Strategy):
         n = len(df)
         out = Signals.empty(n)
         out.tp_dist = np.full(n, np.nan, dtype=float)
-        if n < 120 or "time" not in df.columns:
-            return out
 
         confirm_bars = int(self.params["confirm_bars"])
         min_sw_atr = float(self.params["min_sweep_atr"])
@@ -99,6 +97,10 @@ class LiquiditySweepStrategy(Strategy):
         sl_buf_atr = float(self.params["sl_atr_buf"])
         rr_target = float(self.params["rr_target"])
         eq_tol_atr = float(self.params["eq_tol_atr"])
+        start_bar = max(60, confirm_bars + 5)
+
+        if n <= start_bar or "time" not in df.columns:
+            return out
 
         times = pd.to_datetime(df["time"], utc=True)
         op = df["open"].to_numpy(dtype=float)
@@ -163,7 +165,6 @@ class LiquiditySweepStrategy(Strategy):
         h4_sh, h4_sl = _causal_swings(h4["high"].to_numpy(), h4["low"].to_numpy(), lb=3)
         bar_ns = pd.DatetimeIndex(times).as_unit("ns").asi8
 
-        start_bar = max(60, confirm_bars + 5)
         for j in range(start_bar, n):
             atr_j = atr[j]
             avg_b = avg_body[j]
