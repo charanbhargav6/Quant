@@ -113,7 +113,7 @@ class MT5Agent:
     def _decrypt_env_password(raw: str) -> str:
         """
         MT5_PASSWORD in .env.<profile> is written encrypted (Fernet) by
-        account_endpoints_patch.py as of the account-verification fix.
+        core/account_endpoints.py as of the account-verification fix.
         Fall back to treating it as plaintext if decryption fails, so
         pre-existing .env files with an old-style plaintext password
         don't break — re-saving the account through the UI will migrate

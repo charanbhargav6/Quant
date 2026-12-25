@@ -24,8 +24,8 @@ from flask import Flask, jsonify, request, send_file, abort, make_response, Resp
 from flask_cors import CORS
 from dotenv import load_dotenv
 
-# Account security patch (v5/v6): real broker verification + Fernet encryption
-from core.account_endpoints_patch import register_account_routes
+# Account routes: real broker verification + Fernet encryption
+from core.account_endpoints import register_account_routes
 
 profile = None
 if "--profile" in sys.argv:
@@ -2598,7 +2598,8 @@ def api_account_detail(acc_id: str):
         if saved_strat:
             try:
                 acc_strats_enabled = _json.loads(saved_strat.get("strategies_enabled", '["all"]'))
-            except:
+            except Exception as e:
+                log.debug(f"[Account] Failed to parse strategies_enabled: {e}")
                 acc_strats_enabled = ["all"]
 
     strategies_list = [{
@@ -2619,7 +2620,7 @@ def api_account_detail(acc_id: str):
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Account routes: /api/accounts/add, /api/prop_firms, /api/accounts/zerodha/complete
-# Registered via account_endpoints_patch (v5/v6 security patch):
+# Registered via core.account_endpoints:
 #   - Real broker verification before any DB write
 #   - Fernet-encrypted passwords/secrets in DB and .env.<profile> files
 #   - Zerodha OAuth two-step flow
@@ -5699,7 +5700,7 @@ if __name__ == "__main__":
     profile_str = f" (Profile: {profile})" if profile else ""
     print(f"[3/3] Starting server{profile_str} on http://127.0.0.1:{port}")
     print()
-    print("  TIP: For a live test order (micro), run:  python test_trade.py")
+    print("  TIP: For a live test order (micro), run:  python scripts/manual/test_trade.py")
     print()
 
     app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)

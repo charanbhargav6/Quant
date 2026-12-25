@@ -14,9 +14,9 @@ def check(name, ok, detail):
 
 for module in [
     "config.config", "core.database_manager", "core.account_connector",
-    "core.account_endpoints_patch", "core.trading_loop", "brokers.broker_router",
+    "core.account_endpoints", "core.trading_loop", "brokers.broker_router",
     "brokers.binance_agent", "core.data_agent", "intelligence.agent_council",
-    "core.strategy_registry", "add_xm_account",
+    "core.strategy_registry",
 ]:
     try:
         import_module(module)
@@ -48,12 +48,10 @@ except Exception as exc:
     check("central live router", False, repr(exc))
 
 try:
-    source = (ROOT / "add_xm_account.py").read_text(encoding="utf-8")
-    check("XM helper verified", "verify_and_connect" in source and 'status="verified"' in source, "verification precedes persistence")
-    check("XM helper DB contract", "capital=float(result[\"balance\"])" in source and "strategies=strategies_json" in source, "matches DatabaseManager.add_account")
-    check("XM helper no forced delete", "DELETE FROM accounts" not in source, "does not delete unrelated accounts")
+    source = (ROOT / "core" / "account_endpoints.py").read_text(encoding="utf-8")
+    check("Account endpoints verified", "verify_and_connect" in source and "db.add_account(" in source, "verification precedes persistence")
 except Exception as exc:
-    check("XM helper", False, repr(exc))
+    check("Account endpoints", False, repr(exc))
 
 try:
     from core.data_agent import _binance_market_symbol

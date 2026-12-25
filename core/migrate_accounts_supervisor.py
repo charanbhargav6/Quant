@@ -53,7 +53,7 @@ def migrate(db):
             logger.error(f"[Migration] Failed adding accounts.{name}: {e}")
 
     # Backfill: any pre-existing row saved by the OLD /api/accounts/add
-    # (before account_endpoints_patch.py) has account_type in {"prop_firm",
+    # (before core/account_endpoints.py) has account_type in {"prop_firm",
     # "real", "demo", "binance"} but no broker column — infer broker from
     # server string as a best-effort default so the supervisor doesn't
     # choke on rows created before this migration existed.

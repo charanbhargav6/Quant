@@ -26,7 +26,7 @@ WHAT IT DELIBERATELY DOES NOT DO:
     mistaken call here can't accidentally spawn a redundant process for
     a broker that doesn't need one.
   - Does not decide WHEN to launch — that's the caller's job (wired into
-    the verify-and-connect success path in account_endpoints_patch.py).
+    the verify-and-connect success path in core/account_endpoints.py).
 """
 
 import os
