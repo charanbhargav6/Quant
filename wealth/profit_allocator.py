@@ -228,27 +228,26 @@ class ProfitAllocator:
         try:
             from brokers.broker_router import get_router
             router = get_router()
+            alpaca = router._get_alpaca_stocks()
 
             # Simple SIP: split equally across SPY, QQQ, VTI
             etfs = ["SPY", "QQQ", "VTI"]
             per_etf = round(amount / len(etfs), 2)
+            executed_count = 0
 
             for etf in etfs:
                 try:
-                    # Fractional shares via Alpaca
-                    router._alpaca_client().submit_order(
-                        symbol=etf,
-                        notional=per_etf,
-                        side="buy",
-                        type="market",
-                        time_in_force="day",
-                    )
-                    logger.info(f"[Wealth] SIP: Bought ${per_etf} of {etf}")
+                    # Fractional notional shares via AlpacaStocksAgent
+                    res = alpaca.place_notional_order(etf, "buy", per_etf)
+                    if res:
+                        executed_count += 1
+                        logger.info(f"[Wealth] SIP: Bought ${per_etf} of {etf}")
                 except Exception as e:
                     logger.warning(f"[Wealth] SIP {etf} failed: {e}")
 
-            investment_bucket["status"] = "executed"
-            self._save_state()
+            if executed_count > 0:
+                investment_bucket["status"] = "executed"
+                self._save_state()
 
         except Exception as e:
             logger.warning(f"[Wealth] Investment execution failed: {e}")

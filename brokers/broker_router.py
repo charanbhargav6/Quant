@@ -142,16 +142,29 @@ class BrokerRouter:
 
         return False, "OK"
 
-    def close_position(self, symbol: str, exchange: str, ticket: Optional[int] = None) -> bool:
-        """Route close request to the correct live broker (by MT5 ticket when available)."""
+    def close_position(self, symbol: str, exchange: str = "",
+                       ticket: Optional[int] = None,
+                       partial_qty: Optional[float] = None) -> bool:
+        """Route close request to the correct live broker (never blocked by WFO gates)."""
+        if not exchange:
+            from config.config import get_instrument
+            exchange = get_instrument(symbol).get("exchange", "mt5")
 
-        logger.info(f"[Router] Sending LIVE close command for {symbol} on {exchange} (ticket={ticket})")
+        logger.info(
+            f"[Router] Sending LIVE close command for {symbol} on {exchange} "
+            f"(ticket={ticket}, partial_qty={partial_qty})"
+        )
+        close_kw = {"ticket": ticket, "crave_symbol": symbol}
+        if partial_qty is not None:
+            close_kw["volume"] = partial_qty
         try:
             if exchange == "mt5":
                 agent = self._get_mt5()
-                return agent.close_position(ticket=ticket, crave_symbol=symbol)
+                return agent.close_position(**close_kw)
             elif exchange == "alpaca":
                 agent = self._get_alpaca_stocks()
+                if partial_qty is not None:
+                    return agent.close_position(symbol, partial_qty=partial_qty)
                 return agent.close_position(symbol)
             elif exchange == "zerodha":
                 agent = self._get_zerodha()
@@ -165,13 +178,13 @@ class BrokerRouter:
                 for acc in db.get_accounts():
                     if (acc.get("broker") or "").lower() == "binance" and acc.get("status") == "connected":
                         ag = mgr.get_agent(acc["id"])
-                        if ag and ag.close_position(ticket=ticket, crave_symbol=symbol):
+                        if ag and ag.close_position(**close_kw):
                             closed_any = True
                 if closed_any:
                     return True
                 from brokers.binance_agent import BinanceAgent
                 ag_fb = BinanceAgent()
-                return ag_fb.close_position(ticket=ticket, crave_symbol=symbol)
+                return ag_fb.close_position(**close_kw)
             else:
                 logger.warning(f"[Router] Unknown exchange {exchange} for close_position")
                 return False
@@ -304,10 +317,15 @@ class BrokerRouter:
 
                 info = agent.get_account_info()
                 eq_value = info["equity"] if info else 1000.0
-                # Binance sizing kept simple (fixed 0.01 lot per calculate_lot_size
-                # stub in BinanceAgent) — flagged in strategy_architecture_research.md
-                # as a known simplification, not something this phase changes.
-                lot_size = agent.calculate_lot_size(symbol, eq_value, risk_pct, 0)
+                entry = validated.get("entry", current_price)
+                lot_size = agent.calculate_lot_size(
+                    symbol, eq_value, risk_pct, 0,
+                    entry=entry, sl=sl,
+                )
+                if lot_size <= 0:
+                    last_error = f"Lot size 0 for {symbol} on Binance account {acc.get('login')}"
+                    logger.info(f"[Router] {last_error}")
+                    continue
 
                 _sid = validated.get("strategy_id") or "CRAVE"
                 _grd = validated.get("grade", "?")

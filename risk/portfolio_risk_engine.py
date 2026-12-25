@@ -434,7 +434,7 @@ class PortfolioRiskEngine:
         1. Largest unrealised loss (protect remaining equity first)
         2. If all profitable: largest heat contributor (free up room)
         """
-        from core.position_tracker import positions
+        from core.position_tracker import PositionTracker, positions
         from core.data_agent import DataAgent
 
         all_pos    = positions.get_all()
@@ -450,8 +450,8 @@ class PortfolioRiskEngine:
 
                 live_price  = float(df['close'].iloc[-1])
                 entry       = pos["entry_price"]
-                sl_dist     = abs(entry - pos["current_sl"])
-                if sl_dist == 0:
+                sl_dist     = PositionTracker.risk_distance(pos)
+                if sl_dist <= 0:
                     continue
 
                 direction = pos["direction"]
@@ -482,12 +482,12 @@ class PortfolioRiskEngine:
 
         try:
             from brokers.broker_router import get_router
-            get_router().execute(
-                {"symbol": symbol, "direction": "close",
-                 "trade_id": trade_id},
-                pos.get("current_price", 0),
-                is_paper=pos.get("is_paper", True),
-            )
+            from config.config import get_instrument
+            exchange = pos.get("exchange") or get_instrument(symbol).get("exchange", "mt5")
+            ticket = pos.get("mt5_ticket") or pos.get("ticket")
+            closed = get_router().close_position(symbol, exchange, ticket=ticket)
+            if not closed:
+                logger.error(f"[PortfolioRisk] Emergency close returned False for {symbol} ({trade_id})")
         except Exception as e:
             logger.error(f"[PortfolioRisk] Emergency close execution failed: {e}")
 
@@ -517,7 +517,7 @@ class PortfolioRiskEngine:
         if total < 5.0:
             return
 
-        from core.position_tracker import positions
+        from core.position_tracker import PositionTracker, positions
         logger.warning(
             f"[PortfolioRisk] Heat elevated at {total:.2f}%. "
             f"Tightening all trailing stops."
@@ -525,10 +525,9 @@ class PortfolioRiskEngine:
 
         for pos in positions.get_all():
             try:
-                entry     = pos["entry_price"]
                 current_sl = pos["current_sl"]
-                sl_dist    = abs(entry - current_sl)
-                if sl_dist == 0:
+                sl_dist    = PositionTracker.risk_distance(pos)
+                if sl_dist <= 0:
                     continue
 
                 tighten_by = sl_dist * 0.10  # tighten by 10% of SL distance

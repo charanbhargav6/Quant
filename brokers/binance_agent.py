@@ -98,6 +98,13 @@ class BinanceAgent:
             return f"{sym[:-4]}/USDT:USDT"
         return sym
 
+    def _unmap_symbol(self, ccxt_symbol: str) -> str:
+        """Map Binance CCXT symbol (e.g. 'BTC/USDT:USDT') back to internal symbol ('BTCUSD')."""
+        base = str(ccxt_symbol or "").split(":")[0].strip()
+        if "/USDT" in base:
+            return base.replace("/USDT", "USD")
+        return base.replace("/", "")
+
     def get_symbol_info(self, crave_symbol: str) -> Optional[dict]:
         """Get symbol info (pip size, lot constraints, etc.)."""
         if not self.ensure_connected(): return None
@@ -163,22 +170,21 @@ class BinanceAgent:
                 )
                 logger.info(f"[Binance] MARKET order placed ✅ | Ticket: {order['id']}")
 
-            # Place SL/TP as separate conditional orders. closePosition=True
-            # (not reduceOnly + fixed amount) guarantees the full position
-            # closes even if the entry only partially filled.
+            # Place SL/TP as separate conditional orders using closePosition=True
+            # (omit reduceOnly=True to avoid Binance Futures API error -1106).
             opposite_side = 'sell' if side == 'buy' else 'buy'
 
             if sl:
                 self._exchange.create_order(
                     symbol=b_sym, type='stop_market', side=opposite_side,
                     amount=lot_size, params={'stopPrice': round(sl, 8),
-                                              'reduceOnly': True, 'closePosition': True}
+                                              'closePosition': True}
                 )
             if tp:
                 self._exchange.create_order(
                     symbol=b_sym, type='take_profit_market', side=opposite_side,
                     amount=lot_size, params={'stopPrice': round(tp, 8),
-                                              'reduceOnly': True, 'closePosition': True}
+                                              'closePosition': True}
                 )
 
             return int(order['id'])
@@ -187,14 +193,49 @@ class BinanceAgent:
             logger.error(f"[Binance] place_order failed: {e}")
             return None
 
-    def modify_sl(self, ticket: int, new_sl: float, new_tp: float = None) -> Tuple[bool, float, float]:
-        """Modify SL/TP by cancelling old stop orders and creating new ones."""
-        if not self.ensure_connected(): return False, 0.0, 0.0
-        # Binance requires symbol to fetch open orders easily, we assume ticket is not enough
-        # For full implementation, we'd need the symbol passed, or we fetch all open orders.
-        # This is a simplified shim.
-        logger.warning(f"[Binance] modify_sl called, requires advanced CCXT order management.")
-        return True, new_sl, new_tp or 0.0
+    def modify_sl(self, ticket: int = None, new_sl: float = 0.0,
+                  new_tp: float = None, crave_symbol: str = None) -> Tuple[bool, float, float]:
+        """Modify SL/TP by cancelling old conditional stop orders and placing updated ones."""
+        if not self.ensure_connected():
+            return False, 0.0, 0.0
+        try:
+            b_sym = self._map_symbol(crave_symbol) if crave_symbol else None
+            if not b_sym:
+                for p in self._exchange.fetch_positions():
+                    if float(p.get("contracts") or 0) > 0:
+                        if ticket is None or str(p.get("id", "")) == str(ticket):
+                            b_sym = p.get("symbol")
+                            break
+            if not b_sym:
+                logger.warning(f"[Binance] modify_sl: unable to resolve symbol for ticket={ticket}")
+                return False, 0.0, 0.0
+
+            for ord_obj in self._exchange.fetch_open_orders(b_sym):
+                otype = str(ord_obj.get("type") or "").lower()
+                if otype in ("stop_market", "take_profit_market", "stop", "take_profit"):
+                    self._exchange.cancel_order(ord_obj["id"], b_sym)
+
+            pos_list = self._exchange.fetch_positions([b_sym])
+            active_pos = next((p for p in pos_list if p.get("symbol") == b_sym and float(p.get("contracts") or 0) > 0), None)
+            if not active_pos:
+                return False, 0.0, 0.0
+
+            opposite_side = "sell" if active_pos.get("side") == "long" else "buy"
+            amt = float(active_pos.get("contracts") or 0)
+            if new_sl and new_sl > 0:
+                self._exchange.create_order(
+                    symbol=b_sym, type="stop_market", side=opposite_side,
+                    amount=amt, params={"stopPrice": round(float(new_sl), 8), "closePosition": True}
+                )
+            if new_tp and new_tp > 0:
+                self._exchange.create_order(
+                    symbol=b_sym, type="take_profit_market", side=opposite_side,
+                    amount=amt, params={"stopPrice": round(float(new_tp), 8), "closePosition": True}
+                )
+            return True, float(new_sl), float(new_tp or 0.0)
+        except Exception as e:
+            logger.error(f"[Binance] modify_sl failed: {e}")
+            return False, 0.0, 0.0
 
     def close_position(self, ticket: int = None, crave_symbol: str = None, volume: float = None) -> bool:
         """Close position by placing opposite market order (reduce only)."""
@@ -229,7 +270,7 @@ class BinanceAgent:
                 if float(p['contracts']) > 0:
                     active.append({
                         "ticket": int(p.get('id', 0) or 0),
-                        "symbol": p['symbol'].replace('/USDT', 'USD'),
+                        "symbol": self._unmap_symbol(p['symbol']),
                         "type": 0 if p['side'] == 'long' else 1,
                         "volume": p['contracts'],
                         "price_open": p['entryPrice'],
@@ -245,7 +286,44 @@ class BinanceAgent:
             return []
 
     def get_closed_trades(self, days: int = 30) -> List[dict]:
-        return []
+        """Fetch realized closed futures fills from Binance over the trailing window."""
+        if not self.ensure_connected():
+            return []
+        since_ms = int((time.time() - max(1, int(days)) * 86400) * 1000)
+        try:
+            raw_trades = self._exchange.fetch_my_trades(since=since_ms)
+        except Exception:
+            raw_trades = []
+            for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT"):
+                try:
+                    raw_trades.extend(self._exchange.fetch_my_trades(self._map_symbol(sym), since=since_ms))
+                except Exception:
+                    continue
+
+        closed = []
+        for tr in raw_trades or []:
+            info = tr.get("info") or {}
+            rpnl = info.get("realizedPnl")
+            if rpnl is None:
+                continue
+            rpnl_f = float(rpnl)
+            if abs(rpnl_f) < 1e-12:
+                continue
+            fee_cost = float((tr.get("fee") or {}).get("cost") or 0.0)
+            ts_ms = int(tr.get("timestamp") or 0)
+            closed.append({
+                "ticket": str(tr.get("order") or tr.get("id") or ""),
+                "symbol": self._unmap_symbol(tr.get("symbol", "")),
+                "direction": "sell" if tr.get("side") == "buy" else "buy",
+                "volume": float(tr.get("amount") or 0.0),
+                "exit_price": float(tr.get("price") or 0.0),
+                "profit": rpnl_f,
+                "commission": -abs(fee_cost),
+                "swap": 0.0,
+                "net_profit": round(rpnl_f - abs(fee_cost), 6),
+                "close_time_ms": ts_ms,
+            })
+        return closed
 
     def get_account_info(self) -> Optional[dict]:
         if not self.ensure_connected(): return None
@@ -266,6 +344,44 @@ class BinanceAgent:
             logger.error(f"[Binance] get_account_info failed: {e}")
             return None
 
-    def calculate_lot_size(self, crave_symbol: str, equity: float, risk_pct: float, stop_loss_pips: float) -> float:
-        # Simplified lot calculation for crypto
-        return 0.01
+    def calculate_lot_size(self, crave_symbol: str, equity: float, risk_pct: float,
+                           stop_loss_pips: float = 0.0, entry: float = 0.0, sl: float = 0.0) -> float:
+        """Compute risk-based crypto contract/coin quantity from equity, risk %, and SL distance."""
+        sl_dist = abs(float(entry) - float(sl)) if (entry and sl) else abs(float(stop_loss_pips or 0.0))
+        if equity <= 0 or risk_pct <= 0 or sl_dist <= 0:
+            return 0.0
+
+        risk_usd = float(equity) * (float(risk_pct) / 100.0)
+        raw_qty = risk_usd / sl_dist
+
+        if self._connected and self._exchange is not None:
+            info = self.get_symbol_info(crave_symbol)
+            if info:
+                lot_min = float(info.get("lot_min") or 0.0)
+                lot_max = float(info.get("lot_max") or 0.0)
+                lot_step = info.get("lot_step")
+                if isinstance(lot_step, (int, float)) and lot_step > 0:
+                    if lot_step >= 1 and float(lot_step).is_integer() and lot_step <= 8:
+                        step = 10.0 ** (-int(lot_step))
+                    else:
+                        step = float(lot_step)
+                    import math
+                    raw_qty = math.floor(raw_qty / step) * step
+                if lot_max > 0:
+                    raw_qty = min(raw_qty, lot_max)
+                if lot_min > 0 and raw_qty < lot_min:
+                    return 0.0
+                return round(raw_qty, 8)
+
+        return round(raw_qty, 6)
+
+
+_binance_instance: Optional[BinanceAgent] = None
+
+
+def get_binance() -> BinanceAgent:
+    """Lazy singleton accessor for the default .env BinanceAgent."""
+    global _binance_instance
+    if _binance_instance is None:
+        _binance_instance = BinanceAgent()
+    return _binance_instance

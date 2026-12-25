@@ -121,7 +121,9 @@ class AlpacaStocksAgent:
         risk_amount    = equity * (risk_pct / 100)
         shares         = int(risk_amount / risk_per_share)
         max_shares     = int((equity * max_pos_pct / 100) / entry_price)
-        final_shares   = max(1, min(shares, max_shares))
+        if shares <= 0 or max_shares <= 0:
+            return 0
+        final_shares   = min(shares, max_shares)
 
         logger.debug(
             f"[AlpacaStocks] Size: equity=${equity:,.0f} risk={risk_pct}% "
@@ -209,7 +211,8 @@ class AlpacaStocksAgent:
     def should_close_before_overnight(self, entry_price: float,
                                        current_price: float,
                                        stop_loss: float,
-                                       direction: str) -> tuple:
+                                       direction: str,
+                                       original_sl: Optional[float] = None) -> tuple:
         """
         Pre-close check at 19:45 UTC (15 min before US market close).
         Called by event_hedge_manager on open stock positions.
@@ -220,11 +223,24 @@ class AlpacaStocksAgent:
 
         Returns (should_close: bool, reason: str).
         """
-        sl_dist = abs(entry_price - stop_loss)
-        if sl_dist == 0:
+        from core.position_tracker import PositionTracker
+
+        is_long = direction.lower() in ("buy", "long")
+        sl_dist = PositionTracker.risk_distance({
+            "entry_price": entry_price,
+            "original_sl": original_sl,
+            "stop_loss": stop_loss,
+            "current_sl": stop_loss,
+        })
+        if sl_dist <= 0:
+            if stop_loss == entry_price and entry_price > 0:
+                in_profit = (current_price >= entry_price) if is_long else (current_price <= entry_price)
+                if in_profit:
+                    return False, "At breakeven and in profit — hold overnight"
+                return True, "At breakeven SL but below entry — closing before overnight"
             return True, "No valid SL — close before overnight"
 
-        if direction in ("buy", "long"):
+        if is_long:
             unrealised_r = (current_price - entry_price) / sl_dist
         else:
             unrealised_r = (entry_price - current_price) / sl_dist
@@ -303,15 +319,9 @@ class AlpacaStocksAgent:
         side = "buy" if direction.lower() in ("buy", "long") else "sell"
 
         try:
-            order = self._alpaca.submit_order(
-                symbol        = symbol,
-                qty           = shares,
-                side          = side,
-                type          = "market",
-                time_in_force = "day",
-                order_class   = "bracket",
-                stop_loss     = {"stop_price": str(round(stop_loss, 2))},
-                take_profit   = {"limit_price": str(round(take_profit, 2))},
+            order = self._submit_alpaca_order(
+                symbol=symbol, side=side, qty=shares,
+                stop_loss=stop_loss, take_profit=take_profit,
             )
             logger.info(
                 f"[AlpacaStocks] Order placed: {symbol} {side.upper()} "
@@ -331,13 +341,74 @@ class AlpacaStocksAgent:
             logger.error(f"[AlpacaStocks] Order failed {symbol}: {e}")
             return None
 
-    def close_position(self, symbol: str) -> bool:
-        """Close all shares of a position."""
-        if not self._authenticated:
+    def _uses_trading_client(self) -> bool:
+        import inspect
+        try:
+            sig = inspect.signature(self._alpaca.submit_order)
+            return "order_data" in sig.parameters
+        except Exception:
+            return type(self._alpaca).__module__.startswith("alpaca.")
+
+    def _submit_alpaca_order(self, symbol: str, side: str, qty: Optional[int] = None,
+                             notional: Optional[float] = None,
+                             stop_loss: Optional[float] = None,
+                             take_profit: Optional[float] = None):
+        if self._uses_trading_client():
+            from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+            from alpaca.trading.requests import MarketOrderRequest, StopLossRequest, TakeProfitRequest
+
+            req_kw = {
+                "symbol": symbol,
+                "side": OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                "time_in_force": TimeInForce.DAY,
+            }
+            if qty is not None:
+                req_kw["qty"] = qty
+            if notional is not None:
+                req_kw["notional"] = round(float(notional), 2)
+            if stop_loss is not None and take_profit is not None:
+                req_kw["order_class"] = OrderClass.BRACKET
+                req_kw["stop_loss"] = StopLossRequest(stop_price=round(float(stop_loss), 2))
+                req_kw["take_profit"] = TakeProfitRequest(limit_price=round(float(take_profit), 2))
+            return self._alpaca.submit_order(MarketOrderRequest(**req_kw))
+
+        legacy_kw = {"symbol": symbol, "side": side, "type": "market", "time_in_force": "day"}
+        if qty is not None:
+            legacy_kw["qty"] = qty
+        if notional is not None:
+            legacy_kw["notional"] = round(float(notional), 2)
+        if stop_loss is not None and take_profit is not None:
+            legacy_kw["order_class"] = "bracket"
+            legacy_kw["stop_loss"] = {"stop_price": str(round(float(stop_loss), 2))}
+            legacy_kw["take_profit"] = {"limit_price": str(round(float(take_profit), 2))}
+        return self._alpaca.submit_order(**legacy_kw)
+
+    def place_notional_order(self, symbol: str, direction: str, notional: float) -> Optional[dict]:
+        """Place a fractional dollar-notional market order (used by Wealth SIP)."""
+        if not self._authenticated or not self._alpaca or notional <= 0:
+            return None
+        side = "buy" if direction.lower() in ("buy", "long") else "sell"
+        try:
+            order = self._submit_alpaca_order(symbol=symbol, side=side, notional=notional)
+            return {"order_id": getattr(order, "id", None), "symbol": symbol, "notional": notional, "status": "submitted"}
+        except Exception as e:
+            logger.error(f"[AlpacaStocks] Notional order failed {symbol}: {e}")
+            return None
+
+    def close_position(self, symbol: str, partial_qty: Optional[float] = None) -> bool:
+        """Close all shares (or partial_qty) of a position."""
+        if not self._authenticated or not self._alpaca:
             return False
         try:
-            self._alpaca.close_position(symbol)
-            logger.info(f"[AlpacaStocks] Closed position: {symbol}")
+            if partial_qty is not None and float(partial_qty) > 0:
+                try:
+                    from alpaca.trading.requests import ClosePositionRequest
+                    self._alpaca.close_position(symbol, close_options=ClosePositionRequest(qty=str(partial_qty)))
+                except TypeError:
+                    self._alpaca.close_position(symbol)
+            else:
+                self._alpaca.close_position(symbol)
+            logger.info(f"[AlpacaStocks] Closed position: {symbol} (qty={partial_qty or 'all'})")
             return True
         except Exception as e:
             logger.error(f"[AlpacaStocks] Close failed {symbol}: {e}")
@@ -369,14 +440,16 @@ class AlpacaStocksAgent:
     def is_market_open(self) -> bool:
         """Check if US market is currently open."""
         try:
-            clock = self._alpaca.get_clock()
-            return clock.is_open
+            if self._authenticated and self._alpaca:
+                clock = self._alpaca.get_clock()
+                return bool(clock["is_open"] if isinstance(clock, dict) else clock.is_open)
         except Exception:
-            # Fallback: check UTC time
-            now_h = datetime.now(timezone.utc).hour
-            now_m = datetime.now(timezone.utc).minute
-            now_total = now_h * 60 + now_m
-            return 13 * 60 + 30 <= now_total <= 20 * 60
+            pass
+        # Fallback: check UTC time
+        now_h = datetime.now(timezone.utc).hour
+        now_m = datetime.now(timezone.utc).minute
+        now_total = now_h * 60 + now_m
+        return 13 * 60 + 30 <= now_total <= 20 * 60
 
     def is_authenticated(self) -> bool:
         return self._authenticated

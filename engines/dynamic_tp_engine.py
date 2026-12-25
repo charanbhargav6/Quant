@@ -134,7 +134,8 @@ class DynamicTPEngine:
             live_atr = atr_at_open or (entry * 0.001)
 
         # ── Calculate current R multiple ──────────────────────────────────
-        sl_distance = abs(entry - current_sl)
+        from core.position_tracker import PositionTracker
+        sl_distance = PositionTracker.risk_distance(pos)
         if sl_distance <= 0:
             return
 
@@ -826,10 +827,11 @@ class DynamicTPEngine:
                     results.append(f"{pos['symbol']}: no data")
                     continue
 
+                from core.position_tracker import PositionTracker
                 live_price = df_1h['close'].iloc[-1]
                 live_atr   = self._calc_atr(df_1h, 14)
                 entry      = pos["entry_price"]
-                sl_dist    = abs(entry - pos["current_sl"])
+                sl_dist    = PositionTracker.risk_distance(pos)
                 direction  = pos["direction"]
 
                 if direction in ("buy", "long"):

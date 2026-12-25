@@ -436,7 +436,7 @@ class EventHedgeManager:
         if self._last_weekend_close_date == today:
             return   # Already did this today
 
-        from core.position_tracker import positions
+        from core.position_tracker import positions, PositionTracker
         open_pos = positions.get_all()
 
         if not open_pos:
@@ -460,7 +460,7 @@ class EventHedgeManager:
 
                 live_price = df['close'].iloc[-1]
                 entry      = pos["entry_price"]
-                sl_dist    = abs(entry - pos["current_sl"])
+                sl_dist    = PositionTracker.risk_distance(pos)
                 direction  = pos["direction"]
 
                 if direction in ("buy", "long"):
