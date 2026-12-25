@@ -323,6 +323,8 @@ def test_3_4_mt5_tester_isolates_ini_paths_per_run(tmp_path, monkeypatch):
 
 # ── 3.5: prefix invariance (n < N_MIN guard > start) ─────────────────────────
 def test_3_5_custom_4c5a65eb_causality_on_1h():
+    if not (pathlib.Path(__file__).resolve().parents[2] / "backtesting" / "strategies_custom" / "custom_4c5a65eb.py").exists():
+        pytest.skip("local-only custom strategy custom_4c5a65eb not present")
     rng = np.random.default_rng(42)
     n = 600
     t1h = pd.date_range("2024-12-01 00:00", periods=n, freq="1h", tz="UTC")
@@ -338,6 +340,8 @@ def test_3_5_custom_4c5a65eb_causality_on_1h():
 
 
 def test_3_5_custom_98f3d539_causality_on_1h():
+    if not (pathlib.Path(__file__).resolve().parents[2] / "backtesting" / "strategies_custom" / "custom_98f3d539.py").exists():
+        pytest.skip("local-only custom strategy custom_98f3d539 not present")
     rng = np.random.default_rng(7)
     n = 300
     t1h = pd.date_range("2025-01-01", periods=n, freq="1h", tz="UTC")

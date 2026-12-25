@@ -36,16 +36,14 @@ Logs/
 *.log
 *.log.*
 
-# State files (contain runtime positions/tokens/secrets)
-State/zerodha_token.json
-State/crave_state.json
-State/crave_positions.json
-State/crave_heartbeats.json
-State/chaos_results.json
-State/strategy_candidates.json
-State/*.lock
-State/*.tmp
-State/*.bak
+# State & runtime files (contain runtime positions/tokens/secrets/strategy registry — never push to git)
+State/
+!State/.gitkeep
+
+# Proprietary custom strategies (local only — never push strategies to git)
+backtesting/strategies_custom/*.py
+!backtesting/strategies_custom/__init__.py
+!backtesting/strategies_custom/ema_cross_smoke.py
 
 # ML models
 ml/models/*.pkl
@@ -112,14 +110,7 @@ backtests.zip
 # patcher backups
 *.bak_bt
 
-# Runtime autopsy/diagnostic snapshots
-State/autopsies/
-State/postmortems/
-State/recaps/
-State/closed_trade_ids.json
-State/ai_benchmark_report.json
 *.pid
-State/crave_paper_state.json
 
 # Isolated strategy research & AI council workspace (never tracked in git)
 strategy_workspace/

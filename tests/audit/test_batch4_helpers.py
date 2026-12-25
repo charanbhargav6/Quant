@@ -239,7 +239,10 @@ def test_wilder_atr_differential_and_zero_local_duplicates():
         "backtesting/strategies_custom/custom_4c5a65eb.py",
         "backtesting/strategies_custom/custom_98f3d539.py",
     ):
-        src = (ROOT / rel).read_text(encoding="utf-8")
+        p = ROOT / rel
+        if "strategies_custom" in rel and not p.is_file():
+            continue
+        src = p.read_text(encoding="utf-8")
         tree = ast.parse(src)
         defs = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and "wilder_atr" in n.name]
         assert defs == [], f"Local wilder_atr duplicate still in {rel}: {defs}"

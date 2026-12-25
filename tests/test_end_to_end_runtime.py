@@ -142,7 +142,7 @@ def test_xm_onboarding_does_not_persist_failed_verification(monkeypatch):
 
     resp = app.test_client().post("/api/accounts/add", json={
         "type": "demo", "broker": "mt5", "profile": "xm_fail",
-        "login": "108904459", "password": "secret", "server": "XMGlobal-MT5 4",
+        "login": "123456789", "password": "secret", "server": "XMGlobal-MT5 4",
     })
     body = resp.get_json()
     assert body["status"] == "error" and "identity mismatch" in body["reason"]
@@ -168,7 +168,7 @@ def test_xm_onboarding_persists_verified_balance_as_capital(monkeypatch):
 
     resp = app.test_client().post("/api/accounts/add", json={
         "type": "demo", "broker": "mt5", "profile": "xm_verified",
-        "login": "108904459", "password": "secret", "server": "XMGlobal-MT5 4",
+        "login": "123456789", "password": "secret", "server": "XMGlobal-MT5 4",
     })
     body = resp.get_json()
     assert body["status"] == "success"
