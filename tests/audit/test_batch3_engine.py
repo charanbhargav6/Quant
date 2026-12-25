@@ -220,7 +220,10 @@ def test_3_4_holdout_marks_already_tainted_lineage_even_below_min_trades(tmp_pat
     assert r2["status"] == "FAIL" and r2["audit"]["tainted"] is True
 
 
-def test_3_4_data_store_load_ohlcv_auto_spread_units(tmp_path):
+def test_3_4_data_store_load_ohlcv_auto_spread_units(tmp_path, monkeypatch):
+    from backtesting.pipeline import settings as S
+
+    monkeypatch.setattr(S, "CACHE_DIR", tmp_path / "no_meta_cache")
     t = pd.date_range("2025-01-06 00:00", periods=30, freq="15min", tz="UTC")
     p_pts = tmp_path / "xau_pts.csv"
     pd.DataFrame({
@@ -237,6 +240,14 @@ def test_3_4_data_store_load_ohlcv_auto_spread_units(tmp_path):
     }).to_csv(p_px, index=False)
     out_px, _, _ = ds.load_ohlcv_file(p_px, symbol="CUSTOM_XAU", spread_units="auto")
     assert out_px["spread"].median() == pytest.approx(0.25, abs=0.05)
+
+    p_fx = tmp_path / "eurusd_3dec_mt5.csv"
+    pd.DataFrame({
+        "time": t, "open": 1.100, "high": 1.102, "low": 1.098, "close": 1.101,
+        "volume": 100, "<SPREAD>": 10,
+    }).to_csv(p_fx, index=False)
+    out_fx, _, _ = ds.load_ohlcv_file(p_fx, symbol="EURUSD=X", spread_units="auto")
+    assert out_fx["spread"].median() == pytest.approx(0.00010, abs=1e-7)
 
 
 def test_3_4_compute_dataset_hash_invariant_to_numeric_dtype():

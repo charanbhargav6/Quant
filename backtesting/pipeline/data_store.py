@@ -227,16 +227,22 @@ def build_bars(m1: pd.DataFrame, minutes: int = None, d1_mode: str = "utc") -> p
     minutes = int(minutes or S.BAR_MINUTES)
     return _resample_ohlcv(m1, minutes, d1_mode=d1_mode)
 
-def _infer_point_size(df: pd.DataFrame) -> float:
-    """Infer MT5 point tick size (10^-digits) from OHLC decimal precision."""
+def _infer_point_size(df: pd.DataFrame, symbol: str = "") -> float:
+    """Infer MT5 point tick size (10^-digits) from OHLC decimal precision & scale."""
     max_dec = 0
     for col in ("open", "high", "low", "close"):
         for v in df[col].dropna().iloc[:200]:
             s = f"{float(v):.6f}".rstrip("0").rstrip(".")
             if "." in s:
                 max_dec = max(max_dec, len(s.split(".", 1)[1]))
-    # Most MT5 FX pairs quote 5 decimals (3 for JPY pairs, 2 for metals/indices)
+    sym_u = str(symbol or "").upper()
+    med_close = float(df["close"].dropna().median()) if "close" in df.columns and df["close"].notna().any() else 0.0
+    is_jpy = "JPY" in sym_u
+    # Most MT5 FX pairs quote 5 decimals (3 for JPY pairs, 2 for metals/indices);
+    # float parsing strips trailing zeroes (e.g. 1.10100 -> 1.101).
     if max_dec == 4:
+        max_dec = 5
+    elif not is_jpy and not is_crypto(sym_u) and 0.0 < med_close < 20.0 and 2 <= max_dec <= 4:
         max_dec = 5
     elif max_dec <= 1:
         max_dec = 2
@@ -306,14 +312,14 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
     if not nz.empty and med_close > 0:
         med_sp = float(nz.median())
         if spread_units == "points":
-            eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw)
+            eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw, symbol=symbol)
             raw["spread"] = raw["spread"] * eff_pt
             raw["spread_max"] = raw["spread_max"] * eff_pt
             spread_note = f"converted from points using point={eff_pt}"
         elif spread_units == "auto":
             looks_int = bool(np.allclose(nz.iloc[:200], np.round(nz.iloc[:200]), atol=1e-9))
             if looks_int and (had_mt5_spread or med_sp > 0.002 * med_close):
-                eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw)
+                eff_pt = float(point) if (point is not None and float(point) > 0) else _infer_point_size(raw, symbol=symbol)
                 conv_med = med_sp * eff_pt
                 if conv_med >= 0.02 * med_close:
                     raise ValueError(
