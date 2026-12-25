@@ -232,6 +232,16 @@ def _resolve_friction(symbol: str, opts: dict, has_contract_size: bool) -> dict:
     }
 
 
+def _swap_cost_kwargs(fric: dict) -> dict:
+    """Adapt signed FRICTION_PROFILES swap (<0 cost, >0 credit) to engine positive-as-cost."""
+    sw_l = fric.get("swap_long_r_day")
+    sw_s = fric.get("swap_short_r_day")
+    return {
+        "swap_long_per_day_r": (-float(sw_l) if sw_l is not None else None),
+        "swap_short_per_day_r": (-float(sw_s) if sw_s is not None else None),
+    }
+
+
 def _load_symbol_data(symbol: str, days: int, opts: dict, data_path: str, bar_minutes: int, d1_mode: str,
                       contract_override, start_date, end_date, cancel, progress_cb=None):
     """Load bars + quality + meta for one symbol from explicit file or MT5/cache."""
@@ -364,10 +374,7 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             commission_per_lot=fric["commission_per_lot"], slippage_frac=fric["slippage_frac"],
             bar_minutes=bar_minutes, d1_mode=_d1_mode,
         )
-        ctx.base_cfg = ctx.config(
-            swap_long_per_day_r=fric["swap_long_r_day"],
-            swap_short_per_day_r=fric["swap_short_r_day"],
-        )
+        ctx.base_cfg = ctx.config(**_swap_cost_kwargs(fric))
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
         _cz_seed = int(hashlib.sha256(f"{job['id']}|{sym}|{len(bars)}".encode()).hexdigest()[:8], 16) % (2 ** 31)
         cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed, bar_minutes=bar_minutes)
@@ -642,11 +649,7 @@ def run_job(jid):
                                  bar_minutes=bar_minutes, d1_mode=_d1_mode,
                                  aux_data=aux_data or None)
             _econ_over = {"enforce_econ_blackout": bool(opts["enforce_econ_blackout"])} if "enforce_econ_blackout" in opts else {}
-            ctx.base_cfg = ctx.config(
-                swap_long_per_day_r=_fric["swap_long_r_day"],
-                swap_short_per_day_r=_fric["swap_short_r_day"],
-                **_econ_over,
-            )
+            ctx.base_cfg = ctx.config(**_swap_cost_kwargs(_fric), **_econ_over)
         except ValueError as _cex:
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
                           checks=[{"name": "contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])
@@ -699,11 +702,7 @@ def run_job(jid):
                 bar_minutes=bar_minutes, d1_mode=_d1_mode,
                 aux_data=aux_data or None,
             )
-            _is_ctx.base_cfg = _is_ctx.config(
-                swap_long_per_day_r=_fric["swap_long_r_day"],
-                swap_short_per_day_r=_fric["swap_short_r_day"],
-                **_econ_over,
-            )
+            _is_ctx.base_cfg = _is_ctx.config(**_swap_cost_kwargs(_fric), **_econ_over)
 
         cancel(); st.phase_start("backtest", f"{len(_is_ctx.df):,} bars · real spread costs" + (" · isolated IS" if _holdout_bars is not None else ""))
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
@@ -910,8 +909,7 @@ def run_job(jid):
                     bars.iloc[:_ho_plan["ho_end_idx"]].reset_index(drop=True), symbol, strat, contract_size=ctx.contract_size,
                     deposit=_deposit, leverage=_leverage, commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                     bar_minutes=bar_minutes, d1_mode=_d1_mode, aux_data=aux_data or None)
-                _full_ctx.base_cfg = _full_ctx.config(swap_long_per_day_r=_fric["swap_long_r_day"],
-                                                      swap_short_per_day_r=_fric["swap_short_r_day"], **_econ_over)
+                _full_ctx.base_cfg = _full_ctx.config(**_swap_cost_kwargs(_fric), **_econ_over)
                 _holdout_res = HO.run_holdout(_full_ctx, _ho_plan, job=job, code_hash=_code_hash, symbol=symbol, timeframe=tf_label)
                 _holdout_audit = _holdout_res["audit"]
                 stat["holdout"] = _holdout_res["status"]

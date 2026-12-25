@@ -478,8 +478,11 @@ class BacktestContext:
                     frict_base = sp_arr[eb] + slip_px + cfg.commission_px
             else:
                 frict_base = 0.0
-            swap_days = _count_rollover_days(self.t[eb], self.t[exit_bar], cfg.triple_wednesday_swap)
-            swap_r = swap_days * (cfg.swap_long_per_day_r if pos["d"] > 0 else cfg.swap_short_per_day_r)
+            if cfg.apply_costs:
+                swap_days = _count_rollover_days(self.t[eb], self.t[exit_bar], cfg.triple_wednesday_swap)
+                swap_r = swap_days * (cfg.swap_long_per_day_r if pos["d"] > 0 else cfg.swap_short_per_day_r)
+            else:
+                swap_r = 0.0
             cost_r = cfg.cost_mult * (frict_base / pos["r"]) + swap_r
             sm = pos["size_mult"]
             lots = pos["lots"]
