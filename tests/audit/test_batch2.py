@@ -1,8 +1,8 @@
 """Batch 2 audit probe scaffolding (P0 financial & live safety, Step 2.1-2.10).
 
-All tests are marked @pytest.mark.xfail(strict=True) until their corresponding
-Batch 2 fix lands. Each probe must fail on the unfixed baseline for the exact
-stated audit reason without making live network/broker/LLM calls.
+Regression verification suite for Batch 2 fixes (Step 2.1-2.10).
+Each test previously failed on the unfixed baseline and now passes without
+making live network, broker, or LLM calls.
 """
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ if str(ROOT) not in sys.path:
 # ── 2.1 Breakeven-freeze across DynamicTPEngine, PortfolioRiskEngine, Alpaca ──
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.1: DynamicTPEngine uses current_sl instead of original_sl and freezes at BE")
 def test_2_1_dynamic_tp_engine_breakeven_freeze(monkeypatch):
     from engines.dynamic_tp_engine import DynamicTPEngine
 
@@ -68,7 +67,6 @@ def test_2_1_dynamic_tp_engine_breakeven_freeze(monkeypatch):
     assert partial_calls[0][0] == pytest.approx(2.0)
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.1: PortfolioRiskEngine skips BE positions when sl_dist == 0")
 def test_2_1_portfolio_risk_engine_breakeven_freeze(monkeypatch):
     from core import data_agent as da_mod
     from core import position_tracker as pt_mod
@@ -86,6 +84,7 @@ def test_2_1_portfolio_risk_engine_breakeven_freeze(monkeypatch):
         "risk_pct": 1.0,
     }
     monkeypatch.setattr(pt_mod.positions, "get_all", lambda: [be_pos])
+    monkeypatch.setattr(pt_mod.positions, "update_sl", lambda *a, **kw: None)
     monkeypatch.setattr(
         da_mod.DataAgent,
         "get_ohlcv",
@@ -97,8 +96,13 @@ def test_2_1_portfolio_risk_engine_breakeven_freeze(monkeypatch):
     assert worst["trade_id"] == "BE_PRE_1"
     assert worst["unrealised_r"] == pytest.approx(-0.2)
 
+    updated = []
+    monkeypatch.setattr(pt_mod.positions, "update_sl", lambda tid, sl, reason="": updated.append((tid, sl)))
+    monkeypatch.setattr(pre, "get_total_heat", lambda: 5.5)
+    pre.tighten_stops_if_overheated()
+    assert updated and updated[0][1] == pytest.approx(101.0)
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.1: AlpacaStocksAgent treats BE stop_loss==entry_price as invalid SL")
+
 def test_2_1_alpaca_stocks_agent_breakeven_overnight_hold():
     from brokers.alpaca_stocks_agent import AlpacaStocksAgent
 
@@ -112,7 +116,6 @@ def test_2_1_alpaca_stocks_agent_breakeven_overnight_hold():
 # ── 2.2 PortfolioRiskEngine._emergency_close_position vs WFO gate ───────────
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.2: _emergency_close_position routes through execute() and hits WFO gate")
 def test_2_2_emergency_close_position_not_blocked_by_wfo_gate(monkeypatch):
     import brokers.broker_router as br_mod
     import brokers.mt5_agent as mt5_mod
@@ -172,7 +175,6 @@ def test_2_2_emergency_close_position_not_blocked_by_wfo_gate(monkeypatch):
 # ── 2.3 RiskAgent.size_position overrides TradingLoop risk % ────────────────
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.3: RiskAgent.size_position uses _compound risk instead of caller risk_pct")
 def test_2_3_risk_agent_size_position_respects_caller_risk_pct():
     from core.risk_agent import RiskAgent
 
@@ -186,7 +188,6 @@ def test_2_3_risk_agent_size_position_respects_caller_risk_pct():
 # ── 2.4 _get_current_equity hardcoded 10000.0 fallback breaks PropFirmGuard ──
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.4: _get_current_equity falls back to 10000.0 instead of ACCOUNT_SIZE")
 def test_2_4_get_current_equity_uses_account_size_not_10000(monkeypatch):
     import brokers.mt5_agent as mt5_mod
     import config.config as cfg_mod
@@ -212,7 +213,6 @@ def test_2_4_get_current_equity_uses_account_size_not_10000(monkeypatch):
 # ── 2.5 _log_signal / feature_engineering Liquidity_Sweep=False + SMA vs EWM ─
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.5: feature_engineering crashes on Liquidity_Sweep=False and uses SMA for ema50/200")
 def test_2_5_feature_engineering_bool_liquidity_sweep_and_ewm():
     from ml.feature_engineering import extract_features
 
@@ -240,7 +240,6 @@ def test_2_5_feature_engineering_bool_liquidity_sweep_and_ewm():
     assert feats["ema200"] == pytest.approx(expected_ema200, rel=1e-6)
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.5: TradingLoop._log_signal raises AttributeError on Liquidity_Sweep=False")
 def test_2_5_trading_loop_log_signal_handles_bool_liquidity_sweep(monkeypatch):
     import core.database_manager as db_mod
     from core.trading_loop import TradingLoop
@@ -272,7 +271,6 @@ def test_2_5_trading_loop_log_signal_handles_bool_liquidity_sweep(monkeypatch):
 # ── 2.6 NewsTrader risk squaring & _get_mode()=="off" straddle gate ─────────
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.6: NewsTrader multiplies g_res['scaled_risk_pct'] * risk_pct (squaring risk)")
 def test_2_6_news_trader_does_not_square_risk_pct(tmp_path, monkeypatch):
     import brokers.mt5_agent as mt5_mod
     import core.feature_toggles as ft_mod
@@ -311,7 +309,6 @@ def test_2_6_news_trader_does_not_square_risk_pct(tmp_path, monkeypatch):
     assert seen_risks == [pytest.approx(1.5)]
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.6: _place_straddle_orders returns early on mode=='off' before portfolio risk gate")
 def test_2_6_news_trader_straddle_checks_portfolio_risk_before_mode_off(tmp_path, monkeypatch):
     import core.feature_toggles as ft_mod
     import risk.portfolio_risk_engine as pre_mod
@@ -343,7 +340,6 @@ def test_2_6_news_trader_straddle_checks_portfolio_risk_before_mode_off(tmp_path
 # ── 2.7 Swap sign inversion ─────────────────────────────────────────────────
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.7: runner/prop_validator pass negative FRICTION_PROFILES swap un-negated to engine (crediting R)")
 def test_2_7_swap_sign_conservative_profile_reduces_net_r(tmp_path, monkeypatch):
     import json
     from backtesting.pipeline import runner, store, strategies as strat_mod
@@ -440,7 +436,6 @@ def _make_prop_trade(idx: int, day_str: str, open_hour: int, close_hour: int, lo
     }
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.8: mc_bootstrap tracks calendar d_ord instead of step_count for min_days")
 def test_2_8_prop_validator_mc_bootstrap_uses_step_count_not_d_ord():
     from backtesting.pipeline.prop_validator import _build_day_index, _simulate_accounts
 
@@ -480,7 +475,6 @@ def test_2_8_prop_validator_mc_bootstrap_uses_step_count_not_d_ord():
     assert sim["funded_pass_rate_pct"] > 0.0, sim
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.8: _flatten_before_weekend treats any >48h trade as weekend-crossing")
 def test_2_8_prop_validator_weekday_49h_trade_not_flattened():
     from backtesting.pipeline.engine import BacktestContext
     from backtesting.pipeline.prop_validator import _flatten_before_weekend
@@ -521,7 +515,6 @@ def test_2_8_prop_validator_weekday_49h_trade_not_flattened():
     assert out_tr["xb"] == 50
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.8: prop_validator sums non-overlapping same-day trades into worst_float_usd")
 def test_2_8_prop_validator_sequential_same_day_trades_not_summed_dd():
     from backtesting.pipeline.prop_validator import _build_day_index, _simulate_accounts
 
@@ -568,7 +561,6 @@ def test_2_8_prop_validator_sequential_same_day_trades_not_summed_dd():
 # ── 2.9 Runtime crashers (telegram, node_orchestrator, run_bot, trade_recap, profit_allocator, binance_agent)
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.9: TelegramInterface._cmd_positions imports nonexistent get_mt5_agent")
 def test_2_9_telegram_positions_cmd_imports_get_mt5(monkeypatch):
     import brokers.mt5_agent as mt5_mod
     from core import position_tracker as pt_mod
@@ -589,7 +581,6 @@ def test_2_9_telegram_positions_cmd_imports_get_mt5(monkeypatch):
     assert sent and "Positions error" not in sent[0], sent
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.9: node_orchestrator calls aws.start_instance() on function aws=get_aws")
 def test_2_9_node_orchestrator_request_aws_standby_starts_instance(monkeypatch):
     import infra.aws_manager as aws_mod
     from infra.node_orchestrator import NodeOrchestrator
@@ -602,7 +593,6 @@ def test_2_9_node_orchestrator_request_aws_standby_starts_instance(monkeypatch):
     fake_aws.start_instance.assert_called_once()
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.9: run_bot /correlations handler calls .values() on list returned by positions.get_all()")
 def test_2_9_run_bot_correlations_cmd_handles_list_get_all(monkeypatch):
     import core.position_tracker as pt_mod
     import engines.correlation_engine as ce_mod
@@ -639,7 +629,6 @@ def test_2_9_run_bot_correlations_cmd_handles_list_get_all(monkeypatch):
     assert sent and "Correlation error" not in sent[0], sent
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.9: ContentFactory._generate_llm_script calls broken jarvis._client.generate_content()")
 def test_2_9_trade_recap_llm_script_uses_supported_router(monkeypatch):
     import content.trade_recap as tr_mod
     from engines import jarvis_manager as jm_mod
@@ -671,8 +660,9 @@ def test_2_9_trade_recap_llm_script_uses_supported_router(monkeypatch):
     assert isinstance(script, str) and len(script) > 0
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.9: ProfitAllocator SIP calls nonexistent router._alpaca_client().submit_order()")
 def test_2_9_profit_allocator_sip_executes_without_missing_alpaca_client(tmp_path, monkeypatch):
+    from alpaca.trading.requests import MarketOrderRequest
+    from brokers.alpaca_stocks_agent import AlpacaStocksAgent
     import brokers.broker_router as br_mod
     from wealth import profit_allocator as pa_mod
 
@@ -681,12 +671,20 @@ def test_2_9_profit_allocator_sip_executes_without_missing_alpaca_client(tmp_pat
     monkeypatch.setattr(pa_mod, "HISTORY_FILE", tmp_path / "alloc_hist.json")
 
     orders = []
-    fake_alpaca = SimpleNamespace(
-        submit_order=lambda **kw: orders.append(kw),
-        place_order=lambda **kw: orders.append(kw) or {"status": "filled"},
-    )
-    fake_router = SimpleNamespace(_alpaca_stocks=SimpleNamespace(_alpaca=fake_alpaca))
-    monkeypatch.setattr(br_mod, "get_router", lambda: fake_router)
+
+    class _FakeClient:
+        def submit_order(self, order_data):
+            assert isinstance(order_data, MarketOrderRequest)
+            orders.append(order_data)
+            return SimpleNamespace(id="sip-1")
+
+    ag = AlpacaStocksAgent()
+    ag._authenticated = True
+    ag._alpaca = _FakeClient()
+
+    router = br_mod.BrokerRouter()
+    router._alpaca_stocks = ag
+    monkeypatch.setattr(br_mod, "get_router", lambda: router)
 
     pa = pa_mod.ProfitAllocator()
     allocation = {"buckets": {"investment": {"amount_usd": 300.0, "status": "pending"}}}
@@ -695,16 +693,17 @@ def test_2_9_profit_allocator_sip_executes_without_missing_alpaca_client(tmp_pat
     assert allocation["buckets"]["investment"]["status"] == "executed" and len(orders) == 3
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.9: BinanceAgent stubs calculate_lot_size=0.01, mangles BTC/USDT:USDT, mixes reduceOnly+closePosition")
 def test_2_9_binance_agent_lot_size_symbol_mapping_and_reduce_only(monkeypatch):
-    from brokers.binance_agent import BinanceAgent
+    from brokers.binance_agent import BinanceAgent, get_binance
 
+    assert callable(get_binance)
     ag = BinanceAgent(api_key="test_k", api_secret="test_s")
     ag._authenticated = True
     monkeypatch.setattr(ag, "ensure_connected", lambda: True)
     created_orders = []
+    cancelled = []
     ag._exchange = SimpleNamespace(
-        fetch_positions=lambda: [{
+        fetch_positions=lambda *a: [{
             "id": "101",
             "symbol": "BTC/USDT:USDT",
             "side": "long",
@@ -713,11 +712,18 @@ def test_2_9_binance_agent_lot_size_symbol_mapping_and_reduce_only(monkeypatch):
             "markPrice": 50_500.0,
             "unrealizedPnl": 125.0,
         }],
+        fetch_open_orders=lambda sym: [{"id": "s1", "type": "STOP_MARKET"}],
+        cancel_order=lambda oid, sym: cancelled.append((oid, sym)),
+        fetch_my_trades=lambda **kw: [{
+            "id": "t1", "order": "101", "symbol": "BTC/USDT:USDT", "side": "sell",
+            "amount": 0.25, "price": 51_000.0, "timestamp": 1_700_000_000_000,
+            "fee": {"cost": 1.5}, "info": {"realizedPnl": "250.0"},
+        }],
         create_order=lambda *a, **kw: created_orders.append((a, kw)) or {"id": "o1", "average": 50_000.0},
     )
 
     pos = ag.get_positions()
-    assert pos and "BTCUSD:USDT" not in pos[0]["symbol"]
+    assert pos and pos[0]["symbol"] == "BTCUSD"
 
     lot = ag.calculate_lot_size("BTCUSDT", equity=100_000.0, risk_pct=1.0, stop_loss_pips=100.0)
     assert lot == pytest.approx(10.0)
@@ -727,11 +733,16 @@ def test_2_9_binance_agent_lot_size_symbol_mapping_and_reduce_only(monkeypatch):
         params = kw.get("params", {})
         assert not (params.get("reduceOnly") is True and params.get("closePosition") is True)
 
+    ok_mod, mod_sl, _ = ag.modify_sl(101, new_sl=49_500.0, crave_symbol="BTCUSDT")
+    assert ok_mod is True and mod_sl == pytest.approx(49_500.0) and cancelled == [("s1", "BTC/USDT:USDT")]
+
+    closed = ag.get_closed_trades(days=7)
+    assert len(closed) == 1 and closed[0]["profit"] == pytest.approx(250.0)
+
 
 # ── 2.10 P1 fixes: jarvis_manager, greeks_monitor, streak_state, secrets_vault ─
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.10: JarvisManager reads 'ticket'/'volume' instead of 'mt5_ticket'/'lot_size' and passes wrong args to partial_close")
 def test_2_10_jarvis_manager_uses_mt5_ticket_and_partial_close_sig(monkeypatch):
     import threading
     from core import position_tracker as pt_mod
@@ -777,7 +788,6 @@ def test_2_10_jarvis_manager_uses_mt5_ticket_and_partial_close_sig(monkeypatch):
     assert broker_calls[0]["volume"] == pytest.approx(0.1)
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.10: BSCalculator PE expiry delta returns +1.0 and PE theta subtracts r*K*e^(-rT)*N(-d2)")
 def test_2_10_greeks_monitor_put_expiry_delta_and_theta():
     from options.greeks_monitor import bs
 
@@ -794,7 +804,6 @@ def test_2_10_greeks_monitor_put_expiry_delta_and_theta():
     assert put_g["theta"] == pytest.approx(expected_put_theta, abs=1e-3)
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.10: StreakStateTracker._check_session_rollover never resets _daily_stop_fired")
 def test_2_10_streak_state_rollover_resets_daily_stop_fired(tmp_path, monkeypatch):
     from core.streak_state import StreakStateTracker
 
@@ -815,7 +824,6 @@ def test_2_10_streak_state_rollover_resets_daily_stop_fired(tmp_path, monkeypatc
     assert len(alerts) == 2
 
 
-@pytest.mark.xfail(strict=True, reason="Batch 2.10: secrets_vault caches _fernet globally and ignores ACCOUNT_ENCRYPTION_KEY rotation")
 def test_2_10_secrets_vault_refreshes_fernet_on_key_rotation(monkeypatch):
     from cryptography.fernet import Fernet
     from core import secrets_vault as sv
@@ -831,3 +839,59 @@ def test_2_10_secrets_vault_refreshes_fernet_on_key_rotation(monkeypatch):
     monkeypatch.setenv("ACCOUNT_ENCRYPTION_KEY", k2)
     ct2 = Fernet(k2.encode()).encrypt(b"secret_two").decode()
     assert sv.decrypt_secret(ct2) == "secret_two"
+
+
+def test_2_10_process_supervisor_restart_timer_daemon_and_cancelled_on_stop(monkeypatch):
+    import threading
+    from core import process_supervisor as ps_mod
+
+    created_timers = []
+    real_timer = threading.Timer
+
+    def _spy_timer(interval, function, args=None, kwargs=None):
+        t = real_timer(interval, function, args=args, kwargs=kwargs)
+        created_timers.append(t)
+        return t
+
+    monkeypatch.setattr(ps_mod.threading, "Timer", _spy_timer)
+
+    fake_db = SimpleNamespace(
+        execute=lambda *a, **kw: None,
+        get_account=lambda aid: {"id": aid, "restart_count": 0, "process_status": "crashed"},
+    )
+    sup = ps_mod.ProcessSupervisor(fake_db)
+    dead_popen = SimpleNamespace(poll=lambda: 1, terminate=lambda: None, wait=lambda **kw: None, kill=lambda: None)
+    sup._processes[1] = ps_mod.AccountProcess(1, "prof1", 9101, dead_popen)
+
+    try:
+        sup._check_one(1)
+        assert created_timers, "Expected restart Timer to be scheduled"
+        timer = created_timers[-1]
+        assert timer.daemon is True
+        sup.stop(1, reason="test_cancel")
+        assert timer.finished.is_set() or not timer.is_alive()
+    finally:
+        for t in created_timers:
+            t.cancel()
+
+
+def test_2_10_alpaca_stocks_agent_trading_client_and_max_shares_cap():
+    from alpaca.trading.requests import MarketOrderRequest
+    from brokers.alpaca_stocks_agent import AlpacaStocksAgent
+
+    ag = AlpacaStocksAgent()
+    assert ag.calculate_share_size(equity=500.0, risk_pct=1.0, entry_price=150.0, stop_price=145.0) == 0
+
+    submitted = []
+
+    class _StrictTradingClient:
+        def submit_order(self, order_data):
+            assert isinstance(order_data, MarketOrderRequest)
+            submitted.append(order_data)
+            return SimpleNamespace(id="alp-123")
+
+    ag._authenticated = True
+    ag._alpaca = _StrictTradingClient()
+    res = ag.place_order("AAPL", "buy", 2, stop_loss=145.0, take_profit=160.0)
+    assert res and res["status"] == "submitted" and len(submitted) == 1
+
