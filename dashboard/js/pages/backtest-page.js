@@ -24,8 +24,9 @@
     es: null, poll: null, hist: null, err: null, raf: 0, mounted: false,
   };
 
-  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const esc = s => (global.escHtml ? global.escHtml(s) : String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
   const base = () => {
+    if (typeof global.apiBase === 'function') return global.apiBase();
     const b = (global.CRAVE_API_BASE || '').replace(/\/$/, '');
     if (b) return b;
     return location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:8765';

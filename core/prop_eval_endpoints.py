@@ -132,7 +132,10 @@ def register_prop_eval_routes(app, log=None) -> None:
 
     @app.route("/api/prop_eval/jobs", methods=["GET"])
     def prop_eval_jobs():
-        limit = max(1, min(100, int(request.args.get("limit", 40))))
+        try:
+            limit = max(1, min(100, int(request.args.get("limit", 40))))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "limit must be an integer"}), 400
         return jsonify({"ok": True, "jobs": _list_jobs(limit)})
 
     @app.route("/api/prop_eval/jobs/<job_id>", methods=["GET"])

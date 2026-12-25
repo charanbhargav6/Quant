@@ -10,7 +10,7 @@
 
   var fmt  = function(v, d) { d = d != null ? d : 2; return v != null ? Number(v).toLocaleString("en-IN",{minimumFractionDigits:d,maximumFractionDigits:d}) : "--"; };
   var fmtV = function(v) { return v != null ? Number(v).toLocaleString("en-IN") : "--"; };
-  var esc  = function(s) { return String(s != null ? s : "").replace(/&/g,"&amp;").replace(/</g,"&lt;"); };
+  var esc  = function(s) { return (typeof window!=='undefined'&&window.escHtml)?window.escHtml(s):String(s != null ? s : "").replace(/[&<>"']/g,function(c){return({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];}); };
   var cc   = function(v) { return v == null ? "" : v > 0 ? "pos" : v < 0 ? "neg" : ""; };
   var sign = function(v, d) { if (v == null) return "--"; d = d != null ? d : 4; return (v > 0 ? "+" : "") + Number(v).toFixed(d); };
 
@@ -62,7 +62,7 @@
     var tb = document.getElementById(tbodyId);
     if (!tb) return;
     if (!chain || !chain.available) {
-      tb.innerHTML = "<tr><td colspan=\"16\" class=\"table-empty\">" +
+      tb.innerHTML = "<tr><td colspan=\"15\" class=\"table-empty\">" +
         (chain ? esc(chain.reason || "Data unavailable") : "DATA UNAVAILABLE") + "</td></tr>";
       return;
     }
@@ -78,7 +78,7 @@
     }
 
     if (!rows.length) {
-      tb.innerHTML = "<tr><td colspan=\"16\" class=\"table-empty\">No strikes in range</td></tr>";
+      tb.innerHTML = "<tr><td colspan=\"15\" class=\"table-empty\">No strikes in range</td></tr>";
       return;
     }
 
@@ -125,7 +125,8 @@
     var btn = document.getElementById("opts-refresh-btn");
     if (btn) btn.disabled = true;
     try {
-      var res  = await fetch("/api/options");
+      var url  = (typeof window !== "undefined" && typeof window.apiUrl === "function") ? window.apiUrl("/api/options") : "/api/options";
+      var res  = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
       var data = await res.json();
       render(data);
@@ -158,7 +159,8 @@
     var btn = document.getElementById("opts-refresh-btn");
     if (btn) btn.disabled = true;
     try {
-      var res  = await fetch("/api/options");
+      var url  = (typeof window !== "undefined" && typeof window.apiUrl === "function") ? window.apiUrl("/api/options") : "/api/options";
+      var res  = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
       var data = await res.json();
       window._optsLastData = data;

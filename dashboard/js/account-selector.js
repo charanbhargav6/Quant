@@ -60,10 +60,11 @@
     }
   }
 
-  function esc(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/"/g,"&quot;"); }
+  function esc(s){ return (typeof window!=='undefined'&&window.escHtml)?window.escHtml(s):String(s==null?"":s).replace(/[&<>"']/g,function(c){return({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];}); }
 
   /* ── Auto-detect API base (same logic as api-provider.js) ───────────────── */
   function apiBase() {
+    if (typeof window !== 'undefined' && typeof window.apiBase === 'function') return window.apiBase();
     if (window.CRAVE_API_BASE) return window.CRAVE_API_BASE;
     var port = parseInt(window.location.port || '80', 10);
     if (port === 9090 || port === 5500 || port === 3000 || port === 8080) {

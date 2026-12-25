@@ -21,8 +21,9 @@
     mounted: false,
   };
 
-  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const esc = s => (global.escHtml ? global.escHtml(s) : String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])));
   const base = () => {
+    if (typeof global.apiBase === 'function') return global.apiBase();
     const b = (global.CRAVE_API_BASE || '').replace(/\/$/, '');
     if (b) return b;
     return location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:8765';
@@ -205,7 +206,7 @@
     const r = j.report, s = r.summary || {}, eco = r.economics || {}, fb = r.failure_breakdown || {};
     const prof = r.profile || {};
     const p1Target = ((prof.phases || [])[0] || {}).target_pct || 10;
-    const pRates = (r.phase_pass_rates || []).map(x => `${x.phase}: <b>${num(x.pass_rate_pct, 1)}%</b> (${x.passed}/${s.accounts_tested})`).join(' · ');
+    const pRates = (r.phase_pass_rates || []).map(x => `${esc(x.phase)}: <b>${num(x.pass_rate_pct, 1)}%</b> (${esc(x.passed)}/${esc(s.accounts_tested)})`).join(' · ');
 
     const warns = (r.compatibility_warnings || []).map(w => `<div class="bt-banner warn" style="margin-bottom:6px">⚠ ${esc(w)}</div>`).join('');
 

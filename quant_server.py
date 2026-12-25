@@ -786,25 +786,51 @@ def _enrich_strategy_item(s: dict, db, jobs_by_ref: dict, db_accounts: list = No
     d["eligible"] = "Disabled" if not d.get("enabled", True) else ("Live Ready" if d.get("live_ready") else ("Backtest Ready" if exp_r >= 0.2 else "Candidate"))
 
     trades_count = 0
-    today_pnl = 0.0
-    overall_pnl = 0.0
+    today_pnl_pct = 0.0
+    overall_pnl_pct = 0.0
+    today_pnl_usd = 0.0
+    overall_pnl_usd = 0.0
     try:
         if db and sid:
-            rows = db.query("SELECT COUNT(*) as n FROM trades WHERE node=? AND is_paper=0", (sid,))
-            trades_count = rows[0]["n"] if rows else 0
-            pnl_rows = db.query(
-                "SELECT SUM(CASE WHEN date(close_time)=date('now') THEN pnl_pct ELSE 0 END) as today, "
-                "SUM(pnl_pct) as overall FROM trades WHERE node=? AND is_paper=0",
-                (sid,),
-            )
-            if pnl_rows:
-                today_pnl = round(float(pnl_rows[0].get("today") or 0), 4)
-                overall_pnl = round(float(pnl_rows[0].get("overall") or 0), 4)
+            import json as _json
+            capitals = [float(a.get("capital") or 0.0) for a in (db_accounts or []) if float(a.get("capital") or 0.0) > 0]
+            ref_bal = sum(capitals) if capitals else float(os.environ.get("ACCOUNT_BALANCE", 10000) or 10000)
+            t_cols = {r["name"] for r in (db.query("PRAGMA table_info(trades)") or [])}
+            usd_col = ", pnl_usd" if "pnl_usd" in t_cols else ""
+            rows = db.query(
+                f"SELECT pnl_pct, notes, CASE WHEN date(close_time)=date('now') THEN 1 ELSE 0 END as is_today{usd_col} "
+                "FROM trades WHERE (node=? OR strategy_id=?) AND is_paper=0",
+                (sid, sid),
+            ) or []
+            trades_count = len(rows)
+            for r in rows:
+                pct = float(r.get("pnl_pct") or 0.0)
+                usd = None
+                if "pnl_usd" in r and r.get("pnl_usd") is not None:
+                    usd = float(r["pnl_usd"])
+                elif r.get("notes"):
+                    try:
+                        nb = _json.loads(r["notes"]) if isinstance(r["notes"], str) else r["notes"]
+                        if isinstance(nb, dict) and nb.get("pnl_usd") is not None:
+                            usd = float(nb["pnl_usd"])
+                    except Exception:
+                        pass
+                if usd is None:
+                    usd = pct * ref_bal / 100.0
+                overall_pnl_pct += pct
+                overall_pnl_usd += usd
+                if r.get("is_today"):
+                    today_pnl_pct += pct
+                    today_pnl_usd += usd
     except Exception:
         pass
     d["trades_db"] = trades_count
-    d["today_pnl"] = today_pnl
-    d["overall_pnl"] = overall_pnl
+    d["today_pnl"] = round(today_pnl_usd, 2)
+    d["overall_pnl"] = round(overall_pnl_usd, 2)
+    d["today_pnl_usd"] = round(today_pnl_usd, 2)
+    d["overall_pnl_usd"] = round(overall_pnl_usd, 2)
+    d["today_pnl_pct"] = round(today_pnl_pct, 4)
+    d["overall_pnl_pct"] = round(overall_pnl_pct, 4)
     assigns = _accounts_for_strategy(sid, db_accounts if db_accounts is not None else ((db.get_accounts() or []) if db else []))
     d["account_assignments"] = assigns
     d["enabled_accounts"] = [a for a in assigns if a.get("enabled")]
@@ -1015,12 +1041,11 @@ def api_strategy_delete(sid: str):
 
 @app.route("/api/strategies/<sid>/detail")
 def api_strategy_detail(sid: str):
-    """Full detail for a strategy — trades, gate metrics, account assignments."""
+    """Full detail for a strategy — enriched metrics, trades, gate metrics, account assignments."""
     db   = get_db_agent()
     conn = check_conn()
     mt5  = get_broker_agent()
 
-    # Get recent trades for this strategy's instruments
     INST_MAP = {
         "ema1115":       ["EURUSD=X", "GBPUSD=X", "XAUUSD=X"],
         "ict_liquidity": ["XAUUSD=X", "GBPUSD=X", "BTCUSDT"],
@@ -1028,15 +1053,23 @@ def api_strategy_detail(sid: str):
         "structure_break": ["XAUUSD=X", "EURUSD=X", "BTCUSDT", "ETHUSDT"],
         "india_open_drive": ["NIFTY_FUT", "BANKNIFTY_FUT", "RELIANCE", "HDFCBANK"],
     }
-    instruments = INST_MAP.get(sid, [])
+    db_accounts = (db.get_accounts() or []) if db else []
+    strat_obj = _get_strategy(sid)
+    enriched = _enrich_strategy_item(strat_obj, db, _latest_jobs_by_ref(), db_accounts=db_accounts) if strat_obj else {}
+    instruments = list((strat_obj or {}).get("instruments") or []) or INST_MAP.get(sid, [])
 
     trades = []
-    if db and instruments:
-        ic = " OR ".join(["symbol=?" for _ in instruments])
+    if db:
         rows = db.query(
-            f"SELECT * FROM trades WHERE ({ic}) ORDER BY close_time DESC LIMIT 20",
-            tuple(instruments)
-        )
+            "SELECT * FROM trades WHERE (node=? OR strategy_id=?) AND is_paper=0 ORDER BY close_time DESC LIMIT 20",
+            (sid, sid),
+        ) or []
+        if not rows and instruments:
+            ic = " OR ".join(["symbol=?" for _ in instruments])
+            rows = db.query(
+                f"SELECT * FROM trades WHERE ({ic}) ORDER BY close_time DESC LIMIT 20",
+                tuple(instruments)
+            ) or []
         for t in rows:
             trades.append({
                 "time":      (t.get("close_time") or t.get("open_time") or "")[:16],
@@ -1069,8 +1102,7 @@ def api_strategy_detail(sid: str):
             mt5_info = mt5.get_account_info()
     except Exception:
         pass
-    db_accounts = (db.get_accounts() or []) if db else []
-    accounts = _accounts_for_strategy(sid, db_accounts)
+    accounts = list(enriched.get("account_assignments") or _accounts_for_strategy(sid, db_accounts))
     if not accounts and mt5_info:
         server = mt5_info.get("server", "")
         is_demo = any(w in server.lower() for w in ["demo", "metaquotes", "test"])
@@ -1084,6 +1116,7 @@ def api_strategy_detail(sid: str):
         })
 
     return jsonify({
+        **enriched,
         "trades": trades,
         "news": news,
         "accounts": accounts,
@@ -1685,18 +1718,63 @@ def api_markets_mt5_legacy():
 # /api/execution
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _resolve_account_scope(db, mt5, conn, req_account: str):
+    """Resolve optional ?account= filter against active MT5 session and DB accounts."""
+    req = str(req_account or "").strip()
+    if not req or req.upper() == "ALL":
+        return {"is_scoped": False, "matches_active": True, "scoped_acc": None, "scoped_login": None, "active_info": None}
+    active_info = None
+    active_login = ""
+    try:
+        if conn.get("mt5") and mt5:
+            active_info = mt5.get_account_info() or None
+            if active_info and active_info.get("login") is not None:
+                active_login = str(active_info.get("login"))
+    except Exception:
+        active_info = None
+    scoped_acc = None
+    if db:
+        try:
+            for row in (db.get_accounts() or []):
+                if str(row.get("login") or "") == req or str(row.get("id") or "") == req:
+                    scoped_acc = row
+                    break
+        except Exception:
+            pass
+    scoped_login = str((scoped_acc or {}).get("login") or req)
+    matches_active = bool(active_login and scoped_login == active_login)
+    return {
+        "is_scoped": True,
+        "matches_active": matches_active,
+        "scoped_acc": scoped_acc,
+        "scoped_login": scoped_login,
+        "active_info": active_info,
+    }
+
+
 @app.route("/api/execution")
 def api_execution():
     conn = check_conn()
     mt5  = get_broker_agent()
+    db   = get_db_agent()
+    scope = _resolve_account_scope(db, mt5, conn, request.args.get("account"))
+    is_scoped_other = scope["is_scoped"] and not scope["matches_active"]
+    scoped_acc = scope["scoped_acc"]
 
     broker_pos = {}
-    if conn["mt5"] and mt5:
+    if conn["mt5"] and mt5 and not is_scoped_other:
         for p in mt5.get_positions():
             broker_pos[p["ticket"]] = p
 
-    acc_info = mt5.get_account_info() if (conn["mt5"] and mt5) else {}
-    global_balance = acc_info.get("balance", 10000) if acc_info else 10000
+    if is_scoped_other:
+        acc_info = {
+            "login": (scoped_acc or {}).get("login") or scope["scoped_login"],
+            "server": (scoped_acc or {}).get("server", ""),
+            "balance": float((scoped_acc or {}).get("capital") or 10000),
+        } if scoped_acc else {}
+    else:
+        acc_info = scope["active_info"] if scope["active_info"] is not None else (mt5.get_account_info() if (conn["mt5"] and mt5) else {})
+    global_balance = (acc_info.get("balance", 10000) if acc_info else 10000) or 10000
 
     orders = []
     for ticket, bp in broker_pos.items():
@@ -1741,8 +1819,7 @@ def api_execution():
 
     # Fill stats from DB
     fill_stats = {}
-    db = get_db_agent()
-    if db:
+    if db and not is_scoped_other:
         rows = db.query("SELECT COUNT(*) as total FROM trades WHERE is_paper=0", ())
         fill_stats["total_live"] = rows[0]["total"] if rows else 0
         rows2 = db.query("SELECT COUNT(*) as n FROM signals WHERE was_traded=1", ())
@@ -1750,11 +1827,12 @@ def api_execution():
         n_traded = rows2[0]["n"] if rows2 else 0
         n_total  = rows3[0]["n"] if rows3 else 1
         fill_stats["fill_rate"] = round(n_traded / n_total * 100, 1) if n_total > 0 else 0
+    elif is_scoped_other:
+        fill_stats = {"total_live": 0, "fill_rate": 0}
 
     # Fetch recent closed trades directly from MT5 (enriched with IN-deal strategy + entry)
-    acc_info = mt5.get_account_info() if (conn["mt5"] and mt5) else None
     balance = acc_info["balance"] if acc_info and acc_info.get("balance") else 10000
-    raw_closed = _get_live_closed_trades(days=30, mt5=mt5 if conn["mt5"] else None, db=db, balance=balance)[:50]
+    raw_closed = [] if is_scoped_other else _get_live_closed_trades(days=30, mt5=mt5 if conn["mt5"] else None, db=db, balance=balance)[:50]
     closed_trades = [{
         "id":             t["id"],
         "symbol":         t["symbol"],
@@ -1776,6 +1854,7 @@ def api_execution():
 
     return jsonify({
         "connection":   conn,
+        "account":      scope["scoped_login"] or "ALL",
         "orders":       orders,
         "paper_orders": [],
         "closed_trades": closed_trades,
@@ -1888,10 +1967,13 @@ def api_risk():
     conn = check_conn()
     mt5  = get_broker_agent()
     db   = get_db_agent()
+    scope = _resolve_account_scope(db, mt5, conn, request.args.get("account"))
+    is_scoped_other = scope["is_scoped"] and not scope["matches_active"]
+    scoped_acc = scope["scoped_acc"]
 
     try:
         from core.streak_state import streak
-        st = streak.get_status()
+        st = {} if is_scoped_other else streak.get_status()
     except Exception:
         st = {}
 
@@ -1903,9 +1985,21 @@ def api_risk():
     except Exception:
         daily_loss_limit = 4.0
 
-    if conn.get("mt5") and mt5:
+    if is_scoped_other:
+        if scoped_acc:
+            cap = float(scoped_acc.get("capital") or 0.0)
+            info = {
+                "login": scoped_acc.get("login"),
+                "server": scoped_acc.get("server") or scope["scoped_login"],
+                "balance": cap,
+                "equity": cap,
+                "profit": 0.0,
+            }
+            if scoped_acc.get("daily_dd_limit_pct"):
+                daily_loss_limit = float(scoped_acc["daily_dd_limit_pct"])
+    elif conn.get("mt5") and mt5:
         try:
-            info = mt5.get_account_info() or {}
+            info = scope["active_info"] if scope["active_info"] is not None else (mt5.get_account_info() or {})
             if info and info.get("balance", 0) > 0:
                 profit_unrealized = info.get("profit", 0)
                 profit_realized = 0
@@ -1924,10 +2018,11 @@ def api_risk():
             info = {}
 
     positions = []
-    try:
-        positions = mt5.get_positions() if conn.get("mt5") and mt5 else []
-    except Exception:
-        pass
+    if not is_scoped_other:
+        try:
+            positions = mt5.get_positions() if conn.get("mt5") and mt5 else []
+        except Exception:
+            pass
 
     syms      = [p["symbol"] for p in positions]
     usd_count = sum(1 for s in syms if "USD" in s.upper())
@@ -1943,28 +2038,36 @@ def api_risk():
         for s, v in sym_vols.items():
             exposure_list.append({"symbol": s, "pct": int((v / total_vol) * 100)})
 
-    # Real accounts array (only one active for now)
+    # Accounts array scoped to selected account (or active MT5)
     accs = []
-    if conn.get("mt5") and mt5 and info:
+    if is_scoped_other:
+        if scoped_acc:
+            accs.append({
+                "id": str(scoped_acc.get("login") or scope["scoped_login"]),
+                "name": scoped_acc.get("server") or str(scoped_acc.get("login") or scope["scoped_login"]),
+                "profit": 0.0,
+            })
+    elif conn.get("mt5") and mt5 and info:
         accs.append({
             "name": info.get("server", str(info.get("login", "MT5"))),
             "profit": info.get("profit", 0)
         })
 
     flags = []
-    cb = bool(st.get("circuit_breaker_active"))
+    cb = bool(scoped_acc.get("risk_halted")) if is_scoped_other and scoped_acc else bool(st.get("circuit_breaker_active"))
     flags.append({"ok": not cb, "text": "Circuit breakers" + (" ACTIVE" if cb else ": armed")})
 
     cons = st.get("consecutive_losses", 0)
     max_cons = 5
-    flags.append({
-        "ok":   cons < max_cons,
-        "text": f"Consecutive losses: {cons} of {max_cons} max"
-    })
+    if not is_scoped_other:
+        flags.append({
+            "ok":   cons < max_cons,
+            "text": f"Consecutive losses: {cons} of {max_cons} max"
+        })
 
     # Live win rate vs backtest
     live_wr = backtest_wr = None
-    if db:
+    if db and not is_scoped_other:
         try:
             rows = db.query(
                 "SELECT r_multiple FROM trades WHERE r_multiple IS NOT NULL ORDER BY close_time DESC LIMIT 50", ()
@@ -1983,7 +2086,7 @@ def api_risk():
             pass
 
     # Prop-firm specific rules
-    prop = os.environ.get("PROP_FIRM", "").lower()
+    prop = os.environ.get("PROP_FIRM", "").lower() if not is_scoped_other else ""
     if prop:
         dd_limit = 5.0 if "ftmo" in prop else 4.0
         flags.append({
@@ -2001,7 +2104,7 @@ def api_risk():
 
     # Overall loss from DB
     overall_loss = 0.0
-    if db:
+    if db and not is_scoped_other:
         try:
             _bal = (info.get("balance", 10000) if info else 10000) or 10000
             rows = db.query(
@@ -2019,8 +2122,9 @@ def api_risk():
     try:
         from risk.portfolio_risk_engine import PortfolioRiskEngine
         from config.config import PORTFOLIO_RISK
-        _pre       = PortfolioRiskEngine()
-        heat_data  = _pre.get_full_heat()
+        if not is_scoped_other:
+            _pre       = PortfolioRiskEngine()
+            heat_data  = _pre.get_full_heat()
         max_heat_pct = PORTFOLIO_RISK.get("max_total_heat_pct",  6.0)
         emergency_at = PORTFOLIO_RISK.get("emergency_close_at_pct", 6.5)
     except Exception:
@@ -3390,10 +3494,28 @@ def api_optimizer_approve():
     sid = d.get("strategy_id") or d.get("proposal_id")
     suggestions = d.get("suggested_changes") or d.get("suggestions") or []
     job = _bt_store.get_job(job_id) if job_id else None
-    if not suggestions and job:
-        snap = _bt_store.read_snapshot(job_id) or {}
-        suggestions = ((snap.get("council") or {}).get("suggestions")) or []
+    if not job and sid and str(sid).startswith("bt_"):
+        job = _bt_store.get_job(str(sid))
     parent = _get_strategy(sid) if sid else None
+    if not job and parent:
+        jobs_map = _latest_jobs_by_ref()
+        job = jobs_map.get(parent["id"]) or jobs_map.get(str(parent.get("adapter") or ""))
+    if not suggestions and job:
+        snap = _bt_store.read_snapshot(job["id"]) or {}
+        suggestions = ((snap.get("council") or {}).get("suggestions")) or []
+    if not suggestions and parent:
+        suggestions = (
+            parent.get("suggested_changes")
+            or (parent.get("ai_review") or {}).get("suggested_changes")
+            or []
+        )
+    if not suggestions and parent:
+        with _opt_runs_lock:
+            for run in reversed(list(_opt_runs.values())):
+                if run.get("strategy_id") == parent["id"] and run.get("status") == "completed":
+                    suggestions = ((run.get("review") or {}).get("suggested_changes")) or []
+                    if suggestions:
+                        break
     res, code = _clone_and_backtest_from_suggestions(parent, suggestions, job=job, force=bool(d.get("force", False)))
     return jsonify(res), code
 

@@ -148,7 +148,7 @@ def register_account_routes(app, get_db_agent, log):
             return jsonify({"status": "error", "reason": "Paper trading has been removed — connect an MT5 Demo, Prop Firm, or Live account"})
         if requested_mode not in {"demo", "live"}:
             return jsonify({"status": "error", "reason": "trading_mode must be 'demo' or 'live'"})
-        if (acc_type != "demo" or data.get("trading_mode") == "live") and data.get("confirm_live") is not True:
+        if (acc_type == "real" or requested_mode == "live") and data.get("confirm_live") is not True:
             return jsonify({"status": "error", "reason": "Live/real-money accounts require confirm_live=true"})
         env_trading_mode = "live"  # All broker connections route through BrokerRouter (MT5 Demo or Live)
 
@@ -247,6 +247,8 @@ def register_account_routes(app, get_db_agent, log):
                 "BROKER_VERIFIED_BALANCE": result["balance"],
             }
 
+        terminal_path = str(data.get("mt5_terminal_path") or data.get("path") or "").strip()
+
         if broker == "mt5":
             _write_profile_env(profile, {
                 "MT5_LOGIN": creds.get("login"),
@@ -254,7 +256,7 @@ def register_account_routes(app, get_db_agent, log):
                 "MT5_SERVER": result["server"],
                 "SERVER_PORT": data.get("port"),
                 "TELEGRAM_BOT_TOKEN": data.get("telegram"),
-                "MT5_TERMINAL_PATH": data.get("path"),
+                "MT5_TERMINAL_PATH": terminal_path or None,
                 "TRADING_MODE": env_trading_mode,
                 **prop_env,
             })
@@ -291,7 +293,7 @@ def register_account_routes(app, get_db_agent, log):
         # broker_router._execute_mt5() handles sequential account switching
         # cleanly in-process without port/IPC collisions.
         launch_result = None
-        custom_path = str(data.get("path") or "").strip()
+        custom_path = terminal_path
         primary_path = str(os.environ.get("MT5_TERMINAL_PATH") or "").strip()
         needs_isolated_proc = bool(custom_path and custom_path.lower() != primary_path.lower())
         if account_id and broker == "mt5" and needs_isolated_proc:

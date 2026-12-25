@@ -18,7 +18,8 @@ const ApiProvider = {
   // If served from a separate static server (e.g. python -m http.server 9090),
   // auto-detect and point to the real API at port 8765.
   _detectBase() {
-    if (window.CRAVE_API_BASE) return window.CRAVE_API_BASE;
+    if (typeof window.apiBase === 'function') return window.apiBase();
+    if (window.CRAVE_API_BASE) return window.CRAVE_API_BASE.replace(/\/$/, '');
     const port = parseInt(window.location.port || '80', 10);
     // Common static-server ports that don't run the Flask API
     if (port === 9090 || port === 5500 || port === 3000 || port === 8080) {
@@ -29,11 +30,18 @@ const ApiProvider = {
 
   get BASE_URL() { return this._detectBase(); },
 
+  _headers(extra) {
+    if (typeof window.apiHeaders === 'function') return window.apiHeaders(extra);
+    const h = { 'Content-Type': 'application/json' };
+    if (window.CRAVE_API_TOKEN) h['X-CRAVE-Token'] = window.CRAVE_API_TOKEN;
+    return extra ? Object.assign(h, extra) : h;
+  },
+
   // ── Core fetch helper ──────────────────────────────────────
   async _get(path, timeoutMs = 20_000) {
     const res = await fetch(`${this.BASE_URL}${path}`, {
       method: 'GET',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this._headers(),
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) throw new Error(`API ${path} → HTTP ${res.status}`);
@@ -43,7 +51,7 @@ const ApiProvider = {
   async _post(path, body) {
     const res = await fetch(`${this.BASE_URL}${path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this._headers(),
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),
     });
@@ -79,7 +87,7 @@ const ApiProvider = {
   },
 
   async getAccountDetail(accountId) {
-    return this._get(`/api/accounts/${accountId}`);
+    return this._get(`/api/accounts/${encodeURIComponent(accountId)}`);
   },
 
   async getStrategies() {
@@ -87,7 +95,7 @@ const ApiProvider = {
   },
 
   async getStrategyDetail(sid) {
-    return this._get(`/api/strategies/${sid}/detail`);
+    return this._get(`/api/strategies/${encodeURIComponent(sid)}/detail`);
   },
 
   async getMarkets() {
@@ -130,8 +138,13 @@ const ApiProvider = {
     return this._get('/api/optimizer/propose');
   },
 
-  async approveOptimizer(proposalId) {
-    return this._post('/api/optimizer/approve', { proposal_id: proposalId });
+  async approveOptimizer(proposalOrPayload, suggestedChanges) {
+    const body = (proposalOrPayload && typeof proposalOrPayload === 'object')
+      ? proposalOrPayload
+      : (Array.isArray(suggestedChanges)
+          ? { strategy_id: proposalOrPayload, suggested_changes: suggestedChanges }
+          : { proposal_id: proposalOrPayload, strategy_id: proposalOrPayload });
+    return this._post('/api/optimizer/approve', body);
   },
 
   async getPropFirms() {

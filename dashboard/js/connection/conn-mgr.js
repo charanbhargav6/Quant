@@ -294,7 +294,10 @@ const ConnMgr = (() => {
 
   // ── Public API ──────────────────────────────────────────────────────────
   function init(opts = {}) {
-    _streamUrl = opts.streamUrl || `${window.CRAVE_API_BASE || ''}/api/stream`;
+    const base = (typeof window !== 'undefined' && typeof window.apiBase === 'function')
+      ? window.apiBase()
+      : (window.CRAVE_API_BASE || '');
+    _streamUrl = opts.streamUrl || `${base}/api/stream`;
     _mockMode  = opts.mock || (window.CRAVE_DATA_MODE === 'mock');
 
     if (_mockMode) {
@@ -321,7 +324,18 @@ const ConnMgr = (() => {
 
   function isMock()         { return _mockMode; }
 
-  return { init, on, off, reconnect, getState, getLastTs, getLastAgeMs, getLastAgeLabel, isMock };
+  function _onSupabaseHeartbeat(row) {
+    if (!row) return;
+    _lastHeartbeat = Date.now();
+    _lastEventTs = row.last_heartbeat || new Date().toISOString();
+    if (_state !== 'LIVE' && !_mockMode) {
+      _setState('LIVE');
+    }
+    _startStalenessWatchdog();
+    emit('heartbeat', { ...row, ts: _lastEventTs, source: 'supabase' });
+  }
+
+  return { init, on, off, reconnect, getState, getLastTs, getLastAgeMs, getLastAgeLabel, isMock, _onSupabaseHeartbeat };
 })();
 
 window.ConnMgr = ConnMgr;

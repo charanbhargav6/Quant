@@ -6,7 +6,7 @@
 ;(function () {
   "use strict";
 
-  var esc  = function(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;"); };
+  var esc  = function(s){ return (typeof window!=='undefined'&&window.escHtml)?window.escHtml(s):String(s==null?"":s).replace(/[&<>"']/g,function(c){return({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];}); };
   var pct  = function(v,d){ return v==null?"--":Number(v).toFixed(d==null?1:d)+"%"; };
   var num  = function(v,d){ return v==null?"--":Number(v).toFixed(d==null?2:d); };
 
@@ -55,9 +55,10 @@
 
   function renderGauges(d){
     var heat=(d.heat||{});
+    var ddVal=d.drawdown_pct!=null?d.drawdown_pct:(d.overall_loss_pct!=null?d.overall_loss_pct:d.daily_loss_pct);
     var gauges=[
       {id:"risk-gauge-daily",label:"Daily Loss",        val:d.daily_loss_pct, max:d.daily_loss_limit, warnAt:0.6,critAt:0.9},
-      {id:"risk-gauge-dd",   label:"Drawdown",          val:d.daily_loss_pct, max:d.max_drawdown_pct, warnAt:0.5,critAt:0.8},
+      {id:"risk-gauge-dd",   label:"Drawdown",          val:ddVal,            max:d.max_drawdown_pct, warnAt:0.5,critAt:0.8},
       {id:"risk-gauge-heat", label:"Portfolio Heat",    val:heat.total,       max:d.max_heat,         warnAt:0.6,critAt:0.85},
       {id:"risk-gauge-corr", label:"Correlation Exposure",val:d.corr_exposure_pct,max:100,            warnAt:0.4,critAt:0.7},
     ];
@@ -93,7 +94,8 @@
     var heatTotal=(d.heat||{}).total||0;
     var heatOk=heatTotal<(d.max_heat||6)*0.9;
     var corrOk=(d.corr_exposure_pct||0)<70;
-    var ddOk=(d.daily_loss_pct||0)<(d.max_drawdown_pct||10)*0.8;
+    var ddVal=d.drawdown_pct!=null?d.drawdown_pct:(d.overall_loss_pct!=null?d.overall_loss_pct:d.daily_loss_pct);
+    var ddOk=(ddVal||0)<(d.max_drawdown_pct||10)*0.8;
 
     el.innerHTML=
       checkRow("Circuit Breaker",!cb,cb?"ACTIVE — trading halted by engine":"Armed — ready",
@@ -102,7 +104,7 @@
         pct(d.daily_loss_pct)+" of "+pct(d.daily_loss_limit)+" limit",
         "Config: RISK.max_daily_loss_pct")+
       checkRow("Drawdown Limit",ddOk,
-        "Max allowed: "+pct(d.max_drawdown_pct)+" · Current: "+pct(d.daily_loss_pct),
+        "Max allowed: "+pct(d.max_drawdown_pct)+" · Current: "+pct(ddVal),
         "Config: RISK.max_account_drawdown_pct")+
       checkRow("Portfolio Heat",heatOk,
         pct(heatTotal,2)+" of "+pct(d.max_heat)+" max ("+pct(d.emergency_heat)+" = emergency close)",
@@ -201,7 +203,11 @@
 
   async function refresh(){
     try{
-      var res=await fetch("/api/risk");
+      var rawUrl=(typeof window!=="undefined"&&typeof window.apiUrl==="function")?window.apiUrl("/api/risk"):"/api/risk";
+      var url=(typeof window!=="undefined"&&window.accountSelector&&typeof window.accountSelector.scopedUrl==="function")
+        ?window.accountSelector.scopedUrl(rawUrl)
+        :rawUrl;
+      var res=await fetch(url);
       if(!res.ok) throw new Error("HTTP "+res.status);
       render(await res.json());
     }catch(e){
@@ -211,7 +217,9 @@
     }
   }
 
+  var _sseSubscribed=false;
   function subscribeSSE(){
+    if(_sseSubscribed) return;
     function handle(data){
       if(!_lastData) return;
       if(data.circuit_breaker!=null) _lastData.circuit_breaker=data.circuit_breaker;
@@ -222,23 +230,37 @@
       _lastData.overall_status=cb?"HALTED":dloss>=dlimit*0.9?"CRITICAL":dloss>=dlimit*0.6?"WARNING":"NORMAL";
       render(_lastData);
     }
-    if(window.connMgr&&typeof window.connMgr.on==="function"){window.connMgr.on("risk",handle);return;}
-    var es=new EventSource("/api/stream");
+    if(window.ConnMgr&&typeof window.ConnMgr.on==="function"){_sseSubscribed=true;window.ConnMgr.on("risk",handle);return;}
+    if(window._riskSSE) return;
+    var streamUrl=(typeof window!=="undefined"&&typeof window.apiUrl==="function")?window.apiUrl("/api/stream"):"/api/stream";
+    var es=new EventSource(streamUrl);
+    _sseSubscribed=true;
     es.addEventListener("risk",function(e){try{handle(JSON.parse(e.data));}catch(_){}});
     es.onerror=function(){};
     window._riskSSE=es;
   }
 
+  if(window.ConnMgr&&typeof window.ConnMgr.on==="function"){subscribeSSE();}
+
   var _timer=null;
   function onActive(){refresh();subscribeSSE();_timer=_timer||setInterval(refresh,8000);}
-  function onInactive(){if(_timer){clearInterval(_timer);_timer=null;}if(window._riskSSE){window._riskSSE.close();window._riskSSE=null;}}
+  function onInactive(){if(_timer){clearInterval(_timer);_timer=null;}if(window._riskSSE){window._riskSSE.close();window._riskSSE=null;_sseSubscribed=false;}}
 
-  document.addEventListener("DOMContentLoaded",function(){
+  function _initDom(){
     var pg=document.getElementById("page-risk");
     if(!pg) return;
-    new MutationObserver(function(){pg.classList.contains("active")?onActive():onInactive();}).observe(pg,{attributes:true,attributeFilter:["class"]});
-    if(pg.classList.contains("active")) onActive();
-  });
+    if(typeof MutationObserver!=="undefined"){
+      new MutationObserver(function(){pg.classList&&pg.classList.contains("active")?onActive():onInactive();}).observe(pg,{attributes:true,attributeFilter:["class"]});
+    }
+    if(pg.classList&&pg.classList.contains("active")) onActive();
+    if(typeof window.addEventListener==="function"){
+      window.addEventListener("accountChanged",function(){
+        if(pg.classList&&pg.classList.contains("active")) refresh();
+      });
+    }
+  }
+  if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",_initDom);}
+  else{_initDom();}
 
   window.riskPage={refresh:refresh};
 })();

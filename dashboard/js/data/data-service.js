@@ -18,7 +18,7 @@
 // ── Mode configuration ──────────────────────────────────────
 // 'mock' = use MockProvider (development, no engine needed)
 // 'api'  = use ApiProvider  (production, real quant_server.py)
-const DATA_MODE = window.CRAVE_DATA_MODE || 'mock';
+const DATA_MODE = (typeof window !== 'undefined' && window.CRAVE_DATA_MODE) || 'api';
 
 const DataService = {
 
@@ -52,7 +52,7 @@ const DataService = {
   },
 
   init() {
-    this._provider = DATA_MODE === 'api' ? window.ApiProvider : window.MockProvider;
+    this._provider = DATA_MODE === 'mock' ? window.MockProvider : window.ApiProvider;
     console.log(`[DataService] Mode: ${DATA_MODE} | Provider:`, this._provider);
     return this;
   },
@@ -144,6 +144,12 @@ const DataService = {
   async getReconcile()      { return this._fetch('getReconcile'); },
   async getIndia()          { return this._fetch('getIndia'); },
 
+  async getPropFirms() {
+    return (this._provider && this._provider.getPropFirms)
+      ? this._fetch('getPropFirms')
+      : { firms: [], _mock: true };
+  },
+
   // SSE stream URL — used by conn-mgr to connect to correct host:port
   getStreamUrl() {
     if (this._provider.getStreamUrl) return this._provider.getStreamUrl();
@@ -227,16 +233,22 @@ const DataService = {
 
     regime(r) {
       const map = { TRENDING: 'badge-blue', RANGING: 'badge-amber', VOLATILE: 'badge-red', '—': 'badge-muted' };
-      return `<span class="badge ${map[r] || 'badge-muted'}">${r || '—'}</span>`;
+      const raw = r || '—';
+      const esc = (typeof window !== 'undefined' && window.escHtml) ? window.escHtml : s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      return `<span class="badge ${map[raw] || 'badge-muted'}">${esc(raw)}</span>`;
     },
 
     bias(b) {
       const map = { BUY: 'badge-green', SELL: 'badge-red', NO_TRADE: 'badge-muted' };
-      return `<span class="badge ${map[b] || 'badge-muted'}">${b || '—'}</span>`;
+      const raw = b || '—';
+      const esc = (typeof window !== 'undefined' && window.escHtml) ? window.escHtml : s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      return `<span class="badge ${map[raw] || 'badge-muted'}">${esc(raw)}</span>`;
     },
 
     direction(d) {
-      return `<span class="dir-badge ${d?.toLowerCase()}">${(d || '').toUpperCase()}</span>`;
+      const esc = (typeof window !== 'undefined' && window.escHtml) ? window.escHtml : s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      const cls = String(d || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      return `<span class="dir-badge ${cls}">${esc((d || '').toUpperCase())}</span>`;
     },
 
     liveStatus(status) {

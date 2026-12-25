@@ -23,7 +23,7 @@
     if (v == null) return "--";
     return (v >= 0 ? "+" : "") + Number(v).toFixed(3) + "%";
   }
-  function esc(s) { return String(s != null ? s : "").replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+  function esc(s) { return (typeof window!=='undefined'&&window.escHtml)?window.escHtml(s):String(s != null ? s : "").replace(/[&<>"']/g,function(c){return({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c];}); }
   function cc(v) { return v == null ? "neu" : v > 0 ? "pos" : v < 0 ? "neg" : "neu"; }
 
   // ── Row registry: symbol -> <tr> element ─────────────────────────────────
@@ -136,7 +136,8 @@
   async function loadSnapshot() {
     var updated = document.getElementById("mkt-last-updated");
     try {
-      var res  = await fetch("/api/markets");
+      var url  = (typeof window !== "undefined" && typeof window.apiUrl === "function") ? window.apiUrl("/api/markets") : "/api/markets";
+      var res  = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
       var data = await res.json();
 
@@ -176,10 +177,13 @@
 
   // ── Subscribe to SSE for live ticks ──────────────────────────────────────
   // Reuses conn-mgr EventSource if available, otherwise opens own.
+  var _sseSubscribed = false;
   function subscribeSSE() {
+    if (_sseSubscribed) return;
     // Try to hook into conn-mgr's event bus
-    if (window.connMgr && typeof window.connMgr.on === "function") {
-      window.connMgr.on("market", function(data) {
+    if (window.ConnMgr && typeof window.ConnMgr.on === "function") {
+      _sseSubscribed = true;
+      window.ConnMgr.on("market", function(data) {
         var ticks = data.ticks || data.prices || {};
         Object.keys(ticks).forEach(function(sym) {
           var t = ticks[sym];
@@ -192,7 +196,10 @@
     }
 
     // Fallback: own EventSource
-    var es = new EventSource("/api/stream");
+    if (window._mktSSE) return;
+    var streamUrl = (typeof window !== "undefined" && typeof window.apiUrl === "function") ? window.apiUrl("/api/stream") : "/api/stream";
+    var es = new EventSource(streamUrl);
+    _sseSubscribed = true;
     es.addEventListener("market", function(e) {
       try {
         var data  = JSON.parse(e.data);
@@ -229,19 +236,31 @@
   function deactivate() {
     _active = false;
     if (_retryTimer) { clearTimeout(_retryTimer); _retryTimer = null; }
-    if (window._mktSSE) { window._mktSSE.close(); window._mktSSE = null; }
+    if (window._mktSSE) { window._mktSSE.close(); window._mktSSE = null; _sseSubscribed = false; }
   }
 
-  document.addEventListener("DOMContentLoaded", function() {
+  if (window.ConnMgr && typeof window.ConnMgr.on === "function") {
+    subscribeSSE();
+  }
+
+  function _initDom() {
     var pg = document.getElementById("page-markets");
     if (!pg) return;
 
-    new MutationObserver(function() {
-      pg.classList.contains("active") ? activate() : deactivate();
-    }).observe(pg, { attributes: true, attributeFilter: ["class"] });
+    if (typeof MutationObserver !== "undefined") {
+      new MutationObserver(function() {
+        pg.classList && pg.classList.contains("active") ? activate() : deactivate();
+      }).observe(pg, { attributes: true, attributeFilter: ["class"] });
+    }
 
-    if (pg.classList.contains("active")) activate();
-  });
+    if (pg.classList && pg.classList.contains("active")) activate();
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", _initDom);
+  } else {
+    _initDom();
+  }
 
   // ── Expose globals ────────────────────────────────────────────────────────
   window.marketsPage = {

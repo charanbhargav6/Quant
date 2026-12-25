@@ -44,6 +44,9 @@
   <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
 
+  <!-- Shared Utilities (must load before connection & page scripts) -->
+  <script src="js/utils.js"></script>
+
   <!-- Connection Manager (must load before app scripts) -->
   <script src="js/connection/conn-mgr.js"></script>
 
@@ -282,16 +285,6 @@
       <span class="header-sep">CRAVE</span>
       <i data-lucide="chevron-right" width="13" height="13"></i>
       <span class="header-breadcrumb-current" id="header-page-title">Overview</span>
-    </div>
-
-    <!-- Account selector -->
-    <div class="account-selector">
-      <i data-lucide="wallet" width="14" height="14" style="color:var(--text-muted)"></i>
-      <select id="account-select">
-        <option value="ALL">All Accounts</option>
-        <!-- Populated from /api/accounts/list_simple on load -->
-      </select>
-      <i data-lucide="chevron-down" width="13" height="13" style="color:var(--text-muted)"></i>
     </div>
 
     <div class="header-status-group">
@@ -1795,7 +1788,7 @@ async function loadPage(page) {
       case 'strategies':    await loadStrategies();   break;
       case 'accounts':      await loadAccounts();     break;
       case 'risk':          await loadRisk();         break;
-      case 'options':       await loadOptions();      break; // nav item hidden — options page not publicly accessible
+      case 'options':       if (window.optionsPage && typeof window.optionsPage.refresh === 'function') await window.optionsPage.refresh(); break; // nav item hidden — options page not publicly accessible
       case 'analytics':     await loadAnalytics();    break;
       case 'ai-council':    await loadCouncil();      break;
       case 'backtests':     await loadBacktests();    break;
@@ -1848,14 +1841,14 @@ async function loadOverview() {
   const mt5Acc = (portfolio.accounts || [])[0];
   const marginPct = mt5Acc ? Math.round((mt5Acc.margin || 0) / (mt5Acc.equity || 1) * 100) : 0;
 
-  // Active strategies: count live-ready ones
-  const activeStrats = 2; // Updated when strategies page loads
+  // Active strategies: count live-ready / active ones from API
+  const activeStrats = cc.active_strategies != null ? cc.active_strategies : (cc.live_strategies != null ? cc.live_strategies : 0);
 
   // KPI Row 1
   document.getElementById('kpi-row-1').innerHTML = buildKpiCards([
-    { label: 'Total Equity',  value: fmt.currency(totalEquity, 'USD', true), icon: 'dollar-sign', iconClass: 'blue', meta: `Balance: ${fmt.currency(balance, 'USD', true)}` },
+    { kpiId: 'kpi-equity', label: 'Total Equity',  value: fmt.currency(totalEquity, 'USD', true), icon: 'dollar-sign', iconClass: 'blue', meta: `Balance: ${fmt.currency(balance, 'USD', true)}` },
     { label: 'Available Balance', value: fmt.currency(mt5Acc?.free_margin || balance, 'USD', true), icon: 'banknote', iconClass: 'green', meta: 'Free margin' },
-    { label: "Today's P&L",   value: fmt.currency(todayPnl), icon: 'trending-up', iconClass: todayPnl >= 0 ? 'green' : 'red', valueClass: todayPnl >= 0 ? 'positive' : 'negative', meta: `Unrealized: ${fmt.currency(unrealized)}` },
+    { kpiId: 'kpi-today-pnl', label: "Today's P&L",   value: fmt.currency(todayPnl), icon: 'trending-up', iconClass: todayPnl >= 0 ? 'green' : 'red', valueClass: todayPnl >= 0 ? 'positive' : 'negative', meta: `Unrealized: ${fmt.currency(unrealized)}` },
     { label: 'Overall P&L',   value: fmt.currency(mt5Acc?.profit || 0, 'USD', true), icon: 'bar-chart-2', iconClass: 'purple', meta: 'Connected broker accounts' },
     { label: 'Drawdown',      value: fmt.pct(-drawdown), icon: 'trending-down', iconClass: 'amber', valueClass: 'negative', meta: 'Current session' },
   ]);
@@ -1932,13 +1925,13 @@ async function loadOverview() {
 
 function buildKpiCards(cards) {
   return cards.map(c => `
-    <div class="kpi-card animate-fade-in">
+    <div class="kpi-card animate-fade-in"${c.kpiId ? ` data-kpi="${_escHtml(c.kpiId)}"` : ''}>
       <div class="kpi-card-header">
-        <div class="kpi-card-label">${c.label}</div>
-        <div class="kpi-card-icon ${c.iconClass || 'blue'}"><i data-lucide="${c.icon}" width="15" height="15"></i></div>
+        <div class="kpi-card-label">${_escHtml(c.label)}</div>
+        <div class="kpi-card-icon ${_escHtml(c.iconClass || 'blue')}"><i data-lucide="${_escHtml(c.icon)}" width="15" height="15"></i></div>
       </div>
-      <div class="kpi-card-value ${c.valueClass || 'neutral'}">${c.value}</div>
-      <div class="kpi-card-meta">${c.meta || ''}</div>
+      <div class="kpi-card-value ${_escHtml(c.valueClass || 'neutral')}">${_escHtml(c.value)}</div>
+      <div class="kpi-card-meta">${_escHtml(c.meta || '')}</div>
     </div>
   `).join('');
 }
@@ -1949,7 +1942,7 @@ function renderAlerts(alerts) {
   el.innerHTML = alerts.map(a => `
     <div class="alert-banner alert-${a.level === 'red' ? 'red' : a.level === 'amber' ? 'amber' : 'green'} animate-fade-in">
       <i data-lucide="${a.level === 'red' ? 'alert-triangle' : 'info'}" width="15" height="15"></i>
-      ${a.text}
+      ${_escHtml(a.text)}
     </div>
   `).join('');
 }
@@ -2177,13 +2170,14 @@ function renderOverviewPositions(orders) {
   }
   tbody.innerHTML = orders.map(o => {
     const pnl = o.profit_dollars || 0;
-    return `<tr>
-      <td class="td-primary">${o.symbol}</td>
+    const tkt = o.ticket ?? o.id ?? '';
+    return `<tr data-ticket="${_escHtml(tkt)}">
+      <td class="td-primary">${_escHtml(o.symbol)}</td>
       <td>${DS.fmt.direction(o.direction)}</td>
       <td class="mono">${DS.fmt.price(o.entry)}</td>
-      <td class="mono">${DS.fmt.price(o.current)}</td>
-      <td class="mono ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${DS.fmt.currency(pnl)}</td>
-      <td><span class="badge badge-muted text-xs">${o.strategy_id || '—'}</span></td>
+      <td class="mono live-price">${DS.fmt.price(o.current)}</td>
+      <td class="mono live-pnl ${pnl >= 0 ? 'td-positive' : 'td-negative'}" data-value="${Number(pnl)}">${DS.fmt.currency(pnl)}</td>
+      <td><span class="badge badge-muted text-xs">${_escHtml(o.strategy_id || '—')}</span></td>
     </tr>`;
   }).join('');
 }
@@ -2315,7 +2309,7 @@ function _renderFpCalendar(cells) {
 async function loadEventCalendarFeed(forceRefresh) {
   try {
     const q = forceRefresh ? '?hours=72&refresh=1' : '?hours=72';
-    const resp = await fetch('/api/events/calendar' + q);
+    const resp = await fetch(_apiUrl('/api/events/calendar' + q));
     if (!resp.ok) return;
     const cal = await resp.json();
 
@@ -2334,11 +2328,11 @@ async function loadEventCalendarFeed(forceRefresh) {
     const newsBar = document.getElementById('markets-news-bar');
     if (newsBar) {
       if (cal.blackout?.blackout) {
-        newsBar.innerHTML = `<div class="alert-banner alert-red" style="margin-top:10px">${cal.blackout.reason}</div>`;
+        newsBar.innerHTML = `<div class="alert-banner alert-red" style="margin-top:10px">${_escHtml(cal.blackout.reason)}</div>`;
       } else {
         const soonEv = (cal.events || []).filter(e => e.in_minutes != null && e.in_minutes <= 120).slice(0, 3);
         newsBar.innerHTML = soonEv.map(e =>
-          `<div class="alert-banner alert-amber" style="margin-top:8px"><strong>${e.currency || e.country || 'MACRO'} — ${e.name}</strong> in ${e.in_minutes}m · Tier: ${String(e.impact_tier || e.impact || 'high').toUpperCase()}</div>`
+          `<div class="alert-banner alert-amber" style="margin-top:8px"><strong>${_escHtml(e.currency || e.country || 'MACRO')} — ${_escHtml(e.name)}</strong> in ${_escHtml(e.in_minutes)}m · Tier: ${_escHtml(String(e.impact_tier || e.impact || 'high').toUpperCase())}</div>`
         ).join('');
       }
     }
@@ -2348,13 +2342,13 @@ async function loadEventCalendarFeed(forceRefresh) {
       newsTbody.innerHTML = (cal.events || []).slice(0, 30).map(ev => {
         const tier = String(ev.impact_tier || ev.impact || 'medium').toUpperCase();
         const badgeCls = (tier === 'CRITICAL' || tier === 'HIGH') ? 'badge-red' : 'badge-amber';
-        const actCons = (ev.actual || ev.forecast) ? `${ev.actual || '—'} / ${ev.forecast || '—'}` : 'Scheduled';
-        const sz = (ev.surprise_z != null) ? `Z=${Number(ev.surprise_z).toFixed(2)}` : (ev.in_minutes != null ? `in ${ev.in_minutes}m` : '—');
+        const actCons = (ev.actual || ev.forecast) ? `${_escHtml(ev.actual || '—')} / ${_escHtml(ev.forecast || '—')}` : 'Scheduled';
+        const sz = (ev.surprise_z != null) ? `Z=${Number(ev.surprise_z).toFixed(2)}` : (ev.in_minutes != null ? `in ${_escHtml(ev.in_minutes)}m` : '—');
         return `<tr>
-          <td class="td-primary">${ev.name || ev.title}</td>
-          <td><span class="badge badge-muted">${ev.currency || ev.country || '—'}</span></td>
-          <td><span class="badge ${badgeCls}">${tier}</span></td>
-          <td class="mono">${String(ev.datetime || ev.event_utc || '').slice(0, 16).replace('T', ' ')}</td>
+          <td class="td-primary">${_escHtml(ev.name || ev.title)}</td>
+          <td><span class="badge badge-muted">${_escHtml(ev.currency || ev.country || '—')}</span></td>
+          <td><span class="badge ${badgeCls}">${_escHtml(tier)}</span></td>
+          <td class="mono">${_escHtml(String(ev.datetime || ev.event_utc || '').slice(0, 16).replace('T', ' '))}</td>
           <td class="mono">${actCons}</td>
           <td class="mono">${sz}</td>
         </tr>`;
@@ -2367,10 +2361,10 @@ async function loadEventCalendarFeed(forceRefresh) {
         const bias = String(b.directional_bias || 'neutral').toUpperCase();
         const bCls = (bias === 'BULLISH' || bias === 'DOVISH') ? 'badge-green' : ((bias === 'BEARISH' || bias === 'HAWKISH') ? 'badge-red' : 'badge-muted');
         return `<tr>
-          <td class="mono">${b.account || b.source || 'wire'}</td>
-          <td class="td-primary" style="max-width:260px;white-space:normal">${b.title || ''}</td>
-          <td><span class="badge ${bCls}">${bias}</span></td>
-          <td class="mono">${(b.assets || []).slice(0, 3).join(', ') || 'ALL'}</td>
+          <td class="mono">${_escHtml(b.account || b.source || 'wire')}</td>
+          <td class="td-primary" style="max-width:260px;white-space:normal">${_escHtml(b.title || '')}</td>
+          <td><span class="badge ${bCls}">${_escHtml(bias)}</span></td>
+          <td class="mono">${_escHtml((b.assets || []).slice(0, 3).join(', ') || 'ALL')}</td>
         </tr>`;
       }).join('') || '<tr><td colspan="4" class="table-empty">No recent breaking alerts</td></tr>';
     }
@@ -2391,7 +2385,7 @@ async function loadMarkets() {
   tbody.innerHTML = matrix.map(m => {
     const chg = m.change || 0;
     return `<tr>
-      <td class="td-primary mono">${m.label || m.symbol}</td>
+      <td class="td-primary mono">${_escHtml(m.label || m.symbol)}</td>
       <td class="mono fw-600">${fmt.price(m.price)}</td>
       <td class="mono text-muted">${fmt.price(m.bid)}</td>
       <td class="mono text-muted">${fmt.price(m.ask)}</td>
@@ -2436,19 +2430,20 @@ async function loadPositions() {
   const tbody = document.querySelector('#positions-table tbody');
   tbody.innerHTML = orders.map(o => {
     const pnl = o.profit_dollars || 0;
-    return `<tr>
-      <td class="mono text-muted">#${o.id}</td>
-      <td class="td-primary fw-600">${o.symbol}</td>
+    const tkt = o.ticket ?? o.id ?? '';
+    return `<tr data-ticket="${_escHtml(tkt)}">
+      <td class="mono text-muted">#${_escHtml(o.id)}</td>
+      <td class="td-primary fw-600">${_escHtml(o.symbol)}</td>
       <td>${fmt.direction(o.direction)}</td>
       <td class="mono">${o.volume}</td>
       <td class="mono">${fmt.price(o.entry)}</td>
-      <td class="mono fw-600">${fmt.price(o.current)}</td>
+      <td class="mono fw-600 live-price">${fmt.price(o.current)}</td>
       <td class="mono text-muted">${fmt.price(o.sl)}</td>
       <td class="mono text-muted">${fmt.price(o.tp)}</td>
       <td class="mono ${(o.pips_moved||0) >= 0 ? 'td-positive' : 'td-negative'}">${(o.pips_moved||0).toFixed(1)}</td>
-      <td class="mono fw-600 ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${fmt.currency(pnl)}</td>
+      <td class="mono fw-600 live-pnl ${pnl >= 0 ? 'td-positive' : 'td-negative'}" data-value="${Number(pnl)}">${fmt.currency(pnl)}</td>
       <td class="mono ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${fmt.pct(o.profit_pct)}</td>
-      <td><span class="badge badge-muted text-xs">${o.strategy_id || '—'}</span></td>
+      <td><span class="badge badge-muted text-xs">${_escHtml(o.strategy_id || '—')}</span></td>
       <td class="text-muted">${fmt.time(o.open_time)}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="13" class="table-empty">No open positions</td></tr>';
@@ -2469,7 +2464,7 @@ async function loadOrders() {
   const stratSelect = document.getElementById('orders-filter-strategy');
   const uniqueStrats = [...new Set(trades.map(t => t.strategy_id).filter(Boolean))];
   stratSelect.innerHTML = '<option value="">All Strategies</option>' +
-    uniqueStrats.map(s => `<option value="${s}">${s}</option>`).join('');
+    uniqueStrats.map(s => `<option value="${_escHtml(s)}">${_escHtml(s)}</option>`).join('');
 
   const tbody = document.querySelector('#orders-table tbody');
   let stratFilter = '';
@@ -2483,15 +2478,15 @@ async function loadOrders() {
     tbody.innerHTML = filtered.map(t => {
       const pnl = t.profit_dollars || 0;
       return `<tr>
-        <td class="mono text-muted">#${t.id}</td>
-        <td class="td-primary">${t.symbol}</td>
+        <td class="mono text-muted">#${_escHtml(t.id)}</td>
+        <td class="td-primary">${_escHtml(t.symbol)}</td>
         <td>${fmt.direction(t.direction)}</td>
         <td class="mono">${(t.volume||0).toFixed(2)}</td>
         <td class="mono text-muted">${fmt.price(t.entry)}</td>
         <td class="mono">${fmt.price(t.exit)}</td>
         <td class="mono fw-600 ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${fmt.currency(pnl)}</td>
         <td class="mono ${pnl >= 0 ? 'td-positive' : 'td-negative'}">${fmt.pct(t.profit_pct)}</td>
-        <td><span class="badge badge-muted text-xs">${t.strategy_id || '—'}</span></td>
+        <td><span class="badge badge-muted text-xs">${_escHtml(t.strategy_id || '—')}</span></td>
         <td class="text-muted">${fmt.time(t.close_time)}</td>
       </tr>`;
     }).join('') || '<tr><td colspan="10" class="table-empty">No closed trades</td></tr>';
@@ -2501,16 +2496,33 @@ async function loadOrders() {
 
 // ── STRATEGIES ───────────────────────────────────────────────
 function _escHtml(v) {
-  return String(v == null ? '' : v)
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  if (typeof window !== 'undefined' && window.escHtml) return window.escHtml(v);
+  return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function _apiUrl(p) {
+  return (typeof window !== 'undefined' && typeof window.apiUrl === 'function') ? window.apiUrl(p) : p;
+}
+
+function _apiHeaders(extra, jsonCt) {
+  if (typeof window !== 'undefined' && typeof window.apiHeaders === 'function') return window.apiHeaders(extra, jsonCt);
+  const h = jsonCt === false ? {} : { 'Content-Type': 'application/json' };
+  if (typeof window !== 'undefined' && window.CRAVE_API_TOKEN) h['X-CRAVE-Token'] = window.CRAVE_API_TOKEN;
+  return extra ? Object.assign(h, extra) : h;
+}
+
+function _councilUrl(p) {
+  const b = (typeof window !== 'undefined' && typeof window.councilBase === 'function')
+    ? window.councilBase()
+    : ((typeof window !== 'undefined' && window.CRAVE_COUNCIL_BASE) ? window.CRAVE_COUNCIL_BASE.replace(/\/$/, '') : 'http://127.0.0.1:8766');
+  return b + p;
 }
 
 async function toggleStrategyEnabled(sid, enable) {
   try {
-    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid) + '/toggle', {
+    const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid) + '/toggle'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ enabled: !!enable })
     });
     const d = await resp.json();
@@ -2548,7 +2560,7 @@ function cancelDeleteStrategy(sid, scope) {
 
 async function confirmDeleteStrategy(sid) {
   try {
-    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid), { method: 'DELETE' });
+    const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid)), { method: 'DELETE', headers: _apiHeaders(null, false) });
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
     _showToast('Strategy deleted.', 'success', 3000);
@@ -2608,11 +2620,11 @@ async function loadStrategies() {
           </div>
           <div class="strategy-stat">
             <div class="strategy-stat-label">Today P&L</div>
-            <div class="strategy-stat-value ${(s.today_pnl||0) >= 0 ? 'text-green' : 'text-red'}">${fmt.currency(s.today_pnl || 0)}</div>
+            <div class="strategy-stat-value ${(s.today_pnl_usd ?? s.today_pnl ?? 0) >= 0 ? 'text-green' : 'text-red'}">${fmt.currency(s.today_pnl_usd ?? s.today_pnl ?? 0)}</div>
           </div>
           <div class="strategy-stat">
             <div class="strategy-stat-label">Overall P&L</div>
-            <div class="strategy-stat-value ${pnlClass}">${fmt.currency(s.overall_pnl || 0, 'USD', true)}</div>
+            <div class="strategy-stat-value ${pnlClass}">${fmt.currency(s.overall_pnl_usd ?? s.overall_pnl ?? 0, 'USD', true)}</div>
           </div>
         </div>
         <div class="divider"></div>
@@ -2713,12 +2725,12 @@ async function loadAccounts() {
           <div>
             <div class="acct-card-name">
               <span class="status-dot ${a.connected ? 'live' : 'offline'}"></span>
-              ${a.name || `Account #${a.id}`}
+              ${_escHtml(a.name || `Account #${a.id}`)}
             </div>
-            <div class="acct-card-meta">${a.server || 'MT5'} · Login: ${a.id || '—'} · ${a.currency || 'USD'}</div>
+            <div class="acct-card-meta">${_escHtml(a.server || 'MT5')} · Login: ${_escHtml(a.id || '—')} · ${_escHtml(a.currency || 'USD')}</div>
           </div>
           <div style="display:flex;align-items:center;gap:6px">
-            <span class="badge ${typeBadgeCls}">${typeLabel}</span>
+            <span class="badge ${typeBadgeCls}">${_escHtml(typeLabel)}</span>
             ${a.risk_halted
               ? '<span class="badge badge-red">🚨 Halted (DD)</span>'
               : `<span class="badge ${a.connected ? 'badge-green' : 'badge-muted'}">${a.connected ? 'Live' : 'Offline'}</span>`}
@@ -2928,9 +2940,9 @@ async function _safeJson(resp) {
 
 async function toggleAcctStrat(accRef, strategyId, enabled, idx) {
   try {
-    const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/strategies', {
+    const r = await fetch(_apiUrl('/api/accounts/' + encodeURIComponent(accRef) + '/strategies'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ strategy_id: strategyId, enabled }),
     });
     const d = await _safeJson(r);
@@ -2947,9 +2959,9 @@ async function saveAccountRiskLimits(accRef, idx) {
   const maxdd = parseFloat(document.getElementById('acct-max-dd')?.value);
   const msgEl = document.getElementById('acct-risk-status');
   try {
-    const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/risk_limits', {
+    const r = await fetch(_apiUrl('/api/accounts/' + encodeURIComponent(accRef) + '/risk_limits'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ daily_dd_limit_pct: daily, max_dd_limit_pct: maxdd }),
     });
     const d = await _safeJson(r);
@@ -2964,8 +2976,8 @@ async function saveAccountRiskLimits(accRef, idx) {
 
 async function resetAccountRiskLock(accRef, idx) {
   try {
-    const r = await fetch('/api/accounts/' + encodeURIComponent(accRef) + '/risk_reset', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    const r = await fetch(_apiUrl('/api/accounts/' + encodeURIComponent(accRef) + '/risk_reset'), {
+      method: 'POST', headers: _apiHeaders(), body: '{}',
     });
     const d = await _safeJson(r);
     if (r.ok && d.ok) {
@@ -2982,9 +2994,9 @@ async function unlockMt5LiveAccount(loginId) {
   const phrase = prompt('To unlock REAL-MONEY orders on MT5 account ' + loginId + ', type exact phrase: I UNDERSTAND THE RISK');
   if (!phrase) return;
   try {
-    const r = await fetch('/api/accounts/mt5/unlock_live', {
+    const r = await fetch(_apiUrl('/api/accounts/mt5/unlock_live'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ phrase, login: loginId }),
     });
     const d = await _safeJson(r);
@@ -3006,7 +3018,7 @@ function armDeleteAccount(accRef) {
 
 async function confirmDeleteAccount(accRef) {
   try {
-    const resp = await fetch('/api/accounts/' + encodeURIComponent(accRef), { method: 'DELETE' });
+    const resp = await fetch(_apiUrl('/api/accounts/' + encodeURIComponent(accRef)), { method: 'DELETE', headers: _apiHeaders(null, false) });
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
     document.getElementById('acct-detail-overlay')?.classList.remove('open');
@@ -3192,7 +3204,7 @@ async function loadAnalytics() {
             font-size="12" font-weight="700" font-family="'JetBrains Mono',monospace">${wr.toFixed(2)}</text>
           <text x="${cx}" y="${cy+10}" text-anchor="middle" fill="#94a3b8" font-size="8">%</text>
         </svg>
-        <div class="fp-ring-label" style="color:#3b82f6">${sym}</div>
+        <div class="fp-ring-label" style="color:#3b82f6">${_escHtml(sym)}</div>
         <div class="fp-ring-sub">${d.trades} trade${d.trades !== 1 ? 's' : ''}</div>
       </div>`;
     }).join('');
@@ -3218,15 +3230,15 @@ async function loadAnalytics() {
         const dir = (t.direction || '').toLowerCase();
         return `<tr>
           <td class="text-muted mono">#${i+1}</td>
-          <td class="mono">${t.close_time ? t.close_time.slice(0,16).replace('T',' ') : '—'}</td>
-          <td class="td-primary">${t.symbol || '—'}</td>
-          <td><span class="badge ${dir==='buy'?'badge-green':'badge-red'}">${(t.direction||'—').toUpperCase()}</span></td>
+          <td class="mono">${_escHtml(t.close_time ? t.close_time.slice(0,16).replace('T',' ') : '—')}</td>
+          <td class="td-primary">${_escHtml(t.symbol || '—')}</td>
+          <td><span class="badge ${dir==='buy'?'badge-green':'badge-red'}">${_escHtml((t.direction||'—').toUpperCase())}</span></td>
           <td class="mono">${(t.volume||t.lot_size||0).toFixed(2)}</td>
           <td class="mono text-muted">${fmt.price(t.entry||0)}</td>
           <td class="mono text-muted">${fmt.price(t.exit||0)}</td>
           <td class="mono ${pnl>=0?'td-positive':'td-negative'}">${pnl>=0?'+':''}$${Math.abs(pnl).toFixed(2)}</td>
           <td class="mono ${pnlPct>=0?'td-positive':'td-negative'}">${pnlPct>=0?'+':''}${Math.abs(pnlPct).toFixed(2)}%</td>
-          <td><span class="badge badge-muted text-xs">${t.strategy_id||t.strategy||t.node||'—'}</span></td>
+          <td><span class="badge badge-muted text-xs">${_escHtml(t.strategy_id||t.strategy||t.node||'—')}</span></td>
         </tr>`;
       }).join('');
     }
@@ -3302,9 +3314,9 @@ function requestCouncilReview(strategyId, strategyName) {
 
   // Post to intelligence/council so the strategy context appears in the council feed
   if (_sid || _sname) {
-    fetch('/api/intelligence/council', {
+    fetch(_apiUrl('/api/intelligence/council'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({
         strategy_id:   _sid,
         strategy_name: _sname,
@@ -3488,9 +3500,9 @@ async function runCouncilAssessment(topic) {
   _councilMsg('Director', 'Council convened. Topic: ' + _escHtml(topic) + '. Agents, deliver your independent assessments.', []);
   _councilSteps(1);
   try {
-    const resp = await fetch('http://127.0.0.1:8766/api/council/assess', {
+    const resp = await fetch(_councilUrl('/api/council/assess'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ topic: topic, context: {} })
     });
     if (!resp.ok) throw new Error('Council server returned ' + resp.status);
@@ -3521,7 +3533,7 @@ async function runCouncilAssessment(topic) {
 
 async function _updateCouncilProviderBadges() {
   try {
-    const r = await fetch('http://127.0.0.1:8766/api/council/providers',
+    const r = await fetch(_councilUrl('/api/council/providers'),
       { signal: AbortSignal.timeout(3000) });
     if (!r.ok) throw new Error('no server');
     const pdata = await r.json();
@@ -3566,7 +3578,7 @@ async function loadSignalFeed(fallbackSignals) {
     const qs = mode === 'traded' ? 'traded_only=1&exclude_noise=1&limit=40'
       : mode === 'all' ? 'exclude_noise=0&limit=50'
       : 'exclude_noise=1&limit=40';
-    const r = await fetch('/api/signals?' + qs);
+    const r = await fetch(_apiUrl('/api/signals?' + qs));
     if (r.ok) {
       const d = await r.json();
       signals = d.signals || [];
@@ -3620,7 +3632,7 @@ async function loadCouncil() {
   } else {
     let rendered = false;
     try {
-      const r2 = await fetch('http://127.0.0.1:8766/api/council/last', { signal: AbortSignal.timeout(3000) });
+      const r2 = await fetch(_councilUrl('/api/council/last'), { signal: AbortSignal.timeout(3000) });
       if (r2.ok) {
         const ld = await r2.json();
         if (ld && ld.transcript) { _renderV2Debate(flow, ld); rendered = true; }
@@ -3680,9 +3692,9 @@ async function loadLogs() {
     const level   = isError ? 'WARN' : 'INFO';
     return `
       <div class="log-line">
-        <span class="log-time">${a.time ? fmtISTFull(a.time) + ' IST' : '—'}</span>
+        <span class="log-time">${_escHtml(a.time ? fmtISTFull(a.time) + ' IST' : '—')}</span>
         <span class="log-level ${level}">${level}</span>
-        <span class="log-msg">[${a.actor || '?'}] ${a.event || '—'} ${a.grade && a.grade !== '—' ? `| Grade: ${a.grade}` : ''} ${a.r_mult != null ? `| ${a.r_mult > 0 ? '+' : ''}${a.r_mult}R` : ''}</span>
+        <span class="log-msg">[${_escHtml(a.actor || '?')}] ${_escHtml(a.event || '—')} ${a.grade && a.grade !== '—' ? `| Grade: ${_escHtml(a.grade)}` : ''} ${a.r_mult != null ? `| ${a.r_mult > 0 ? '+' : ''}${_escHtml(a.r_mult)}R` : ''}</span>
       </div>
     `;
   }).join('') || '<div class="table-empty">No audit entries found</div>';
@@ -3703,11 +3715,11 @@ async function loadSystemHealth() {
 
   document.getElementById('health-nodes').innerHTML = `
     <div class="health-node">
-      <div class="health-node-title"><span class="status-dot ${node.status === 'active' ? 'live' : 'offline'}"></span> ${node.name || 'Node'}</div>
-      <div class="health-metric"><span class="health-metric-label">Status</span><span class="health-metric-value ${node.status === 'active' ? 'text-green' : 'text-red'}">${node.status || '—'}</span></div>
+      <div class="health-node-title"><span class="status-dot ${node.status === 'active' ? 'live' : 'offline'}"></span> ${_escHtml(node.name || 'Node')}</div>
+      <div class="health-metric"><span class="health-metric-label">Status</span><span class="health-metric-value ${node.status === 'active' ? 'text-green' : 'text-red'}">${_escHtml(node.status || '—')}</span></div>
       <div class="health-metric"><span class="health-metric-label">CPU</span><span class="health-metric-value mono">${node.cpu_pct?.toFixed(1) || '—'}%</span></div>
       <div class="health-metric"><span class="health-metric-label">RAM</span><span class="health-metric-value mono">${node.ram_pct?.toFixed(1) || '—'}%</span></div>
-      <div class="health-metric"><span class="health-metric-label">Heartbeat</span><span class="health-metric-value">${fmt.ago(data.heartbeat)}</span></div>
+      <div class="health-metric"><span class="health-metric-label">Heartbeat</span><span class="health-metric-value">${_escHtml(fmt.ago(data.heartbeat))}</span></div>
     </div>
     <div class="health-node">
       <div class="health-node-title"><i data-lucide="shield" width="14" height="14"></i> Safety Gates</div>
@@ -3720,9 +3732,9 @@ async function loadSystemHealth() {
 
   const sb = data.supabase || {};
   const sbStatus = sb.connected
-    ? `<span style="color:var(--green)">✅ Connected</span> <span class="text-muted">(${sb.host || 'Supabase'} · ${sb.pusher_running ? 'Sync Active' : 'Idle'})</span>`
+    ? `<span style="color:var(--green)">✅ Connected</span> <span class="text-muted">(${_escHtml(sb.host || 'Supabase')} · ${sb.pusher_running ? 'Sync Active' : 'Idle'})</span>`
     : (sb.configured
-        ? `<span style="color:var(--amber)">⚠️ Configured (${sb.error ? sb.error.slice(0, 40) : 'sync starting'})</span>`
+        ? `<span style="color:var(--amber)">⚠️ Configured (${sb.error ? _escHtml(sb.error.slice(0, 40)) : 'sync starting'})</span>`
         : `<span class="text-muted">◌ Not configured (set SUPABASE_URL &amp; keys in .env)</span>`);
 
   document.getElementById('health-data-sources').innerHTML = `
@@ -3738,7 +3750,7 @@ async function loadSystemHealth() {
 async function syncSupabaseNow(btn) {
   if (btn) { btn.disabled = true; btn.textContent = 'Syncing…'; }
   try {
-    const resp = await fetch('/api/supabase/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    const resp = await fetch(_apiUrl('/api/supabase/sync'), { method: 'POST', headers: _apiHeaders(), body: '{}' });
     const d = await _safeJson(resp);
     if (window._showToast) {
       window._showToast(d.ok ? `Synced to Supabase: trades=${d.counts?.trades||0}, backtests=${d.counts?.backtests||0}, prop=${d.counts?.prop_evals||0}` : ('Supabase sync failed: ' + (d.error || 'error')), d.ok ? 'success' : 'error', 5000);
@@ -3791,7 +3803,7 @@ function _applyTogglesToUI(t) {
 
 async function loadFeatureToggles() {
   try {
-    const r = await fetch('/api/features').then(x => x.json());
+    const r = await fetch(_apiUrl('/api/features')).then(x => x.json());
     if (r && r.ok) _applyTogglesToUI(r.toggles);
   } catch (e) { console.debug('[Toggles] load skip:', e); }
 }
@@ -3800,9 +3812,9 @@ async function saveFeatureToggle(key, value) {
   const st = document.getElementById('opt-toggles-status');
   if (st) { st.className = 'badge badge-amber'; st.textContent = 'Saving…'; }
   try {
-    const resp = await fetch('/api/features', {
+    const resp = await fetch(_apiUrl('/api/features'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ [key]: value })
     });
     const r = await resp.json();
@@ -3821,7 +3833,7 @@ async function loadScannerOpportunities(refresh = false) {
   const el = document.getElementById('optimizer-scanner-body');
   if (!el) return;
   try {
-    const r = await fetch('/api/scanner/opportunities' + (refresh ? '?refresh=1' : '')).then(x => x.json());
+    const r = await fetch(_apiUrl('/api/scanner/opportunities' + (refresh ? '?refresh=1' : ''))).then(x => x.json());
     const rows = (r.universal_opportunities && r.universal_opportunities.length) ? r.universal_opportunities : (r.daily_instruments || []);
     if (!rows.length) {
       el.innerHTML = `<div class="table-empty">${r.market_scan_enabled ? 'Scanning market universe… click Scan Now to refresh.' : 'Market Scan checkbox is off (enable checkbox or click Scan Now).'}</div>`;
@@ -3846,7 +3858,7 @@ async function loadNewsTraderStatus() {
   const el = document.getElementById('optimizer-news-body');
   if (!el) return;
   try {
-    const r = await fetch('/api/news/trader_status').then(x => x.json());
+    const r = await fetch(_apiUrl('/api/news/trader_status')).then(x => x.json());
     const badge = document.getElementById('opt-news-mode-badge');
     if (badge && r.mode) {
       const m = String(r.mode).toUpperCase();
@@ -3879,7 +3891,7 @@ async function loadOptimizer() {
     loadFeatureToggles();
     loadScannerOpportunities(false);
     loadNewsTraderStatus();
-    const raw = await (DS.getOptimizerProposal ? DS.getOptimizerProposal() : fetch('/api/optimizer/propose').then(r=>r.json()));
+    const raw = await (DS.getOptimizerProposal ? DS.getOptimizerProposal() : fetch(_apiUrl('/api/optimizer/propose')).then(r=>r.json()));
     const summary = raw?.summary || {};
 
     const setKpi = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v ?? '—'; };
@@ -4010,9 +4022,9 @@ async function approveOptimizerSuggestions() {
   const res = window._lastOptimizerResult;
   if (!res || !res.review) return;
   try {
-    const resp = await fetch('/api/optimizer/approve', {
+    const resp = await fetch(_apiUrl('/api/optimizer/approve'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({
         strategy_id: res.strategy_id,
         suggested_changes: res.review.suggested_changes || [],
@@ -4048,9 +4060,9 @@ async function runOptimizerAnalysis(strategyId) {
   if (_optPollTimer) { clearInterval(_optPollTimer); _optPollTimer = null; }
 
   try {
-    const resp = await fetch('/api/optimizer/run', {
+    const resp = await fetch(_apiUrl('/api/optimizer/run'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({
         strategy_id: checkedIds.length === 1 ? checkedIds[0] : '',
         strategy_ids: checkedIds,
@@ -4066,7 +4078,7 @@ async function runOptimizerAnalysis(strategyId) {
     _optPollTimer = setInterval(async () => {
       if (!_activeOptRunId) return;
       try {
-        const st = await fetch('/api/optimizer/status/' + encodeURIComponent(_activeOptRunId)).then(x => x.json());
+        const st = await fetch(_apiUrl('/api/optimizer/status/' + encodeURIComponent(_activeOptRunId))).then(x => x.json());
         if (!st || !st.ok) return;
         if (st.agents) {
           Object.entries(st.agents).forEach(([k, v]) => { _optAgentState[k] = v; });
@@ -4124,7 +4136,7 @@ function initChat() {
       <div class="chat-msg user">
         <div class="chat-msg-avatar user">U</div>
         <div>
-          <div class="chat-msg-bubble">${text}</div>
+          <div class="chat-msg-bubble">${_escHtml(text)}</div>
           <div class="chat-msg-meta">${fmtIST()} IST</div>
         </div>
       </div>
@@ -4150,14 +4162,14 @@ function initChat() {
         <div class="chat-msg">
           <div class="chat-msg-avatar ai">J</div>
           <div>
-            <div class="chat-msg-bubble">${result.reply}</div>
-            <div class="chat-msg-meta">Jarvis · ${result.model || 'mock'} · ${fmtIST()} IST</div>
+            <div class="chat-msg-bubble">${_escHtml(result.reply)}</div>
+            <div class="chat-msg-meta">Jarvis · ${_escHtml(result.model || 'mock')} · ${fmtIST()} IST</div>
           </div>
         </div>
       `;
     } catch(err) {
       document.getElementById(typingId)?.remove();
-      msgs.innerHTML += `<div class="chat-msg"><div class="chat-msg-avatar ai">J</div><div><div class="chat-msg-bubble text-red">Error: ${err.message}</div></div></div>`;
+      msgs.innerHTML += `<div class="chat-msg"><div class="chat-msg-avatar ai">J</div><div><div class="chat-msg-bubble text-red">Error: ${_escHtml(err.message)}</div></div></div>`;
     }
     msgs.scrollTop = msgs.scrollHeight;
     lucide.createIcons();
@@ -4467,34 +4479,6 @@ document.getElementById('add-account-btn')?.addEventListener('click', () => {
   openAccountWizard();
 });
 
-// ── Populate account selector from API ─────────────────────
-async function populateAccountSelector() {
-  try {
-    // Use list_simple endpoint for minimal safe account info
-    const resp = await fetch('/api/accounts/list_simple');
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
-    const data = await resp.json();
-    const accounts = data.accounts || [];
-    const sel = document.getElementById('account-select');
-    if (!sel) return;
-    // Remove all options except first (ALL Accounts)
-    while (sel.options.length > 1) sel.remove(1);
-    for (const a of accounts) {
-      if (a.id && a.id !== 'ALL') {
-        const opt = document.createElement('option');
-        opt.value = a.id;
-        opt.textContent = (a.name || a.id) + (a.connected ? ' ●' : ' ○');
-        sel.appendChild(opt);
-      }
-    }
-  } catch(e) {
-    // Keep ALL only — silently ignore if API unavailable
-    console.warn('[AccountSelector] Could not populate from API:', e.message);
-  }
-}
-// Run after a short delay to allow DS to initialise
-setTimeout(populateAccountSelector, 1500);
-
 </script>
 
 <!-- ═══════════════════════════════════════════════════════════════════
@@ -4556,13 +4540,13 @@ function showStrategyDetail(sid, name) {
       const d = strategies.find(function(s) { return String(s.id) === String(sid); }) || null;
       if (!d) {
         document.getElementById('sd-body').innerHTML =
-          '<div style="color:var(--text-muted);font-size:13px">Strategy not found (id: ' + sid + ')</div>';
+          '<div style="color:var(--text-muted);font-size:13px">Strategy not found (id: ' + _escHtml(sid) + ')</div>';
         return;
       }
       renderStrategyDetail(d);
     } catch(e) {
       document.getElementById('sd-body').innerHTML =
-        '<div style="color:var(--danger);font-size:13px">Could not load strategy data: ' + e.message + '</div>';
+        '<div style="color:var(--danger);font-size:13px">Could not load strategy data: ' + _escHtml(e.message) + '</div>';
     }
   })();
 }
@@ -4584,16 +4568,16 @@ function renderStrategyDetail(s) {
     </div>`;
   }
 
-  const pnl = s.overall_pnl || 0;
+  const pnl = s.overall_pnl_usd ?? s.overall_pnl ?? 0;
   const pnlColor = pnl >= 0 ? 'var(--success)' : 'var(--danger)';
 
   document.getElementById('sd-title').textContent = s.name || s.id;
   document.getElementById('sd-sub').innerHTML =
     `<span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}" style="margin-right:6px">${s.live_ready ? '✓ Live Ready' : '◌ Backtest Only'}</span>` +
-    `<span style="color:var(--text-muted)">${(s.instruments||[]).slice(0,3).join(', ')} · ${s.timeframe || ''}</span>`;
+    `<span style="color:var(--text-muted)">${_escHtml((s.instruments||[]).slice(0,3).join(', '))} · ${_escHtml(s.timeframe || '')}</span>`;
 
   document.getElementById('sd-body').innerHTML = `
-    ${s.description ? `<div style="font-size:12px;color:var(--text-muted);line-height:1.5;margin-bottom:var(--space-4);padding:10px;background:var(--surface-2);border-radius:var(--radius)">${s.description}</div>` : ''}
+    ${s.description ? `<div style="font-size:12px;color:var(--text-muted);line-height:1.5;margin-bottom:var(--space-4);padding:10px;background:var(--surface-2);border-radius:var(--radius)">${_escHtml(s.description)}</div>` : ''}
     <div style="margin-bottom:var(--space-4)">
       <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Backtest Performance</div>
       ${row('Win Rate',        bt.win_rate != null ? bt.win_rate + '%' : null)}
@@ -4629,9 +4613,9 @@ function renderStrategyDetail(s) {
     <div style="margin-bottom:var(--space-4)">
       <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Live Performance</div>
       ${row('Live Trades', s.trades_db != null ? s.trades_db : 0)}
-      ${row('Today P&L',   fmt.currency(s.today_pnl || 0), (s.today_pnl||0) >= 0 ? 'var(--success)' : 'var(--danger)')}
+      ${row('Today P&L',   fmt.currency(s.today_pnl_usd ?? s.today_pnl ?? 0), (s.today_pnl_usd ?? s.today_pnl ?? 0) >= 0 ? 'var(--success)' : 'var(--danger)')}
       ${row('Overall P&L', fmt.currency(pnl), pnlColor)}
-      ${row('Eligibility', s.eligible || null)}
+      ${row('Eligibility', s.eligible ? _escHtml(s.eligible) : null)}
     </div>
     <div style="margin-bottom:var(--space-4)">
       <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Edit Strategy Rules &amp; Allocation</div>
@@ -4693,9 +4677,9 @@ async function saveStrategyEdits(sid) {
   const market = (document.getElementById('sd-edit-market')?.value || '').trim();
   const inst = (document.getElementById('sd-edit-inst')?.value || '').trim();
   try {
-    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid), {
+    const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid)), {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({
         risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
         max_positions: maxpos,
@@ -4717,9 +4701,9 @@ async function saveStrategyEdits(sid) {
 
 async function toggleStrategyLiveReady(sid, makeLive) {
   try {
-    const resp = await fetch('/api/strategies/' + encodeURIComponent(sid) + '/promote_live', {
+    const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid) + '/promote_live'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ live_ready: makeLive }),
     });
     const d = await _safeJson(resp);
@@ -4733,9 +4717,9 @@ async function toggleStrategyLiveReady(sid, makeLive) {
 
 async function toggleAccountStrategyFromDetail(accId, sid, makeEnabled, checkboxEl) {
   try {
-    const resp = await fetch('/api/accounts/' + encodeURIComponent(accId) + '/strategies', {
+    const resp = await fetch(_apiUrl('/api/accounts/' + encodeURIComponent(accId) + '/strategies'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({ strategy_id: sid, enabled: !!makeEnabled }),
     });
     const d = await _safeJson(resp);
@@ -4768,11 +4752,10 @@ window.addEventListener('accountChanged', function(e) {
   // Re-load the currently visible page
   const pages = {
     'overview':     typeof loadOverview    === 'function' ? loadOverview    : null,
-    'portfolio':    typeof loadPortfolio   === 'function' ? loadPortfolio   : null,
     'positions':    typeof loadPositions   === 'function' ? loadPositions   : null,
+    'orders':       typeof loadOrders      === 'function' ? loadOrders      : null,
     'accounts':     typeof loadAccounts    === 'function' ? loadAccounts    : null,
     'risk':         typeof window.riskPage !== 'undefined' ? () => window.riskPage.refresh() : null,
-    'execution':    typeof loadExecution   === 'function' ? loadExecution   : null,
     'analytics':    typeof loadAnalytics   === 'function' ? loadAnalytics   : null,
   };
 
@@ -4789,8 +4772,8 @@ window.addEventListener('accountChanged', function(e) {
     } else {
       accBanner.style.display = 'flex';
       accBanner.innerHTML = `<i data-lucide="user" width="13" height="13"></i>
-        Viewing: <strong style="margin-left:4px">${acct.name || acct.id}</strong>
-        <span style="margin-left:4px;color:var(--text-muted)">(${acct.type || ''})</span>
+        Viewing: <strong style="margin-left:4px">${_escHtml(acct.name || acct.id)}</strong>
+        <span style="margin-left:4px;color:var(--text-muted)">(${_escHtml(acct.type || '')})</span>
         <button onclick="document.getElementById('account-selector').value='ALL';window.accountSelector._onChange('ALL')"
           style="margin-left:8px;font-size:11px;background:none;border:none;color:var(--accent-secondary);cursor:pointer">
           ← All Accounts
@@ -5330,9 +5313,9 @@ async function runAiStrategyConverter() {
   _scStatus('info', 'Converting via AI Router and running AST + Causality + Live Parity checks…');
 
   try {
-    const resp = await fetch('/api/strategies/generate_code', {
+    const resp = await fetch(_apiUrl('/api/strategies/generate_code'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({
         name,
         source,
@@ -5411,9 +5394,9 @@ async function submitStrategyCreator() {
   _scStatus('info', 'Running AST safety gate on your code…');
 
   try {
-    const resp = await fetch('/api/strategies/upload_code', {
+    const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _apiHeaders(),
       body: JSON.stringify({
         name: name || 'Unnamed Strategy',
         code, market,
@@ -5484,10 +5467,11 @@ let _awPropFirms = [];
 async function _loadPropFirms() {
   if (_awPropFirms.length) return;
   try {
-    const r = await fetch('/api/prop_firms');
-    if (r.ok) {
-      const d = await r.json();
-      _awPropFirms = d.firms || [];
+    const d = (window.DS && typeof DS.getPropFirms === 'function')
+      ? await DS.getPropFirms()
+      : await fetch(_apiUrl('/api/prop_firms')).then(r => r.ok ? r.json() : null);
+    if (d && Array.isArray(d.firms)) {
+      _awPropFirms = d.firms;
       const sel = document.getElementById('aw-prop-firm');
       if (sel) {
         sel.innerHTML = _awPropFirms.map(f =>
@@ -5624,7 +5608,10 @@ async function submitAccountWizard() {
       const sz = document.getElementById('aw-account-size')?.value;
       if (sz) payload.account_size = Number(sz);
     }
-    if (termPath) payload.mt5_terminal_path = termPath;
+    if (termPath) {
+      payload.path = termPath;
+      payload.mt5_terminal_path = termPath;
+    }
   } else {
     const profile   = (document.getElementById('aw-other-profile')?.value || '').trim();
     const mode      = document.getElementById('aw-other-mode')?.value || 'live';
@@ -5647,9 +5634,15 @@ async function submitAccountWizard() {
   _awStatus('info', 'Connecting & verifying credentials...');
   if (btn) btn.disabled = true;
   try {
-    const resp = await fetch('/api/accounts/add', {
+    const apiUrl = (typeof window !== 'undefined' && typeof window.apiUrl === 'function')
+      ? window.apiUrl('/api/accounts/add')
+      : (((typeof window !== 'undefined' && window.CRAVE_API_BASE) || '').replace(/\/$/, '') + '/api/accounts/add');
+    const headers = (typeof window !== 'undefined' && typeof window.apiHeaders === 'function')
+      ? window.apiHeaders()
+      : Object.assign({ 'Content-Type': 'application/json' }, (typeof window !== 'undefined' && window.CRAVE_API_TOKEN) ? { 'X-CRAVE-Token': window.CRAVE_API_TOKEN } : {});
+    const resp = await fetch(apiUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload)
     });
     const d = await resp.json();

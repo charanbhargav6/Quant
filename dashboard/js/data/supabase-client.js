@@ -80,7 +80,10 @@ const SupabaseClient = (() => {
     // 1. Fetch config from server (anon key only — never hardcoded)
     let cfg;
     try {
-      const res = await fetch('/api/supabase/config');
+      const base = (typeof window !== 'undefined' && typeof window.apiBase === 'function')
+        ? window.apiBase()
+        : ((typeof window !== 'undefined' && window.CRAVE_API_BASE) ? window.CRAVE_API_BASE.replace(/\/$/, '') : '');
+      const res = await fetch(`${base}/api/supabase/config`);
       cfg = await res.json();
     } catch (e) {
       console.warn('[SupabaseClient] Could not reach /api/supabase/config:', e.message);

@@ -9,7 +9,7 @@
   const fmt  = (v, dec) => { dec = dec != null ? dec : 2; return v != null ? Number(v).toLocaleString("en-IN", {minimumFractionDigits:dec,maximumFractionDigits:dec}) : null; };
   const fmtV = (v) => v != null ? Number(v).toLocaleString("en-IN") : null;
   const tsIST = (iso) => { if (!iso) return "--"; return new Date(iso).toLocaleTimeString("en-IN",{hour:"2-digit",minute:"2-digit",second:"2-digit",timeZone:"Asia/Kolkata"}) + " IST"; };
-  const esc  = (s) => String(s != null ? s : "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const esc  = (s) => (typeof window !== "undefined" && window.escHtml) ? window.escHtml(s) : String(s != null ? s : "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]));
   const chgClass = (v) => v == null ? "neu" : v > 0 ? "pos" : v < 0 ? "neg" : "neu";
   const chgSign  = (v) => v == null ? "--" : (v > 0 ? "+" : "") + (fmt(v) != null ? fmt(v) : "--");
 
@@ -140,7 +140,8 @@
     var updated = document.getElementById("india-last-updated");
     if (btn) btn.disabled = true;
     try {
-      var res  = await fetch("/api/india");
+      var url  = (typeof window !== "undefined" && typeof window.apiUrl === "function") ? window.apiUrl("/api/india") : "/api/india";
+      var res  = await fetch(url);
       if (!res.ok) throw new Error("HTTP " + res.status);
       var data = await res.json();
       renderMarketStatus(data.market, data.zerodha);
