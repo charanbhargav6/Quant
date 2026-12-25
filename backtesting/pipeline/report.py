@@ -100,9 +100,30 @@ def _compute_capital_suitability(
     if csize and sl_dists and entries:
         p75_sl = float(np.percentile(sl_dists, 75))
         med_ep = float(np.median(entries))
-        # Estimate quote->USD factor (for USD-base FX pairs like USDJPY, 1 unit quote ~ 1/price)
-        sym = str((trades[0] or {}).get("sym") or "").upper().replace("/", "")
-        q_rate = (1.0 / med_ep) if (len(sym) >= 6 and sym.startswith("USD") and not sym.startswith("USDT") and med_ep > 0) else 1.0
+        # Estimate quote->USD factor (USD-base FX: 1/px; non-USD FX crosses like EURJPY: approx USD(base)/px)
+        sym = str((trades[0] or {}).get("sym") or "").upper().replace("/", "").replace("=X", "").strip()
+        _fx_usd = {
+            "USD": 1.0, "EUR": 1.08, "GBP": 1.27, "CHF": 1.13,
+            "CAD": 0.72, "AUD": 0.65, "NZD": 0.60, "JPY": 1.0 / 150.0,
+            "SGD": 0.74, "HKD": 1.0 / 7.8, "CNH": 1.0 / 7.2,
+            "SEK": 0.095, "NOK": 0.093,
+        }
+        q_explicit = next(
+            (float(t["quote_ccy_rate"]) for t in trades if t.get("quote_ccy_rate") and float(t["quote_ccy_rate"]) > 0),
+            None,
+        )
+        if q_explicit is not None:
+            q_rate = q_explicit
+        elif len(sym) == 6 and sym.isalpha() and med_ep > 0 and (sym[:3] in _fx_usd or sym[3:] in _fx_usd):
+            base_ccy, quote_ccy = sym[:3], sym[3:]
+            if quote_ccy == "USD":
+                q_rate = 1.0
+            elif base_ccy == "USD":
+                q_rate = 1.0 / med_ep
+            else:
+                q_rate = _fx_usd.get(base_ccy, 1.0) / med_ep
+        else:
+            q_rate = 1.0
         min_lot_risk_usd = 0.01 * p75_sl * csize * q_rate
         min_cap = max(250.0, round(min_lot_risk_usd / max(1e-4, risk), -2))
         # Recommended capital supports >= 0.05 lot granularity and comfortable DD headroom
@@ -428,6 +449,8 @@ def render_workbench_payload(report: dict) -> dict:
             "center": {hm.get("param1", "p1"): (hm.get("baseline") or {}).get("p1"),
                        hm.get("param2", "p2"): (hm.get("baseline") or {}).get("p2")},
             "axes": [hm.get("param1", "p1"), hm.get("param2", "p2")],
+            "row_labels": hm.get("labels1") or [],
+            "col_labels": hm.get("labels2") or [],
             "factors": [-0.2, -0.1, 0.0, 0.1, 0.2][:len(raw_grid)],
             "base_return": base_r * risk,
             "returns": [[(v * risk if v is not None else None) for v in row] for row in raw_grid],
@@ -487,6 +510,7 @@ def render_workbench_payload(report: dict) -> dict:
         ),
         "sizing": sz_out,
         "deflated_sharpe": mt.get("dsr"),
+        "pbo": mt.get("pbo"),
         "scorecard": sc if sc.get("components") else None,
     }
 
@@ -613,7 +637,7 @@ Live Parity: <b>{e(meta['live_parity'])}</b> | Generated: {e(report['generated_a
 <tr><td>In-Sample ({e(io.get('is_pct', 70))}%)</td><td>{e(im.get('trades'))}</td><td>{e(im.get('expectancy_r'))}</td><td>{e(im.get('profit_factor'))}</td><td>{e(im.get('win_rate'))}%</td><td>{e(im.get('return_pct'))}%</td><td>{e(im.get('max_dd_pct'))}%</td></tr>
 <tr><td>Out-of-Sample</td><td>{e(om.get('trades'))}</td><td>{e(om.get('expectancy_r'))}</td><td>{e(om.get('profit_factor'))}</td><td>{e(om.get('win_rate'))}%</td><td>{e(om.get('return_pct'))}%</td><td>{e(om.get('max_dd_pct'))}%</td></tr>
 </tbody></table>
-<p class="meta">WFE (OOS/IS): <b>{e(io.get('wfe'))}</b> | Holdout Status: <b>{e(ho.get('status') or '–')}</b> | Holdout Audit: {e(ho_audit)}</p>
+<p class="meta">WFE (OOS/IS): <b>{e(wfom.get('wfe') if wfom.get('wfe') is not None else io.get('wfe'))}</b> | Holdout Status: <b>{e(ho.get('status') or '–')}</b> | Holdout Audit: {e(ho_audit)}</p>
 
 <h2>5. Monte Carlo, WFO &amp; Multiple-Testing Audit</h2>
 <div class="grid">
