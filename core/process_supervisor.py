@@ -77,6 +77,7 @@ class ProcessSupervisor:
     def __init__(self, db):
         self.db = db
         self._processes: dict[int, AccountProcess] = {}   # account_id -> AccountProcess
+        self._restart_timers: dict[int, threading.Timer] = {}
         self._lock = threading.Lock()
         self._health_thread = None
         self._stop_event = threading.Event()
@@ -145,12 +146,17 @@ class ProcessSupervisor:
                 ("starting", port, account_id),
             )
 
+            stderr_file = None
             try:
+                log_dir = ENGINE_ROOT / "Logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                stderr_path = log_dir / f"supervisor_{profile}.log"
+                stderr_file = open(stderr_path, "a", encoding="utf-8")
                 popen = subprocess.Popen(
                     [sys.executable, str(QUANT_SERVER), "--profile", profile],
                     cwd=str(ENGINE_ROOT),
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=stderr_file,
                     start_new_session=True,   # own process group -> clean SIGTERM later
                 )
             except Exception as e:
@@ -159,6 +165,12 @@ class ProcessSupervisor:
                     ("crashed", str(e), account_id),
                 )
                 return {"ok": False, "reason": f"Failed to spawn process: {e}", "port": None}
+            finally:
+                if stderr_file is not None:
+                    try:
+                        stderr_file.close()
+                    except Exception:
+                        pass
 
             proc = AccountProcess(account_id, profile, port, popen)
             self._processes[account_id] = proc
@@ -211,6 +223,9 @@ class ProcessSupervisor:
 
     def stop(self, account_id: int, reason: str = "manual") -> dict:
         with self._lock:
+            timer = self._restart_timers.pop(account_id, None)
+            if timer is not None:
+                timer.cancel()
             proc = self._processes.get(account_id)
 
         if not proc:
@@ -260,6 +275,10 @@ class ProcessSupervisor:
 
     def stop_health_checks(self):
         self._stop_event.set()
+        with self._lock:
+            for timer in self._restart_timers.values():
+                timer.cancel()
+            self._restart_timers.clear()
 
     def _health_loop(self):
         while not self._stop_event.is_set():
@@ -324,10 +343,17 @@ class ProcessSupervisor:
         )
         with self._lock:
             self._processes.pop(account_id, None)
-
-        threading.Timer(backoff, self._restart, args=(account_id,)).start()
+            old_timer = self._restart_timers.pop(account_id, None)
+            if old_timer is not None:
+                old_timer.cancel()
+            t = threading.Timer(backoff, self._restart, args=(account_id,))
+            t.daemon = True
+            self._restart_timers[account_id] = t
+            t.start()
 
     def _restart(self, account_id: int):
+        with self._lock:
+            self._restart_timers.pop(account_id, None)
         acc = self.db.get_account(account_id)
         if not acc or acc.get("process_status") == "stopped":
             return   # was intentionally stopped while waiting on backoff

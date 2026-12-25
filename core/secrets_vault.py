@@ -22,18 +22,11 @@ logger = logging.getLogger("crave.secrets_vault")
 
 _KEY_ENV_VAR = "ACCOUNT_ENCRYPTION_KEY"
 _fernet = None
+_fernet_key = None
 
 
 def _get_fernet():
-    global _fernet
-    if _fernet is not None:
-        return _fernet
-    try:
-        from cryptography.fernet import Fernet
-    except ImportError:
-        raise RuntimeError(
-            "cryptography package not installed. Run: pip install cryptography"
-        )
+    global _fernet, _fernet_key
     key = os.environ.get(_KEY_ENV_VAR)
     if not key:
         raise RuntimeError(
@@ -42,7 +35,16 @@ def _get_fernet():
             "print(Fernet.generate_key().decode())\"` and put it in your "
             "environment — never commit it to the repo."
         )
+    if _fernet is not None and _fernet_key == key:
+        return _fernet
+    try:
+        from cryptography.fernet import Fernet
+    except ImportError:
+        raise RuntimeError(
+            "cryptography package not installed. Run: pip install cryptography"
+        )
     _fernet = Fernet(key.encode())
+    _fernet_key = key
     return _fernet
 
 

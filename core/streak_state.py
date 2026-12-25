@@ -90,6 +90,7 @@ class StreakStateTracker:
             # Manual overrides
             "manually_paused":          False,
             "pause_reason":             "",
+            "_daily_stop_fired":        False,
             # News blackout window
             "news_blackout_until":      None,
             "news_blackout_event":      "",
@@ -158,6 +159,7 @@ class StreakStateTracker:
             self._state["daily_start_equity"] = None
             self._state["daily_date_set"]   = current_session
             self._state["half_size_day"]    = False
+            self._state["_daily_stop_fired"] = False
 
             # Check if circuit breaker has expired
             if self._state["circuit_breaker_active"]:

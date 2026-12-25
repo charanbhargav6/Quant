@@ -98,7 +98,7 @@ class JarvisManager:
 
     def _analyze_and_manage(self, pos: dict, broker):
         symbol = pos.get("symbol")
-        ticket = pos.get("ticket")
+        ticket = pos.get("mt5_ticket") or pos.get("ticket")
         if not ticket:
             return
             
@@ -179,10 +179,13 @@ class JarvisManager:
 
     def _execute_llm_decision(self, reply: str, pos: dict, broker):
         from quant_server import push_council
-        from core.position_tracker import positions
+        from core.position_tracker import positions, PositionTracker
         import traceback
         
-        ticket = pos["ticket"]
+        ticket = pos.get("mt5_ticket") or pos.get("ticket")
+        if not ticket:
+            logger.warning(f"[JarvisManager] Missing ticket for {pos.get('symbol')}")
+            return
         symbol = pos["symbol"]
         trade_id = pos.get("trade_id", str(ticket))
         
@@ -214,8 +217,9 @@ class JarvisManager:
                 # Close via MT5 and immediately update local state
                 entry = float(pos.get("entry_price") or 0.0)
                 curr_px = float(pos.get("current_price") or entry)
-                orig_sl = float(pos.get("original_sl") or pos.get("current_sl") or entry)
-                sl_dist = abs(entry - orig_sl) if abs(entry - orig_sl) > 0 else max(entry * 0.001, 1e-6)
+                sl_dist = PositionTracker.risk_distance(pos)
+                if sl_dist <= 0:
+                    sl_dist = max(entry * 0.001, 1e-6)
                 r_mult = ((curr_px - entry) / sl_dist) if pos.get("direction") in ("buy", "long") else ((entry - curr_px) / sl_dist)
                 result = broker.close_position(ticket=ticket)
                 if result:
@@ -255,11 +259,19 @@ class JarvisManager:
                     pct = float(pct_str)
                     if pct > 1:
                         pct = pct / 100.0 # handle 50 instead of 0.5
-                    
-                    close_volume = max(0.01, round(pos.get("volume", 0.01) * pct, 2))
+
+                    lot_val = float(pos.get("lot_size") or pos.get("volume") or 0.01)
+                    close_volume = max(0.01, round(lot_val * pct, 2))
                     result = broker.close_position(ticket=ticket, volume=close_volume)
                     if result:
-                        positions.partial_close(trade_id, pct, "Jarvis Partial Booking")
+                        entry = float(pos.get("entry_price") or 0.0)
+                        curr_px = float(pos.get("current_price") or entry)
+                        sl_dist = PositionTracker.risk_distance(pos)
+                        if sl_dist > 0:
+                            r_mult = ((curr_px - entry) / sl_dist) if pos.get("direction") in ("buy", "long") else ((entry - curr_px) / sl_dist)
+                        else:
+                            r_mult = 0.0
+                        positions.partial_close(trade_id, pct * 100.0, curr_px, r_level=round(r_mult, 2))
                         push_council("Jarvis AI", f"[{symbol}] 💰 PARTIAL CLOSE ({pct*100}%). {reason}")
                     else:
                         logger.error(f"[JarvisManager] Failed partial close on {symbol}.")

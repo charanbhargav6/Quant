@@ -86,9 +86,14 @@ class BSCalculator:
 
         if T <= 0:
             # At expiry
-            intrinsic = max(0, S - K) if option_type == "CE" else max(0, K - S)
+            is_call = option_type.upper() in ("CE", "CALL", "C")
+            intrinsic = max(0.0, S - K) if is_call else max(0.0, K - S)
+            if is_call:
+                delta = 1.0 if S > K else 0.0
+            else:
+                delta = -1.0 if S < K else 0.0
             return {
-                "delta": 1.0 if intrinsic > 0 else 0.0,
+                "delta": delta,
                 "gamma": 0.0, "theta": 0.0,
                 "vega": 0.0,  "price": intrinsic,
             }
@@ -111,9 +116,13 @@ class BSCalculator:
 
         gamma = pdf1 / (S * iv * math.sqrt(T))
         vega  = S * pdf1 * math.sqrt(T) / 100   # per 1% IV change
-        theta = (-(S * pdf1 * iv) / (2 * math.sqrt(T))
-                 - r * K * math.exp(-r * T) * (nd2 if option_type.upper() in ("CE","CALL") else nd2n)
-                 ) / 365   # per day
+        is_call = option_type.upper() in ("CE", "CALL", "C")
+        if is_call:
+            theta = (-(S * pdf1 * iv) / (2 * math.sqrt(T))
+                     - r * K * math.exp(-r * T) * nd2) / 365
+        else:
+            theta = (-(S * pdf1 * iv) / (2 * math.sqrt(T))
+                     + r * K * math.exp(-r * T) * nd2n) / 365
 
         return {
             "delta": round(delta, 4),
