@@ -193,7 +193,6 @@ def test_debate_engine_quick_market_assessment_no_unbound_emit(monkeypatch):
     monkeypatch.setattr(de, "_enrich_topic_context", lambda topic, ctx: {"signal": {"symbol": topic, "direction": "buy"}, "market": {}})
     monkeypatch.setattr(de, "_run_round1", lambda ctx: {"QuantAnalyst": {"stance": "bullish", "provider": "mock"}})
     monkeypatch.setattr(de, "_run_round2", lambda r1, ctx: {})
-    monkeypatch.setattr(de, "_run_round3", lambda r1, r2, ctx: {})
     monkeypatch.setattr(de._director, "synthesise", lambda tr, ctx: {
         "recommendation": "PROCEED", "confidence": 75, "reasoning": "ok", "provider": "mock",
     })
@@ -294,7 +293,7 @@ def test_admin_endpoints_fail_closed_without_valid_token(monkeypatch):
 
 def test_zerodha_complete_rejects_path_traversal_profile(monkeypatch, tmp_path):
     import quant_server
-    import core.account_endpoints_patch as aep
+    import core.account_endpoints as aep
     from core.database_manager import DatabaseManager
 
     wrote_profiles = []
@@ -320,7 +319,7 @@ def test_zerodha_complete_rejects_path_traversal_profile(monkeypatch, tmp_path):
 
 def test_zerodha_redirect_escapes_xss_and_isolates_pending_sessions(monkeypatch):
     import quant_server
-    import core.account_endpoints_patch as aep
+    import core.account_endpoints as aep
 
     monkeypatch.setattr(aep, "_pending_zerodha", {"api_key": "k", "api_secret": "s", "profile": "p1"})
     client = quant_server.app.test_client()
@@ -332,7 +331,7 @@ def test_zerodha_redirect_escapes_xss_and_isolates_pending_sessions(monkeypatch)
 
 def test_zerodha_pending_session_supports_concurrent_oauth_flows(monkeypatch):
     import quant_server
-    import core.account_endpoints_patch as aep
+    import core.account_endpoints as aep
 
     monkeypatch.setattr(
         aep,

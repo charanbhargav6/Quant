@@ -133,7 +133,7 @@ console.log(JSON.stringify({ mode: ctx.DS._mode, provider: ctx.DS._provider && c
 
 
 def test_3_7_account_wizard_mt5_terminal_path_and_prop_demo_payload_contract(tmp_path, monkeypatch):
-    import core.account_endpoints_patch as aep
+    import core.account_endpoints as aep
     import core.process_supervisor as ps_mod
     from core.database_manager import DatabaseManager
     qs = _import_quant_server()

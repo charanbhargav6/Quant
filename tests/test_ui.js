@@ -10,7 +10,7 @@ const puppeteer = require('puppeteer');
   await page.goto('http://127.0.0.1:8765');
   await new Promise(r => setTimeout(r, 1000));
   await page.evaluate(() => {
-    document.querySelector('[data-tab="accounts"]').click();
+    document.querySelector('[data-page="accounts"]').click();
   });
   await new Promise(r => setTimeout(r, 2000));
   await browser.close();

@@ -61,7 +61,7 @@ def test_phase2_and_3_quant_strategies_causality_and_live_parity(tmp_path, monke
     custom_dir = ROOT / "backtesting" / "strategies_custom"
     bt_list = {x["id"]: x for x in list_backtestable()}
     reg_list = {x["id"]: x for x in strategy_registry.list_strategies()}
-    for key in ("vol_breakout_squeeze", "cross_asset_pairs", "fx_trend_vol_target"):
+    for key in ("custom_4c5a65eb", "custom_98f3d539"):
         py_f = custom_dir / f"{key}.py"
         assert py_f.exists(), f"Missing unified custom file: {py_f}"
         vr = validate_strategy_code(py_f.read_text(encoding="utf-8"))
@@ -73,28 +73,29 @@ def test_phase2_and_3_quant_strategies_causality_and_live_parity(tmp_path, monke
 
     df15 = _make_ohlcv(500, freq="15min", base=1.10, seed=101)
     df1h = _make_ohlcv(400, freq="1h", base=2600.0, seed=202)
-    df1h_aux = _make_ohlcv(400, freq="1h", base=31.0, seed=303)
+    df1h_bt = _make_ohlcv(420, freq="1h", base=2600.0, seed=203)
+    df1h_aux = _make_ohlcv(420, freq="1h", base=1.10, seed=303)
 
-    # 1) VolBreakoutSqueezeStrategy (resolved via unified registry id AND custom: ref)
-    s_vb, _ = resolve("vol_breakout_squeeze", "EURUSD=X")
-    cz_vb = causality_check(s_vb, df15, n_samples=8, bar_minutes=15)
+    # 1) VolBreakoutSqueezeV2Strategy (custom_4c5a65eb)
+    s_vb, _ = resolve("custom:custom_4c5a65eb", "XAUUSD=X")
+    cz_vb = causality_check(s_vb, df1h, n_samples=8, bar_minutes=60)
     assert cz_vb["ok"] is True
-    res_vb = BacktestContext(df15, "EURUSD=X", s_vb, contract_size=100_000.0, bar_minutes=15).run()
+    res_vb = BacktestContext(df1h_bt, "XAUUSD=X", s_vb, contract_size=100.0, bar_minutes=60).run()
     assert res_vb["live_parity"] is True
 
-    # 2) FxTrendVolTargetStrategy
-    s_ft, _ = resolve("fx_trend_vol_target", "EURUSD=X")
-    cz_ft = causality_check(s_ft, df1h, n_samples=8, bar_minutes=60)
-    assert cz_ft["ok"] is True
-    res_ft = BacktestContext(df1h, "EURUSD=X", s_ft, contract_size=100_000.0, bar_minutes=60).run()
-    assert res_ft["live_parity"] is True
+    # 2) Built-in LiquiditySweepStrategy (adapter:liquidity_sweep)
+    s_ls, _ = resolve("adapter:liquidity_sweep", "EURUSD=X")
+    cz_ls = causality_check(s_ls, df15, n_samples=8, bar_minutes=15)
+    assert cz_ls["ok"] is True
+    res_ls = BacktestContext(df15, "EURUSD=X", s_ls, contract_size=100_000.0, bar_minutes=15).run()
+    assert res_ls["live_parity"] is True
 
-    # 3) CrossAssetPairsStrategy with live AUX_SYMBOLS=("XAGUSD=X",)
-    s_cp, _ = resolve("cross_asset_pairs", "XAUUSD=X")
-    aux = {"XAGUSD=X": df1h_aux}
-    cz_cp = causality_check(s_cp, df1h, n_samples=8, bar_minutes=60, aux_data=aux)
+    # 3) GoldEurDivergenceStrategy (custom_98f3d539) with live AUX_SYMBOLS=("EURUSD=X",)
+    s_cp, _ = resolve("custom:custom_98f3d539", "XAUUSD=X")
+    aux = {"EURUSD=X": df1h_aux}
+    cz_cp = causality_check(s_cp, df1h_bt, n_samples=8, bar_minutes=60, aux_data=aux)
     assert cz_cp["ok"] is True
-    res_cp = BacktestContext(df1h, "XAUUSD=X", s_cp, contract_size=100.0, bar_minutes=60, aux_data=aux).run()
+    res_cp = BacktestContext(_make_ohlcv(425, freq="1h", base=2600.0, seed=204), "XAUUSD=X", s_cp, contract_size=100.0, bar_minutes=60, aux_data=aux).run()
     assert res_cp["live_parity"] is True
     assert res_cp["unsupported_live_features"] == []
 

@@ -11,10 +11,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backtesting.pipeline.strategies import CANDIDATE_ADAPTERS, Signals, Strategy, causality_check, list_backtestable
+from backtesting.pipeline.strategies import CANDIDATE_ADAPTERS, Signals, Strategy, causality_check, list_backtestable, resolve
 from backtesting.pipeline.strategies_sweep import LiquiditySweepStrategy
 from core.risk_agent import RiskAgent
-from core.strategy_agent import StrategyAgent
 from core.trading_loop import TradingLoop
 
 
@@ -33,16 +32,19 @@ def _synthetic_5m(n: int = 420) -> pd.DataFrame:
     })
 
 
-def test_strategy_agent_structure_and_pivots_are_causal():
-    df = _synthetic_5m(160)
-    sa = StrategyAgent()
-    full_struct = sa._build_structure(df, pivot_lookback=5)
-    t_cut = 100
-    prefix_struct = sa._build_structure(df.iloc[:t_cut].reset_index(drop=True), pivot_lookback=5)
+def test_custom_strategies_and_pivots_are_causal():
+    df_1h = _synthetic_5m(360)
+    df_1h["time"] = pd.date_range("2025-05-01T00:00:00Z", periods=360, freq="1h", tz="UTC")
+    strat_custom, _ = resolve("custom:custom_4c5a65eb", "XAUUSD=X")
+    cz_custom = causality_check(strat_custom, df_1h, n_samples=6, bar_minutes=60)
+    assert cz_custom["ok"], f"Custom strategy causality mismatch: {cz_custom['details']}"
 
-    vis_full = sa._query_last_structure(full_struct, t_cut)
-    vis_pref = sa._query_last_structure(prefix_struct, t_cut)
-    assert vis_full == vis_pref
+    df_5m = _synthetic_5m(360)
+    strat_ls = LiquiditySweepStrategy()
+    t_cut = 240
+    sig_full = strat_ls.generate(df_5m)
+    sig_pref = strat_ls.generate(df_5m.iloc[:t_cut].reset_index(drop=True))
+    assert np.array_equal(sig_full.direction[:t_cut], sig_pref.direction)
 
 
 def test_liquidity_sweep_passes_causality_check_and_is_only_builtin_strategy():

@@ -30,12 +30,12 @@ def test_order_book_is_not_requested_for_non_binance_exchange():
 
 
 def test_account_add_rejects_unsafe_profile_and_unconfirmed_live(monkeypatch):
-    import core.account_endpoints_patch as patch
+    import core.account_endpoints as ae
     from flask import Flask
 
     app = Flask(__name__)
     db = MagicMock()
-    patch.register_account_routes(app, lambda: db, MagicMock())
+    ae.register_account_routes(app, lambda: db, MagicMock())
     client = app.test_client()
 
     unsafe = client.post("/api/accounts/add", json={
@@ -60,7 +60,7 @@ def test_account_add_rejects_unsafe_profile_and_unconfirmed_live(monkeypatch):
 
 
 def test_account_add_persists_only_after_verified_result(monkeypatch, tmp_path):
-    import core.account_endpoints_patch as patch
+    import core.account_endpoints as ae
     from flask import Flask
 
     app = Flask(__name__)
@@ -70,15 +70,15 @@ def test_account_add_persists_only_after_verified_result(monkeypatch, tmp_path):
     db.query_one.side_effect = [None, {"id": 7}]
     db.execute.return_value = None
 
-    monkeypatch.setattr(patch, "verify_and_connect", lambda *a, **k: {
+    monkeypatch.setattr(ae, "verify_and_connect", lambda *a, **k: {
         "ok": True, "balance": 3000.0, "equity": 2999.5,
         "currency": "USD", "server": "Demo-Server", "reason": None,
         "requires_oauth": False, "login_url": None,
     })
-    monkeypatch.setattr(patch, "_write_profile_env", lambda *a, **k: None)
-    monkeypatch.setattr(patch, "encrypt_secret", lambda value: "encrypted")
+    monkeypatch.setattr(ae, "_write_profile_env", lambda *a, **k: None)
+    monkeypatch.setattr(ae, "encrypt_secret", lambda value: "encrypted")
 
-    patch.register_account_routes(app, lambda: db, MagicMock())
+    ae.register_account_routes(app, lambda: db, MagicMock())
     result = app.test_client().post("/api/accounts/add", json={
         "type": "demo", "broker": "mt5", "profile": "safe_demo",
         "login": 123, "password": "pw", "server": "Demo-Server",
@@ -91,17 +91,17 @@ def test_account_add_persists_only_after_verified_result(monkeypatch, tmp_path):
 
 
 def test_account_add_does_not_persist_failed_verification(monkeypatch):
-    import core.account_endpoints_patch as patch
+    import core.account_endpoints as ae
     from flask import Flask
 
     app = Flask(__name__)
     db = MagicMock()
-    monkeypatch.setattr(patch, "verify_and_connect", lambda *a, **k: {
+    monkeypatch.setattr(ae, "verify_and_connect", lambda *a, **k: {
         "ok": False, "balance": None, "equity": None,
         "currency": None, "server": None, "reason": "bad credentials",
         "requires_oauth": False, "login_url": None,
     })
-    patch.register_account_routes(app, lambda: db, MagicMock())
+    ae.register_account_routes(app, lambda: db, MagicMock())
     result = app.test_client().post("/api/accounts/add", json={
         "type": "demo", "broker": "mt5", "profile": "bad_demo",
         "login": 123, "password": "pw", "server": "Demo-Server",
@@ -127,53 +127,59 @@ def test_runtime_verifier_handles_fresh_database(tmp_path, monkeypatch):
     assert snapshot["accounts"] == []
 
 
-def test_xm_helper_does_not_persist_failed_verification(monkeypatch):
-    import add_xm_account as helper
+def test_xm_onboarding_does_not_persist_failed_verification(monkeypatch):
+    import core.account_endpoints as ae
+    from flask import Flask
 
-    db_ctor = MagicMock()
-    monkeypatch.setattr(helper, "DatabaseManager", db_ctor)
-    monkeypatch.setattr(helper, "parse_args", lambda: SimpleNamespace(
-        login="108904459", server="XMGlobal-MT5 4", profile=None,
-        strategies='["all"]',
-    ))
-    monkeypatch.setattr(helper.getpass, "getpass", lambda prompt: "secret")
-    monkeypatch.setattr(helper, "verify_and_connect", lambda *args, **kwargs: {
-        "ok": False, "reason": "identity mismatch",
+    app = Flask(__name__)
+    db = MagicMock()
+    ae.register_account_routes(app, lambda: db, MagicMock())
+    monkeypatch.setattr(ae, "verify_and_connect", lambda *args, **kwargs: {
+        "ok": False, "balance": None, "equity": None, "currency": None,
+        "server": None, "requires_oauth": False, "login_url": None,
+        "reason": "identity mismatch",
     })
 
-    assert helper.main() == 1
-    db_ctor.assert_not_called()
+    resp = app.test_client().post("/api/accounts/add", json={
+        "type": "demo", "broker": "mt5", "profile": "xm_fail",
+        "login": "108904459", "password": "secret", "server": "XMGlobal-MT5 4",
+    })
+    body = resp.get_json()
+    assert body["status"] == "error" and "identity mismatch" in body["reason"]
+    db.add_account.assert_not_called()
 
 
-def test_xm_helper_persists_verified_balance_as_capital(monkeypatch):
-    import add_xm_account as helper
+def test_xm_onboarding_persists_verified_balance_as_capital(monkeypatch):
+    import core.account_endpoints as ae
+    from flask import Flask
 
+    app = Flask(__name__)
     db = MagicMock()
     db.query_one.side_effect = [None, {"id": 42}]
     db.add_account.return_value = True
-    db_ctor = MagicMock(return_value=db)
-    monkeypatch.setattr(helper, "DatabaseManager", db_ctor)
-    monkeypatch.setattr(helper, "parse_args", lambda: SimpleNamespace(
-        login="108904459", server="XMGlobal-MT5 4", profile="xm_verified",
-        strategies='["trend_pa_forex"]',
-    ))
-    monkeypatch.setattr(helper.getpass, "getpass", lambda prompt: "secret")
-    monkeypatch.setattr(helper, "verify_and_connect", lambda *args, **kwargs: {
-        "ok": True, "balance": 3127.45, "server": "XMGlobal-MT5 4",
-    })
-    monkeypatch.setattr(helper, "encrypt_secret", lambda value: "encrypted-secret")
+    ae.register_account_routes(app, lambda: db, MagicMock())
 
-    assert helper.main() == 0
+    monkeypatch.setattr(ae, "_write_profile_env", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ae, "verify_and_connect", lambda *args, **kwargs: {
+        "ok": True, "balance": 3127.45, "equity": 3127.45, "currency": "USD",
+        "server": "XMGlobal-MT5 4", "requires_oauth": False, "login_url": None, "reason": None,
+    })
+    monkeypatch.setattr(ae, "encrypt_secret", lambda value: "encrypted-secret")
+
+    resp = app.test_client().post("/api/accounts/add", json={
+        "type": "demo", "broker": "mt5", "profile": "xm_verified",
+        "login": "108904459", "password": "secret", "server": "XMGlobal-MT5 4",
+    })
+    body = resp.get_json()
+    assert body["status"] == "success"
+    assert body["account"]["balance"] == 3127.45
     db.add_account.assert_called_once()
-    kwargs = db.add_account.call_args.kwargs
-    assert kwargs["capital"] == 3127.45
-    assert kwargs["status"] == "verified"
-    assert kwargs["password"] == "encrypted-secret"
-    assert "balance" not in kwargs
+    assert db.add_account.call_args.args[4] == 3127.45
+    assert db.add_account.call_args.args[2] == "encrypted-secret"
     assert all("DELETE FROM accounts" not in str(call) for call in db.execute.call_args_list)
     db.execute.assert_called_once()
-    assert "broker='mt5'" in db.execute.call_args.args[0]
-    assert "profile" in db.execute.call_args.args[0]
+    assert "broker=?" in db.execute.call_args.args[0]
+    assert db.execute.call_args.args[1] == ("mt5", "xm_verified", 42)
 
 
 def test_news_sentinel_empty_asset_result_has_stable_schema(monkeypatch):
