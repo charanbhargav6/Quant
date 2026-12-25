@@ -426,11 +426,13 @@ class NewsTrader:
                     if buy_gone and not sell_gone:
                         mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": int(st_tk)})
                         straddle["buy_filled"] = True
+                        self._register_filled_straddle(straddle, "buy", int(bt))
                         keys_to_remove.append(key)
                         continue
                     if sell_gone and not buy_gone:
                         mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": int(bt)})
                         straddle["sell_filled"] = True
+                        self._register_filled_straddle(straddle, "sell", int(st_tk))
                         keys_to_remove.append(key)
                         continue
                 except Exception:
@@ -541,7 +543,8 @@ class NewsTrader:
                 from core.feature_toggles import is_enabled as _ft_on
                 if _ft_on("spread_spike_guard", True):
                     import MetaTrader5 as mt5
-                    tick = mt5.symbol_info_tick(agent._map_symbol(symbol))
+                    mapped_sym = agent._map_symbol(symbol) if hasattr(agent, "_map_symbol") else symbol
+                    tick = mt5.symbol_info_tick(mapped_sym)
                     if tick and tick.ask > tick.bid:
                         sp_now = float(tick.ask - tick.bid)
                         if sp_now > 0.35 * atr_sl_pips:
@@ -561,7 +564,7 @@ class NewsTrader:
             if not g_res.get("allowed"):
                 logger.info(f"[NewsTrader] PropFirmGuard blocked {symbol}: {g_res.get('reason')}")
                 return
-            eff_risk_pct = float(g_res.get("scaled_risk_pct", 1.0)) * float(risk_pct)
+            eff_risk_pct = float(g_res.get("scaled_risk_pct", risk_pct))
 
             price = self._get_current_price(symbol)
             if not price:
@@ -661,8 +664,50 @@ class NewsTrader:
         except Exception as e:
             logger.error(f"[NewsTrader] Execute error: {e}")
 
+    def _register_filled_straddle(self, straddle: dict, side: str, ticket: int):
+        """Mirror a filled straddle leg in PositionTracker."""
+        try:
+            import uuid
+            from core.position_tracker import positions, PositionTracker
+
+            entry_px = float(straddle.get("buy_entry") if side == "buy" else straddle.get("sell_entry") or 0.0)
+            sl_px = float(straddle.get("buy_sl") if side == "buy" else straddle.get("sell_sl") or 0.0)
+            tp_px = float(straddle.get("buy_tp") if side == "buy" else straddle.get("sell_tp") or 0.0)
+            trade_payload = {
+                "trade_id": str(uuid.uuid4())[:8].upper(),
+                "symbol": straddle["symbol"],
+                "direction": side,
+                "entry": entry_px,
+                "entry_price": entry_px,
+                "stop_loss": sl_px,
+                "original_sl": sl_px,
+                "take_profit": tp_px,
+                "take_profit_2": tp_px,
+                "lot_size": float(straddle.get("lot_size") or 0.01),
+                "risk_pct": float(straddle.get("risk_pct") or 1.0),
+                "grade": "A",
+                "exchange": "mt5",
+                "is_paper": False,
+                "strategy_id": "news_straddle",
+                "mt5_ticket": ticket,
+            }
+            if PositionTracker.risk_distance(trade_payload) > 0:
+                positions.open(trade_payload)
+        except Exception as exc:
+            logger.warning(f"[NewsTrader] Straddle PositionTracker mirror failed: {exc}")
+
     def _place_straddle_orders(self, straddle: dict):
-        """Place risk-gated BUY STOP + SELL STOP breakout orders for a straddle (or record in paper mode)."""
+        """Place risk-gated BUY STOP + SELL STOP breakout orders via MT5Agent (or record in paper mode)."""
+        try:
+            from risk.portfolio_risk_engine import get_portfolio_risk
+            pr_ok, pr_reason = get_portfolio_risk().can_add_position(straddle["symbol"], 1.0, "buy")
+            if not pr_ok:
+                logger.info(f"[NewsTrader] Straddle portfolio gate blocked {straddle['symbol']}: {pr_reason}")
+                return
+        except Exception as e:
+            logger.error(f"[NewsTrader] Straddle portfolio risk check failed: {e}")
+            return
+
         mode = self._get_mode()
         if mode == "off":
             return
@@ -670,8 +715,8 @@ class NewsTrader:
             straddle["mode"] = "paper"
             self._record_signal({
                 "mode": "paper", "trade_type": "straddle", "symbol": straddle["symbol"],
-                "direction": "buy_stop+sell_stop", "price": straddle["price"],
-                "reason": straddle["event"], "status": "simulated",
+                "direction": "buy_stop+sell_stop", "price": straddle.get("price"),
+                "reason": straddle.get("event", "straddle"), "status": "simulated",
             })
             logger.info(f"[NewsTrader] [PAPER] Straddle simulated for {straddle['symbol']}: BUY_STOP@{straddle['buy_entry']} SELL_STOP@{straddle['sell_entry']}")
             return
@@ -683,10 +728,6 @@ class NewsTrader:
             from config.config import PROP_FIRM, ACCOUNT_SIZE
             import MetaTrader5 as mt5
 
-            pr_ok, pr_reason = get_portfolio_risk().can_add_position(straddle["symbol"], 1.0, "buy")
-            if not pr_ok:
-                logger.info(f"[NewsTrader] Straddle portfolio gate blocked {straddle['symbol']}: {pr_reason}")
-                return
             pr_sell_ok, pr_sell_reason = get_portfolio_risk().can_add_position(straddle["symbol"], 1.0, "sell")
             if not pr_sell_ok:
                 logger.info(f"[NewsTrader] Straddle sell-leg portfolio gate blocked {straddle['symbol']}: {pr_sell_reason}")
@@ -701,12 +742,16 @@ class NewsTrader:
             tick = mt5.symbol_info_tick(mt5_sym)
             if not tick or not sinfo:
                 return
-            min_stop_dist = max(float(getattr(sinfo, "trade_stops_level", 0) or 0) * float(getattr(sinfo, "point", 0.0001) or 0.0001), straddle["pip_dist"])
-            buy_entry = round(float(tick.ask) + min_stop_dist, int(getattr(sinfo, "digits", 5) or 5))
-            sell_entry = round(float(tick.bid) - min_stop_dist, int(getattr(sinfo, "digits", 5) or 5))
+            pip_dist = float(
+                straddle.get("pip_dist")
+                or abs(float(straddle["buy_entry"]) - float(straddle["sell_entry"])) / 2.0
+            )
+            min_stop_dist = max(float(getattr(sinfo, "trade_stops_level", 0) or 0) * float(getattr(sinfo, "point", 0.0001) or 0.0001), pip_dist)
+            digits = int(getattr(sinfo, "digits", 5) or 5)
+            buy_entry = round(float(tick.ask) + min_stop_dist, digits)
+            sell_entry = round(float(tick.bid) - min_stop_dist, digits)
             sl_d = min_stop_dist * 2.0
             tp_d = min_stop_dist * 3.0
-            digits = int(getattr(sinfo, "digits", 5) or 5)
             buy_sl = round(buy_entry - sl_d, digits)
             buy_tp = round(buy_entry + tp_d, digits)
             sell_sl = round(sell_entry + sl_d, digits)
@@ -721,7 +766,7 @@ class NewsTrader:
             if not g_res.get("allowed"):
                 logger.info(f"[NewsTrader] Straddle PropFirmGuard blocked {straddle['symbol']}: {g_res.get('reason')}")
                 return
-            eff_risk_pct = float(g_res.get("scaled_risk_pct", 1.0)) * 1.0
+            eff_risk_pct = float(g_res.get("scaled_risk_pct", 1.0))
 
             lot = agent.calculate_lot_size(
                 crave_symbol=straddle["symbol"],
@@ -733,46 +778,44 @@ class NewsTrader:
             if lot <= 0:
                 return
 
-            # BUY STOP above Ask (breakout upward)
-            r_buy = mt5.order_send({
-                "action":    mt5.TRADE_ACTION_PENDING,
-                "symbol":    mt5_sym,
-                "volume":    lot,
-                "type":      mt5.ORDER_TYPE_BUY_STOP,
-                "price":     buy_entry,
-                "sl":        buy_sl,
-                "tp":        buy_tp,
-                "deviation": 20,
-                "magic":     654321,
-                "comment":   "CRAVE STRADDLE BUY",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
+            straddle.update({
+                "buy_entry": buy_entry, "sell_entry": sell_entry,
+                "buy_sl": buy_sl, "buy_tp": buy_tp,
+                "sell_sl": sell_sl, "sell_tp": sell_tp,
+                "lot_size": lot, "risk_pct": eff_risk_pct,
             })
 
-            # SELL STOP below Bid (breakout downward)
-            r_sell = mt5.order_send({
-                "action":    mt5.TRADE_ACTION_PENDING,
-                "symbol":    mt5_sym,
-                "volume":    lot,
-                "type":      mt5.ORDER_TYPE_SELL_STOP,
-                "price":     sell_entry,
-                "sl":        sell_sl,
-                "tp":        sell_tp,
-                "deviation": 20,
-                "magic":     654321,
-                "comment":   "CRAVE STRADDLE SELL",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC,
-            })
-            if r_buy and getattr(r_buy, "order", 0):
-                straddle["buy_ticket"] = int(r_buy.order)
-            if r_sell and getattr(r_sell, "order", 0):
-                straddle["sell_ticket"] = int(r_sell.order)
+            # Route pending breakout orders (MT5 ORDER_TYPE_BUY_STOP / ORDER_TYPE_SELL_STOP)
+            # through MT5Agent.place_order(order_type_name="stop") for live-lock & filling-mode safety.
+            r_buy = agent.place_order(
+                crave_symbol=straddle["symbol"],
+                direction="buy",
+                lot_size=lot,
+                sl=buy_sl,
+                tp=buy_tp,
+                comment="CRAVE STRADDLE BUY",
+                order_type_name="stop",
+                limit_price=buy_entry,
+            )
+            r_sell = agent.place_order(
+                crave_symbol=straddle["symbol"],
+                direction="sell",
+                lot_size=lot,
+                sl=sell_sl,
+                tp=sell_tp,
+                comment="CRAVE STRADDLE SELL",
+                order_type_name="stop",
+                limit_price=sell_entry,
+            )
+            if isinstance(r_buy, dict) and r_buy.get("ticket"):
+                straddle["buy_ticket"] = int(r_buy["ticket"])
+            if isinstance(r_sell, dict) and r_sell.get("ticket"):
+                straddle["sell_ticket"] = int(r_sell["ticket"])
 
             self._record_signal({
                 "mode": "live", "trade_type": "straddle", "symbol": straddle["symbol"],
-                "direction": "buy_stop+sell_stop", "price": straddle["price"],
-                "reason": straddle["event"], "status": "placed",
+                "direction": "buy_stop+sell_stop", "price": straddle.get("price"),
+                "reason": straddle.get("event", "straddle"), "status": "placed",
             })
             logger.info(f"[NewsTrader] Breakout straddle orders placed for {straddle['symbol']}: BUY_STOP@{buy_entry} SELL_STOP@{sell_entry}")
 
@@ -789,11 +832,18 @@ class NewsTrader:
             if not agent.ensure_connected():
                 return
 
+            tickets = {
+                int(t) for t in (straddle.get("buy_ticket"), straddle.get("sell_ticket"))
+                if t is not None
+            }
+            for tk in tickets:
+                mt5.order_send({"action": mt5.TRADE_ACTION_REMOVE, "order": tk})
+
             mt5_sym = agent._map_symbol(straddle["symbol"])
             orders = mt5.orders_get(symbol=mt5_sym)
             if orders:
                 for order in orders:
-                    if order.magic == 654321:
+                    if order.magic == 654321 and int(order.ticket) not in tickets:
                         mt5.order_send({
                             "action": mt5.TRADE_ACTION_REMOVE,
                             "order":  order.ticket,
