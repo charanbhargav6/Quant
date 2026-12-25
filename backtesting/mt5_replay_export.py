@@ -137,7 +137,12 @@ def export_crave_replay(
     sig = None
     if ctx is not None:
         try:
-            sig = ctx.signals(eff_params)
+            sig = ctx.signals(eff_params) if eff_params is not None else ctx.signals()
+        except TypeError:
+            try:
+                sig = ctx.signals()
+            except Exception:
+                sig = None
         except Exception:
             sig = None
 
