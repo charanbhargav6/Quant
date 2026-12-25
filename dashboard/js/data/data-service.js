@@ -1,24 +1,18 @@
 /**
  * CRAVE Quant Dashboard — Data Service
  * =====================================
- * Central data layer. Routes all calls to either MockProvider or ApiProvider.
- *
- * ┌─────────────────────────────────────────────────────┐
- * │  TO SWITCH TO REAL DATA:                            │
- * │  Change DATA_MODE below from 'mock' to 'api'        │
- * │  OR set window.CRAVE_DATA_MODE = 'api' before load  │
- * └─────────────────────────────────────────────────────┘
- *
- * The UI never talks to MockProvider or ApiProvider directly.
+ * Central data layer. Routes all calls to ApiProvider with TTL caching.
  * All page code calls DataService.getX() — the provider is opaque.
  */
 
 'use strict';
 
-// ── Mode configuration ──────────────────────────────────────
-// 'mock' = use MockProvider (development, no engine needed)
-// 'api'  = use ApiProvider  (production, real quant_server.py)
-const DATA_MODE = (typeof window !== 'undefined' && window.CRAVE_DATA_MODE) || 'api';
+const DATA_MODE = 'api';
+
+function _escFmt(s) {
+  if (typeof window !== 'undefined' && typeof window.escHtml === 'function') return window.escHtml(s);
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 const DataService = {
 
@@ -52,13 +46,14 @@ const DataService = {
   },
 
   init() {
-    this._provider = DATA_MODE === 'mock' ? window.MockProvider : window.ApiProvider;
-    console.log(`[DataService] Mode: ${DATA_MODE} | Provider:`, this._provider);
+    this._mode = 'api';
+    this._provider = window.ApiProvider;
+    console.log(`[DataService] Mode: ${this._mode} | Provider:`, this._provider);
     return this;
   },
 
-  isMock() { return this._mode === 'mock'; },
-  isLive()  { return this._mode === 'api'; },
+  isMock() { return false; },
+  isLive()  { return true; },
 
   // ── Cache-aware fetch ───────────────────────────────────────
   async _fetch(method, ...args) {
@@ -147,15 +142,14 @@ const DataService = {
   async getPropFirms() {
     return (this._provider && this._provider.getPropFirms)
       ? this._fetch('getPropFirms')
-      : { firms: [], _mock: true };
+      : { firms: [] };
   },
 
   // SSE stream URL — used by conn-mgr to connect to correct host:port
   getStreamUrl() {
-    if (this._provider.getStreamUrl) return this._provider.getStreamUrl();
-    // Fallback: same origin
-    const base = window.CRAVE_API_BASE || '';
-    return base + '/api/stream';
+    if (this._provider && this._provider.getStreamUrl) return this._provider.getStreamUrl();
+    if (typeof window !== 'undefined' && typeof window.apiUrl === 'function') return window.apiUrl('/api/stream');
+    return ((typeof window !== 'undefined' && window.CRAVE_API_BASE) || '') + '/api/stream';
   },
 
   // ── Write methods (not cached) ──────────────────────────────
@@ -164,17 +158,17 @@ const DataService = {
   },
 
   async pushCouncilMessage(agent, text) {
-    if (this._provider.pushCouncilMessage) {
+    if (this._provider && this._provider.pushCouncilMessage) {
       return this._provider.pushCouncilMessage(agent, text);
     }
-    return { ok: true, _mock: true };
+    throw new Error('ApiProvider.pushCouncilMessage unavailable');
   },
 
   async getOptimizerProposal() {
-    if (this._provider.getOptimizerProposal) {
+    if (this._provider && this._provider.getOptimizerProposal) {
       return this._provider.getOptimizerProposal();
     }
-    return { status: 'ready', proposal: null, _mock: true };
+    throw new Error('ApiProvider.getOptimizerProposal unavailable');
   },
 
   // ── Formatting utilities ────────────────────────────────────
@@ -234,21 +228,18 @@ const DataService = {
     regime(r) {
       const map = { TRENDING: 'badge-blue', RANGING: 'badge-amber', VOLATILE: 'badge-red', '—': 'badge-muted' };
       const raw = r || '—';
-      const esc = (typeof window !== 'undefined' && window.escHtml) ? window.escHtml : s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-      return `<span class="badge ${map[raw] || 'badge-muted'}">${esc(raw)}</span>`;
+      return `<span class="badge ${map[raw] || 'badge-muted'}">${_escFmt(raw)}</span>`;
     },
 
     bias(b) {
       const map = { BUY: 'badge-green', SELL: 'badge-red', NO_TRADE: 'badge-muted' };
       const raw = b || '—';
-      const esc = (typeof window !== 'undefined' && window.escHtml) ? window.escHtml : s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-      return `<span class="badge ${map[raw] || 'badge-muted'}">${esc(raw)}</span>`;
+      return `<span class="badge ${map[raw] || 'badge-muted'}">${_escFmt(raw)}</span>`;
     },
 
     direction(d) {
-      const esc = (typeof window !== 'undefined' && window.escHtml) ? window.escHtml : s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
       const cls = String(d || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
-      return `<span class="dir-badge ${cls}">${esc((d || '').toUpperCase())}</span>`;
+      return `<span class="dir-badge ${cls}">${_escFmt((d || '').toUpperCase())}</span>`;
     },
 
     liveStatus(status) {

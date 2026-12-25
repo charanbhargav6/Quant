@@ -1041,13 +1041,12 @@ def get_spike_threshold(symbol: str) -> float:
 # ─────────────────────────────────────────────────────────────────────────────
 # PROBLEM THIS FIXES:
 #   Two independent confidence-gate systems existed:
-#     1. ASSET_PARAMS[asset_class]["min_conf"]   (int, 0-100)  — used by BOTH
-#        backtesting/backtest_agent.py AND core/trading_loop.py
+#     1. ASSET_PARAMS[asset_class]["min_conf"]   (int, 0-100)  — legacy static min_conf vs
+#        core/trading_loop.py
 #     2. CONFIDENCE_GATES[symbol]                (float, 0-1)  — used ONLY by
 #        core/trading_loop.py (as `CONFIDENCE_GATES.get(...) * 100`)
 #   trading_loop.py combines them: min_conf = max(asset_min_conf, gate*100).
-#   backtest_agent.py NEVER reads CONFIDENCE_GATES at all — it only checks
-#   ASSET_PARAMS.min_conf. That means a backtest can "approve" a symbol at a
+#   Legacy offline runners NEVER read CONFIDENCE_GATES at all — only ASSET_PARAMS.min_conf. That means a backtest can "approve" a symbol at a
 #   confidence threshold the live bot would never actually accept, and there
 #   was no single place to look to know what threshold is really in force.
 #

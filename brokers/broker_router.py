@@ -365,14 +365,72 @@ class BrokerRouter:
             logger.error(f"[Router] Binance execution failed: {e}")
             return {"status": "failed", "reason": str(e)}
 
+    @staticmethod
+    def _alpaca_slippage_limit(symbol: str) -> float:
+        s = str(symbol or "").upper()
+        if any(x in s for x in ("BTC", "ETH", "SOL", "BNB", "XRP", "DOGE")):
+            return 0.003
+        if any(x in s for x in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "XAU", "XAG")):
+            return 0.0003
+        return 0.001
+
     def _execute_alpaca_existing(self, validated: dict,
                                    current_price: float) -> dict:
-        """Route forex/gold to existing ExecutionAgent Alpaca path."""
+        """Route forex/gold directly through Alpaca client with slippage & bracket guards."""
+        if not validated.get("approved", False):
+            return {"status": "blocked", "reason": validated.get("reason", "Risk veto")}
+
+        symbol = validated.get("symbol", "UNKNOWN")
+        entry = validated.get("entry")
+        if entry and float(entry) > 0:
+            max_slip = self._alpaca_slippage_limit(symbol)
+            if abs(float(current_price) - float(entry)) / float(entry) > max_slip:
+                return {"status": "aborted", "reason": "Slippage too high."}
+
         try:
-            from core.execution_agent import ExecutionAgent
             from core.data_agent import DataAgent
-            ea = ExecutionAgent(data_agent=DataAgent())
-            return ea.execute_trade(validated, current_price, exchange="alpaca")
+            da = DataAgent()
+            alpaca = getattr(da, "alpaca", None)
+            if not alpaca:
+                return {"status": "failed", "reason": "Alpaca client unavailable"}
+
+            direction = str(validated.get("direction") or "").lower()
+            side = "buy" if direction in ("buy", "long") else "sell"
+            lot_size = validated.get("lot_size")
+            sl_price = validated.get("stop_loss")
+            tp2_price = validated.get("take_profit_2", validated.get("take_profit"))
+            order_type = validated.get("order_type", "market")
+            limit_px = validated.get("limit_price")
+
+            order_kwargs = {
+                "symbol": symbol,
+                "qty": lot_size,
+                "side": side,
+                "time_in_force": "gtc",
+                "order_class": "bracket",
+                "stop_loss": {"stop_price": str(round(float(sl_price), 4))},
+                "take_profit": {"limit_price": str(round(float(tp2_price), 4))},
+            }
+            if order_type == "limit" and limit_px:
+                order = alpaca.submit_order(type="limit", limit_price=str(round(float(limit_px), 4)), **order_kwargs)
+                fill_price = limit_px
+            else:
+                order = alpaca.submit_order(type="market", **order_kwargs)
+                fill_price = current_price
+
+            return {
+                "id": order.id,
+                "trade_id": order.id,
+                "platform": "alpaca",
+                "status": "filled",
+                "symbol": symbol,
+                "direction": direction,
+                "entry": fill_price,
+                "sl": sl_price,
+                "tp1": validated.get("take_profit_1"),
+                "tp2": tp2_price,
+                "rr": validated.get("rr_ratio", 2.0),
+            }
         except Exception as e:
             logger.error(f"[Router] Alpaca execution failed: {e}")
             return {"status": "failed", "reason": str(e)}
@@ -589,7 +647,7 @@ class BrokerRouter:
                 import json
                 try:
                     enabled = json.loads(acc.get("strategies_enabled", '["all"]'))
-                except:
+                except Exception:
                     enabled = ["all"]
                 
                 # If not "all" and not explicitly enabled, skip this account
@@ -599,7 +657,7 @@ class BrokerRouter:
                 
                 # Connect to this specific account
                 # NOTE: acc["password"] is Fernet-encrypted at rest (core/secrets_vault.py)
-                # since account_endpoints_patch.py started writing accounts via
+                # since core/account_endpoints.py started writing accounts via
                 # verify_and_connect(). Must decrypt before handing to MT5.
                 #
                 # FIX: decrypt_secret() previously ran uncaught inside this

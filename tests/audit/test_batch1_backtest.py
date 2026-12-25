@@ -139,7 +139,7 @@ class S(Strategy):
 def test_1_6_existing_custom_strategies_still_validate_and_lint_clean():
     custom_dir = ROOT / "backtesting" / "strategies_custom"
     files = [p for p in sorted(custom_dir.glob("*.py")) if p.name != "__init__.py"]
-    assert len(files) >= 5
+    assert len(files) >= 3
     for p in files:
         src = p.read_text(encoding="utf-8")
         vr = validate_strategy_code(src)

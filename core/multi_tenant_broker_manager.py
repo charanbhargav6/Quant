@@ -11,7 +11,7 @@ WHY THIS IS DIFFERENT FROM THE MT5 SUPERVISOR (Phase 1):
 
 WHAT IT FIXES:
   Before this, both brokers/zerodha_agent.py (via get_zerodha()) and the
-  binance execution path (via core/execution_agent.py -> core/data_agent.py)
+  legacy binance execution path (via core/data_agent.py)
   were process-wide singletons reading ONE set of credentials from env
   vars. Two accounts of the same broker type could never coexist. This
   manager loads each account's own decrypted credentials from the DB and
@@ -81,7 +81,7 @@ class MultiTenantBrokerManager:
     def _create_agent(self, account_id: int, broker: str, acc: dict) -> Optional[BrokerAgent]:
         # acc["login"] / acc["password"] hold, per broker:
         #   binance: api_key / (encrypted) api_secret
-        #   zerodha: api_key / (encrypted) access_token   (see account_endpoints_patch.py's
+        #   zerodha: api_key / (encrypted) access_token   (see core/account_endpoints.py's
         #            api_zerodha_complete — Zerodha never stores a password, only the
         #            post-OAuth access token, refreshed daily via daily_login())
         api_key = acc.get("login")

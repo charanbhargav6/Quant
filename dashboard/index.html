@@ -17,23 +17,18 @@
   <link rel="stylesheet" href="css/pro.css" />
 
   <!-- ═══════════════════════════════════════════════════════════
-       AUTO API MODE DETECTION
-       When served from quant_server.py (port 8765), automatically
-       use real API data instead of mock data.
-       When served from a static server (port 9090 etc), falls back
-       to mock so the UI still renders for development.
+       API MODE DETECTION
+       When served from quant_server.py (port 8765), uses same-origin
+       API; on separate dev static ports, routes to :8765.
   ═══════════════════════════════════════════════════════════════ -->
   <script>
     (function() {
       var port = parseInt(window.location.port || '80', 10);
-      // Port 8765 = quant_server.py = real engine data
+      window.CRAVE_DATA_MODE = 'api';
       if (port === 8765 || port === 80 || port === 443) {
-        window.CRAVE_DATA_MODE = 'api';
-        window.CRAVE_API_BASE  = '';  // same origin
+        window.CRAVE_API_BASE = '';  // same origin
       } else {
-        // Static dev server — try to reach 8765, fall back to mock
-        window.CRAVE_DATA_MODE = 'api';  // api-provider auto-routes to :8765
-        window.CRAVE_API_BASE  = window.location.protocol + '//' + window.location.hostname + ':8765';
+        window.CRAVE_API_BASE = window.location.protocol + '//' + window.location.hostname + ':8765';
       }
       console.log('[CRAVE] Data mode:', window.CRAVE_DATA_MODE, '| API base:', window.CRAVE_API_BASE || '(same-origin)');
     })();
@@ -321,9 +316,8 @@
     <!-- ── Data mode banner ─────────────────────────────── -->
     <div id="data-mode-bar-global" style="position:sticky;top:0;z-index:30;padding:0 var(--space-6)">
       <div class="data-mode-bar" id="data-mode-bar" style="margin-top:var(--space-4)">
-        <i data-lucide="flask-conical" width="14" height="14"></i>
-        <strong>Mock Data Mode</strong> — UI is fully functional but using simulated data.
-        Set <code>window.CRAVE_DATA_MODE = 'api'</code> to connect the real trading engine.
+        <i data-lucide="wifi" width="14" height="14"></i>
+        <strong>Connecting</strong> — Reaching CRAVE trading engine...
       </div>
     </div>
 
@@ -1516,10 +1510,10 @@
               <div class="settings-row">
                 <div class="settings-row-info">
                   <div class="settings-row-label">Data Mode</div>
-                  <div class="settings-row-desc">Current: <strong id="settings-data-mode">Mock (Development)</strong></div>
+                  <div class="settings-row-desc">Current: <strong id="settings-data-mode">API (Live Engine)</strong></div>
                 </div>
                 <div class="flex gap-2">
-                  <button class="btn btn-secondary btn-sm" id="toggle-data-mode">Switch to API Mode</button>
+                  <button class="btn btn-secondary btn-sm" id="toggle-data-mode">Reconnect Engine</button>
                 </div>
               </div>
               <div class="settings-row">
@@ -1622,7 +1616,6 @@
 <!-- ═══════════════════════════════════════════════════════════
      DATA LAYER
 ═══════════════════════════════════════════════════════════════ -->
-<script src="js/data/mock-provider.js"></script>
 <script src="js/data/api-provider.js"></script>
 <script src="js/data/data-service.js"></script>
 
@@ -4108,14 +4101,13 @@ async function runOptimizerAnalysis(strategyId) {
 // ── SETTINGS ─────────────────────────────────────────────────
 async function loadSettings() {
   const data = await DS.getAdmin();
-  document.getElementById('settings-data-mode').textContent = DS.isMock() ? 'Mock (Development)' : 'API (Live Engine)';
+  document.getElementById('settings-data-mode').textContent = 'API (Live Engine)';
   document.getElementById('settings-git-hash').textContent = data.git_hash || '—';
   document.getElementById('settings-db-size').textContent = `${(data.db_size_mb || 0).toFixed(2)} MB`;
 
   document.getElementById('toggle-data-mode').addEventListener('click', () => {
-    const next = DS.isMock() ? 'api' : 'mock';
-    window.CRAVE_DATA_MODE = next;
-    _showToast(`Reload page to activate ${next === 'api' ? 'API (Live Engine)' : 'Mock'} mode.`, 'info', 6000);
+    if (typeof ConnMgr !== 'undefined' && typeof ConnMgr.reconnect === 'function') ConnMgr.reconnect();
+    _showToast('Reconnecting to CRAVE trading engine…', 'info', 3000);
   });
 }
 
@@ -4227,10 +4219,9 @@ setInterval(() => lucide.createIcons(), 3000);
 //  REALTIME CONNECTION SETUP
 // ════════════════════════════════════════════════════════════
 
-// Initialise ConnMgr — mock mode when DS is in mock, SSE otherwise
 ConnMgr.init({
-  streamUrl: `${window.CRAVE_API_BASE || ''}/api/stream`,
-  mock: DS.isMock(),
+  streamUrl: _apiUrl('/api/stream'),
+  mock: false,
 });
 
 // ── Status change handler ────────────────────────────────────

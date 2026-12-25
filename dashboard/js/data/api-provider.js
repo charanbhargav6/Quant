@@ -5,8 +5,7 @@
  * Base URL is configurable — defaults to same origin (local Flask)
  * or can be set to a remote proxy URL.
  *
- * All methods match MockProvider's interface exactly.
- * Swap providers in data-service.js by changing DATA_MODE.
+ * Consumed exclusively through DataService (data-service.js).
  */
 
 'use strict';
@@ -19,13 +18,7 @@ const ApiProvider = {
   // auto-detect and point to the real API at port 8765.
   _detectBase() {
     if (typeof window.apiBase === 'function') return window.apiBase();
-    if (window.CRAVE_API_BASE) return window.CRAVE_API_BASE.replace(/\/$/, '');
-    const port = parseInt(window.location.port || '80', 10);
-    // Common static-server ports that don't run the Flask API
-    if (port === 9090 || port === 5500 || port === 3000 || port === 8080) {
-      return window.location.protocol + '//' + window.location.hostname + ':8765';
-    }
-    return ''; // Same origin — Flask is serving the dashboard
+    return (window.CRAVE_API_BASE || '').replace(/\/$/, '');
   },
 
   get BASE_URL() { return this._detectBase(); },

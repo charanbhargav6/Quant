@@ -43,11 +43,6 @@ import threading
 import os
 import pandas as pd
 
-try:
-    from core.terminal_ui import dashboard
-except ImportError:
-    dashboard = None
-
 import uuid
 from datetime import datetime, timezone
 from typing import Optional, List
@@ -1980,11 +1975,6 @@ class TradingLoop:
                 signal_time = signal_dt.isoformat(),
                 features    = features,
             )
-            
-            if dashboard:
-                d_dir = "buy" if context.get("Macro_Trend") == "Bullish" else "sell"
-                st = "EXECUTED" if status == "traded" else "SKIPPED"
-                dashboard.add_signal(symbol, d_dir, grade, st)
 
         except Exception as e:
             logger.debug(f"[TradingLoop] Signal log error: {e}")
