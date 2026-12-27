@@ -390,7 +390,7 @@ def render_markdown_report(report: dict) -> str:
 
 
 def render_workbench_payload(report: dict) -> dict:
-    """Adapt a CRAVE firm report into the interactive schema consumed by `dashboard/robustness_desk.html`."""
+    """Adapt a CRAVE firm report into the compact JSON workbench export schema."""
     meta = report.get("metadata") or {}
     tb = (report.get("trade_breakdown") or {}).get("overall") or {}
     wfo = report.get("wfo") or {}

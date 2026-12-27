@@ -233,6 +233,7 @@ def test_4_5_dashboard_files_line_endings_and_bom_clean():
         DASH / "js" / "pages" / "backtest-page.js",
         DASH / "js" / "pages" / "prop-eval-page.js",
         DASH / "css" / "pro.css",
+        DASH / "css" / "base.css",
         DASH / "js" / "utils.js",
         pathlib.Path(__file__),
     ]
@@ -244,3 +245,24 @@ def test_4_5_dashboard_files_line_endings_and_bom_clean():
         assert (crlf == 0 or lf_only == 0) and (crlf + lf_only) > 0, (
             f"{path} has mixed line endings: crlf={crlf} lf_only={lf_only}"
         )
+
+
+def test_ai_loading_bouncing_dots_present_and_escaped():
+    base_css = (DASH / "css" / "base.css").read_text(encoding="utf-8")
+    html = (DASH / "index.html").read_text(encoding="utf-8")
+    assert "@keyframes ai-dot-bounce" in base_css and ".ai-dots" in base_css
+    assert "@keyframes ai-dot-bounce" in html and ".ai-dots" in html
+    assert "_aiDotsHtml('Converting & Verifying')" in html
+    assert "_aiDotsHtml('Validating & Saving')" in html
+    assert "_aiDotsHtml('Saving')" in html
+    assert "<i data-lucide=\"loader-2\"" not in html
+
+    m = re.search(r"function _aiDotsHtml\(label\)\s*\{.*?\n\}", html, re.S)
+    assert m
+    script = f"""
+function _escHtml(s) {{ return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c])); }}
+{m.group(0)}
+console.log(JSON.stringify({{ out: _aiDotsHtml('<img src=x onerror=alert(1)>') }}));
+"""
+    res = _run_node(script)
+    assert "ai-dots" in res["out"] and "<img" not in res["out"], res["out"]

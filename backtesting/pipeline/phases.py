@@ -221,6 +221,7 @@ def run_monte_carlo(trades, progress=lambda *a, **k: None, cancel=lambda: None, 
         "trade_idx": [int(i + 1) for i in fan_idx],
         "block": {f"p{q}": [round(float(v), 3) for v in np.percentile(cum_blk, q, axis=0)] for q in (5, 25, 50, 75, 95)},
         "iid": {f"p{q}": [round(float(v), 3) for v in np.percentile(cum_iid, q, axis=0)] for q in (5, 25, 50, 75, 95)},
+        "sample_paths": [[round(float(v), 3) for v in cum_blk[s]] for s in range(min(120, cum_blk.shape[0]))],
     }
     hi_dd = max(5.0, float(np.percentile(np.concatenate([dd1, dd2]), 99.5)))
     edges = np.linspace(0.0, hi_dd, 21)

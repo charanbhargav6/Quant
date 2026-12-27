@@ -21,6 +21,9 @@
     filterStatus: 'all',
     sortBy: 'date_desc',
     search: '',
+    mcCfg: { sims: 2000, riskPct: 1.0, ruinPct: 10.0, mode: 'block', spaghetti: false },
+    mcCustom: null,
+    mcJobId: null,
     es: null, poll: null, hist: null, err: null, raf: 0, mounted: false,
   };
 
@@ -250,7 +253,6 @@
               <div class="panel-subtitle" id="bt-hist-count">Click any run to open its full report page</div>
             </div>
             <div class="bt-toolbar">
-              <a class="bt-btn ghost sm" href="${base()}/robustness-desk" target="_blank" rel="noopener">Robustness Desk ↗</a>
               <input id="bt-search" class="bt-ctrl" type="search" placeholder="Filter strategy or symbol…" value="${esc(st.search)}">
               <select id="bt-filter-status" class="bt-ctrl" title="Filter by outcome">
                 <option value="all">Status: All</option>
@@ -449,11 +451,13 @@
       <polyline fill="none" stroke="${col}" stroke-width="2.2" points="${pts}"/></svg><div class="bt-note">Cumulative net R (after spread, slippage, commission &amp; swap)</div>`;
   }
 
-  function mcFanSVG(fan) {
-    const f = fan && (fan.block || fan.iid);
+  function mcFanSVG(fan, showSpaghetti, customMode) {
+    const f = fan && (fan[customMode] || fan.block || fan.iid);
     if (!f || !f.p50 || f.p50.length < 2) return '';
-    const W = 680, H = 185, PL = 48, PR = 14, PT = 14, PB = 18;
+    const W = 680, H = 195, PL = 48, PR = 14, PT = 14, PB = 18;
+    const paths = showSpaghetti && Array.isArray(fan.sample_paths) ? fan.sample_paths : [];
     const all = [...f.p5, ...f.p95];
+    if (paths.length) paths.forEach(p => p.forEach(v => all.push(v)));
     const mn = Math.min(0, ...all), mx = Math.max(0.01, ...all);
     const n = f.p50.length;
     const X = i => PL + (W - PL - PR) * i / (n - 1);
@@ -462,22 +466,26 @@
       ...hi.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`),
       ...lo.slice().reverse().map((v, i) => `${X(n - 1 - i).toFixed(1)},${Y(v).toFixed(1)}`),
     ].join(' ');
+    const spLines = paths.map(p =>
+      `<polyline fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="0.9" points="${p.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ')}"/>`
+    ).join('');
     const med = f.p50.map((v, i) => `${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ');
     const zeroY = Y(0).toFixed(1);
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="185" preserveAspectRatio="none">
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="195" preserveAspectRatio="none">
       <line x1="${PL}" x2="${W - PR}" y1="${zeroY}" y2="${zeroY}" stroke="var(--border-strong)" stroke-dasharray="3 4"/>
+      ${spLines}
       <polygon fill="rgba(59,130,246,0.16)" points="${band(f.p95, f.p5)}"/>
       <polygon fill="rgba(59,130,246,0.32)" points="${band(f.p75, f.p25)}"/>
       <polyline fill="none" stroke="#f59e0b" stroke-width="2.2" points="${med}"/>
       <text x="${PL - 6}" y="${(Y(mx) + 4).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(mx, 1)}R</text>
       <text x="${PL - 6}" y="${zeroY}" text-anchor="end" font-size="10" fill="var(--text-muted)">0R</text>
       <text x="${PL - 6}" y="${(Y(mn) + 2).toFixed(1)}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(mn, 1)}R</text>
-    </svg><div class="bt-note">Block Bootstrap Equity Fan (5–95th outer · 25–75th inner · Amber median R)</div>`;
+    </svg><div class="bt-note">${esc((customMode || 'block').toUpperCase())} Equity Fan (5–95th outer · 25–75th inner · Amber median R${paths.length ? ` · ${paths.length} raw paths` : ''})</div>`;
   }
 
-  function mcHistSVG(h) {
+  function mcHistSVG(h, ruinLimitPct) {
     if (!h || !h.edges_pct || !h.block_counts || !h.block_counts.length) return '';
-    const W = 680, H = 140, PL = 36, PR = 12, PT = 10, PB = 22;
+    const W = 680, H = 148, PL = 36, PR = 12, PT = 14, PB = 22;
     const cnt = h.block_counts, icnt = h.iid_counts || [];
     const mx = Math.max(1, ...cnt, ...icnt);
     const bw = (W - PL - PR) / cnt.length;
@@ -487,10 +495,122 @@
       return `${ibh ? `<rect x="${(x + 1).toFixed(1)}" y="${(H - PB - ibh).toFixed(1)}" width="${Math.max(2, bw * 0.45).toFixed(1)}" height="${ibh.toFixed(1)}" fill="rgba(59,130,246,0.55)"/>` : ''}` +
         `<rect x="${(x + bw * 0.45).toFixed(1)}" y="${(H - PB - bh).toFixed(1)}" width="${Math.max(2, bw * 0.45).toFixed(1)}" height="${bh.toFixed(1)}" fill="rgba(245,158,11,0.75)"/>`;
     }).join('');
-    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="140" preserveAspectRatio="none">${bars}
-      <text x="${PL}" y="${H - 5}" font-size="10" fill="var(--text-muted)">0%</text>
-      <text x="${W - PR}" y="${H - 5}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(h.edges_pct[h.edges_pct.length - 1], 1)}% Max DD</text>
-    </svg><div class="bt-note">Drawdown Histogram · Blue: IID Bootstrap · Amber: Block Bootstrap</div>`;
+    const maxEdge = Number(h.edges_pct[h.edges_pct.length - 1] || 1);
+    const minEdge = Number(h.edges_pct[0] || 0);
+    let limitLine = '';
+    if (ruinLimitPct != null && isFinite(ruinLimitPct) && ruinLimitPct >= minEdge && ruinLimitPct <= maxEdge && maxEdge > minEdge) {
+      const lx = PL + ((ruinLimitPct - minEdge) / (maxEdge - minEdge)) * (W - PL - PR);
+      limitLine = `<line x1="${lx.toFixed(1)}" x2="${lx.toFixed(1)}" y1="${PT - 2}" y2="${H - PB}" stroke="#ef4444" stroke-width="1.6" stroke-dasharray="4 3"/>` +
+        `<text x="${Math.min(W - PR - 4, lx + 4).toFixed(1)}" y="${PT + 7}" font-size="10" font-weight="700" fill="#ef4444">Limit ${num(ruinLimitPct, 1)}%</text>`;
+    }
+    return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="148" preserveAspectRatio="none">${bars}${limitLine}
+      <text x="${PL}" y="${H - 5}" font-size="10" fill="var(--text-muted)">${num(minEdge, 0)}%</text>
+      <text x="${W - PR}" y="${H - 5}" text-anchor="end" font-size="10" fill="var(--text-muted)">${num(maxEdge, 1)}% Max DD</text>
+    </svg><div class="bt-note">Drawdown Histogram · ${icnt.length ? 'Blue: IID · ' : ''}Amber: Simulated Max DD · Red dashed: Prop / Ruin Limit</div>`;
+  }
+
+  function simulateMcClient(rVals, opts) {
+    const N = rVals ? rVals.length : 0;
+    if (N < 5) return null;
+    const S = Math.max(200, Math.min(10000, parseInt(opts.sims, 10) || 2000));
+    const riskPct = Math.max(0.1, Math.min(10.0, Number(opts.riskPct) || 1.0));
+    const ruinPct = Math.max(1.0, Math.min(90.0, Number(opts.ruinPct) || 10.0));
+    const mode = ['block', 'bootstrap', 'shuffle', 'skip'].includes(opts.mode) ? opts.mode : 'block';
+    let seed = 1337;
+    const rnd = () => { seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+
+    const kPts = Math.min(N, 60);
+    const fanIdx = Array.from({ length: kPts }, (_, i) => Math.round(i * (N - 1) / Math.max(kPts - 1, 1)));
+    const blockLen = Math.max(2, Math.round(Math.sqrt(N)));
+    const fanCols = Array.from({ length: kPts }, () => new Float64Array(S));
+    const dds = new Float64Array(S);
+    const fins = new Float64Array(S);
+    const samplePaths = [];
+    const nSample = 120;
+    let ruinCnt = 0, lossCnt = 0;
+    const row = new Float64Array(N);
+
+    for (let s = 0; s < S; s++) {
+      if (mode === 'block') {
+        let k = 0;
+        while (k < N) {
+          const st0 = Math.floor(rnd() * N);
+          for (let j0 = 0; j0 < blockLen && k < N; j0++) row[k++] = rVals[(st0 + j0) % N];
+        }
+      } else if (mode === 'bootstrap') {
+        for (let i = 0; i < N; i++) row[i] = rVals[Math.floor(rnd() * N)];
+      } else {
+        for (let i = 0; i < N; i++) row[i] = rVals[i];
+        for (let i = N - 1; i > 0; i--) {
+          const j = Math.floor(rnd() * (i + 1)), tmp = row[i]; row[i] = row[j]; row[j] = tmp;
+        }
+        if (mode === 'skip') {
+          for (let i = 0; i < N; i++) {
+            if (rnd() < 0.05) row[i] = 0.0;
+            else row[i] -= rnd() * 0.05;
+          }
+        }
+      }
+      let cum = 0.0, pk = 0.0, maxDdR = 0.0, fi = 0;
+      const sp = s < nSample ? [] : null;
+      for (let i = 0; i < N; i++) {
+        cum += row[i];
+        if (cum > pk) pk = cum;
+        const ddR = pk - cum;
+        if (ddR > maxDdR) maxDdR = ddR;
+        if (fi < kPts && i === fanIdx[fi]) {
+          fanCols[fi][s] = cum;
+          if (sp) sp.push(Math.round(cum * 1000) / 1000);
+          fi++;
+        }
+      }
+      if (sp) samplePaths.push(sp);
+      const ddPct = maxDdR * riskPct;
+      dds[s] = ddPct;
+      fins[s] = cum;
+      if (ddPct >= ruinPct) ruinCnt++;
+      if (cum <= 0) lossCnt++;
+    }
+
+    const qPct = (sortedArr, q) => sortedArr[Math.min(sortedArr.length - 1, Math.floor((q / 100) * sortedArr.length))];
+    const bands = { p5: [], p25: [], p50: [], p75: [], p95: [] };
+    for (let fi = 0; fi < kPts; fi++) {
+      const sorted = Float64Array.from(fanCols[fi]).sort();
+      [5, 25, 50, 75, 95].forEach(q => bands['p' + q].push(Math.round(qPct(sorted, q) * 1000) / 1000));
+    }
+    const sortedDd = Float64Array.from(dds).sort();
+    const sortedFin = Float64Array.from(fins).sort();
+    const halfSortedDd = Float64Array.from(dds.subarray(0, Math.max(100, Math.floor(S / 2)))).sort();
+    const hiDd = Math.max(ruinPct * 1.2, qPct(sortedDd, 99.5), 5.0);
+    const nBins = 20;
+    const edges = Array.from({ length: nBins + 1 }, (_, i) => Math.round((i * hiDd / nBins) * 100) / 100);
+    const bCounts = new Array(nBins).fill(0);
+    for (let s = 0; s < S; s++) {
+      const bin = Math.min(nBins - 1, Math.max(0, Math.floor((dds[s] / hiDd) * nBins)));
+      bCounts[bin]++;
+    }
+    const dd50Full = qPct(sortedDd, 50), dd50Half = qPct(halfSortedDd, 50);
+    return {
+      sims: S, riskPct, ruinPct, mode,
+      equity_fan: { trade_idx: fanIdx.map(i => i + 1), [mode]: bands, block: bands, sample_paths: samplePaths },
+      dd_hist: { edges_pct: edges, block_counts: bCounts, iid_counts: [] },
+      summary: {
+        dd_p50: dd50Full, dd_p95: qPct(sortedDd, 95),
+        fin_p5: qPct(sortedFin, 5), fin_p50: qPct(sortedFin, 50), fin_p95: qPct(sortedFin, 95),
+        p_ruin: ruinCnt / S, p_loss: lossCnt / S,
+        conv_delta_pct: Math.abs(dd50Full - dd50Half) / Math.max(dd50Full, 1e-6),
+      },
+    };
+  }
+
+  function wfoTimelineBar(w, minMs, spanMs) {
+    if (!spanMs || spanMs <= 0 || !w.is_start || !w.oos_start || !w.oos_end) return '';
+    const t0 = Date.parse(w.is_start), t1 = Date.parse(w.oos_start), t2 = Date.parse(w.oos_end);
+    if (isNaN(t0) || isNaN(t1) || isNaN(t2)) return '';
+    const p0 = Math.max(0, Math.min(100, ((t0 - minMs) / spanMs) * 100));
+    const p1 = Math.max(p0, Math.min(100, ((t1 - minMs) / spanMs) * 100));
+    const p2 = Math.max(p1, Math.min(100, ((t2 - minMs) / spanMs) * 100));
+    return `<div class="bt-tl" title="Blue: In-Sample window · Amber: Out-of-Sample test"><i style="left:${p0.toFixed(1)}%;width:${Math.max(1.5, p1 - p0).toFixed(1)}%"></i><b style="left:${p1.toFixed(1)}%;width:${Math.max(1.5, p2 - p1).toFixed(1)}%"></b></div>`;
   }
 
   function scorecardHTML(sc, perm, cs) {
@@ -557,15 +677,15 @@
       const tb = rep && rep.trade_breakdown;
       const cap = rep && rep.capital_and_leverage_suitability;
       const tiles = [
-        ['Trades', live.trades != null ? live.trades : m.trades, 0, false],
-        ['Net R', live.cum_r != null ? live.cum_r : m.total_r, 2, true],
-        ['Expectancy R', m.expectancy_r, 3, true],
-        ['Profit Factor', m.profit_factor, 2, false],
-        ['Max DD %', m.max_dd_pct, 2, false],
-        ['MTM Max DD %', m.mtm_max_dd_pct, 2, false],
-        ['Sharpe / Sortino', `${num(m.sharpe, 2)} / ${num(m.sortino, 2)}`, null, false],
-        ['Return %', m.return_pct, 2, true],
-      ].map(t => `<div class="bt-tile"><div class="l">${t[0]}</div><div class="v">${t[2] === null ? esc(t[1]) : (t[3] ? sgn(t[1], t[2]) : num(t[1], t[2]))}</div></div>`).join('');
+        ['Trades', live.trades != null ? live.trades : m.trades, 0, false, 'Total executed trades (aim for >= 100 for statistical reliability)'],
+        ['Net R', live.cum_r != null ? live.cum_r : m.total_r, 2, true, 'Cumulative net profit/loss in risk units after spread, commission & swap'],
+        ['Expectancy R', m.expectancy_r, 3, true, 'Average net R earned per trade (> +0.15R is healthy)'],
+        ['Profit Factor', m.profit_factor, 2, false, 'Gross wins divided by gross losses (> 1.3 is healthy)'],
+        ['Max DD %', m.max_dd_pct, 2, false, 'Closed-trade peak-to-trough equity drawdown'],
+        ['MTM Max DD %', m.mtm_max_dd_pct, 2, false, 'Mark-to-market intrabar peak-to-trough drawdown (compare to prop-firm 10% limit)'],
+        ['Sharpe / Sortino', `${num(m.sharpe, 2)} / ${num(m.sortino, 2)}`, null, false, 'Risk-adjusted return vs total volatility / downside volatility'],
+        ['Return %', m.return_pct, 2, true, 'Net account return over backtest period'],
+      ].map(t => `<div class="bt-tile" title="${esc(t[4] || '')}"><div class="l">${t[0]}</div><div class="v">${t[2] === null ? esc(t[1]) : (t[3] ? sgn(t[1], t[2]) : num(t[1], t[2]))}</div></div>`).join('');
 
       const sideTbl = tb ? `<div class="bt-card" style="margin-top:14px">
         <div class="bt-card-head"><span class="bt-card-title">Overall / Longs / Shorts Trade Breakdown</span></div>
@@ -661,6 +781,33 @@
       const p = ph.monte_carlo || {}, mm = p.metrics || {}, iid = mm.iid || {}, blk = mm.block || {};
       const perm = mm.permutation || {}, cs = mm.cost_stress_curve || {}, sz = mm.sizing_compare || {}, cvg = mm.convergence || {};
       const shuf = mm.shuffle || {}, skn = mm.skip_noise || {};
+      const tradesR = (rep && Array.isArray(rep.equity_curve)) ? rep.equity_curve.map(t => Number(t.net_r || 0)) : [];
+      const customSim = (st.mcCustom && st.mcJobId === j.job_id) ? st.mcCustom : null;
+      const diagSim = (!mm.equity_fan && tradesR.length >= 5) ? simulateMcClient(tradesR, st.mcCfg) : null;
+      const activeSim = customSim || diagSim;
+      const fanData = activeSim ? activeSim.equity_fan : mm.equity_fan;
+      const histData = activeSim ? activeSim.dd_hist : mm.dd_hist;
+      const fanModeUsed = activeSim ? activeSim.mode : 'block';
+      const mcInteractiveCard = tradesR.length >= 5 ? `<div class="bt-card" style="margin-top:14px">
+        <div class="bt-card-head">
+          <span class="bt-card-title">Interactive Monte Carlo What-If Simulator</span>
+          <span class="bt-note">${customSim ? `Live Simulation (${esc(customSim.sims)} paths · ${esc(customSim.mode)} · ${num(customSim.riskPct, 2)}% risk)` : (diagSim ? 'Diagnostic preview from Phase 1 trades (Phase 2 skipped)' : 'Adjust risk, prop DD limit, mode, or spaghetti paths')}</span>
+        </div>
+        <div class="bt-mc-controls">
+          <div class="bt-field"><label for="bt-mc-sims">MC Sims</label><input id="bt-mc-sims" type="number" min="200" max="10000" step="200" value="${esc(st.mcCfg.sims)}"></div>
+          <div class="bt-field"><label for="bt-mc-risk">Risk / Trade (%)</label><input id="bt-mc-risk" type="number" min="0.1" max="10" step="0.1" value="${esc(st.mcCfg.riskPct)}"></div>
+          <div class="bt-field"><label for="bt-mc-ruin">Prop / Ruin DD Limit (%)</label><input id="bt-mc-ruin" type="number" min="1" max="80" step="0.5" value="${esc(st.mcCfg.ruinPct)}"></div>
+          <div class="bt-field"><label for="bt-mc-mode">Fan Mode</label><select id="bt-mc-mode">
+            ${['block', 'bootstrap', 'shuffle', 'skip'].map(md => `<option value="${md}" ${st.mcCfg.mode === md ? 'selected' : ''}>${md}</option>`).join('')}
+          </select></div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button type="button" class="bt-btn" id="bt-mc-run">Simulate</button>
+            ${customSim ? '<button type="button" class="bt-btn ghost sm" id="bt-mc-reset">Reset</button>' : ''}
+          </div>
+        </div>
+        <label class="bt-check-inline"><input id="bt-mc-spaghetti" type="checkbox" ${st.mcCfg.spaghetti ? 'checked' : ''}> Show 120 raw simulated equity paths (spaghetti overlay)</label>
+        ${activeSim && activeSim.summary ? `<div class="bt-note">Simulated ${esc(activeSim.sims)} paths: Median Final <b>${sgn(activeSim.summary.fin_p50, 1, 'R')}</b> (p5: ${sgn(activeSim.summary.fin_p5, 1, 'R')}) · DD p50/p95: <b>${num(activeSim.summary.dd_p50, 1)}% / ${num(activeSim.summary.dd_p95, 1)}%</b> · P(DD ≥ ${num(activeSim.ruinPct, 1)}%): <b class="${activeSim.summary.p_ruin > 0.05 ? 'neg' : 'pos'}">${num(activeSim.summary.p_ruin * 100, 1)}%</b> · Convergence Δ ${num(activeSim.summary.conv_delta_pct * 100, 1)}%</div>` : ''}
+      </div>` : '';
       const csRows = Object.entries(cs.rows || {}).map(([k, v]) =>
         `<tr><td><b>${esc(k)}</b></td><td class="r">${sgn(v.expectancy_r, 3, 'R')}</td><td class="r">${sgn(v.total_r, 2, 'R')}</td><td class="r">${num(v.profit_factor, 2)}</td><td class="r">${num(v.max_dd_pct, 2)}%</td></tr>`
       ).join('');
@@ -669,14 +816,15 @@
       ).join('');
       return `${p.reason ? `<div class="bt-banner warn">${esc(p.reason)}</div>` : ''}${checksTable(p.checks)}
         <div class="bt-tiles" style="margin-top:12px">
-          <div class="bt-tile"><div class="l">IID Exp p5 / p50 / p95</div><div class="v">${num(iid.exp_p5, 3)} / ${num(iid.exp_p50, 3)} / ${num(iid.exp_p95, 3)}</div></div>
-          <div class="bt-tile"><div class="l">IID DD p50 / p95</div><div class="v">${num(iid.dd_p50, 1)}% / ${num(iid.dd_p95, 1)}%</div></div>
-          <div class="bt-tile"><div class="l">Block DD p95</div><div class="v">${num(blk.dd_p95, 1)}%</div></div>
-          <div class="bt-tile"><div class="l">P(Ruin) IID / Block</div><div class="v">${num((iid.p_ruin || 0) * 100, 2)}% / ${num((blk.p_ruin || 0) * 100, 2)}%</div></div>
-          ${perm.p_value != null ? `<div class="bt-tile"><div class="l">Sign-Flip Perm p</div><div class="v ${perm.significant ? 'pos' : 'neg'}">${num(perm.p_value, 4)}</div></div>` : ''}
-          ${cs.breakeven_cost_multiple != null ? `<div class="bt-tile"><div class="l">Break-Even Cost Mult</div><div class="v">${num(cs.breakeven_cost_multiple, 2)}x</div></div>` : ''}
+          <div class="bt-tile" title="5th / 50th / 95th percentile trade expectancy under IID trade resampling"><div class="l">IID Exp p5 / p50 / p95</div><div class="v">${num(iid.exp_p5, 3)} / ${num(iid.exp_p50, 3)} / ${num(iid.exp_p95, 3)}</div></div>
+          <div class="bt-tile" title="Median and 95th-percentile max drawdown under IID trade resampling"><div class="l">IID DD p50 / p95</div><div class="v">${num(iid.dd_p50, 1)}% / ${num(iid.dd_p95, 1)}%</div></div>
+          <div class="bt-tile" title="95th-percentile drawdown preserving trade-cluster / losing-streak autocorrelation"><div class="l">Block DD p95</div><div class="v">${num(blk.dd_p95, 1)}%</div></div>
+          <div class="bt-tile" title="Probability of hitting the validation ruin drawdown threshold"><div class="l">P(Ruin) IID / Block</div><div class="v">${num((iid.p_ruin || 0) * 100, 2)}% / ${num((blk.p_ruin || 0) * 100, 2)}%</div></div>
+          ${perm.p_value != null ? `<div class="bt-tile" title="Sign-flip permutation p < 0.05 means edge is unlikely due to random direction luck"><div class="l">Sign-Flip Perm p</div><div class="v ${perm.significant ? 'pos' : 'neg'}">${num(perm.p_value, 4)}</div></div>` : ''}
+          ${cs.breakeven_cost_multiple != null ? `<div class="bt-tile" title="How many times higher spreads/commissions can grow before net expectancy drops to zero"><div class="l">Break-Even Cost Mult</div><div class="v">${num(cs.breakeven_cost_multiple, 2)}x</div></div>` : ''}
         </div>
-        ${mm.equity_fan ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Monte Carlo Equity Fan</span><span class="bt-note">${cvg.converged != null ? (cvg.converged ? 'Converged' : 'Low Convergence') : ''}</span></div>${mcFanSVG(mm.equity_fan)}${mcHistSVG(mm.dd_hist)}</div>` : ''}
+        ${mcInteractiveCard}
+        ${fanData ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">${customSim ? 'Simulated Equity Fan' : (diagSim ? 'Diagnostic Monte Carlo Preview (Phase 2 Skipped)' : 'Monte Carlo Equity Fan')}</span><span class="bt-note">${!activeSim && cvg.converged != null ? (cvg.converged ? 'Converged' : 'Low Convergence') : ''}</span></div>${mcFanSVG(fanData, st.mcCfg.spaghetti, fanModeUsed)}${mcHistSVG(histData, st.mcCfg.ruinPct)}</div>` : '<div class="bt-banner warn" style="margin-top:12px">Monte Carlo visualization unavailable (fewer than 5 trades recorded).</div>'}
         ${(shuf.dd_p95 != null || skn.dd_p95 != null) ? `<div class="bt-note" style="margin-top:8px">Shuffle order-DD p95: <b>${num(shuf.dd_p95, 1)}%</b> · Skip+Noise (${Math.round((skn.drop_frac || 0) * 100)}% drop + slip) DD p95: <b>${num(skn.dd_p95, 1)}%</b>, Exp p5: <b>${num(skn.exp_p5, 3)}R</b></div>` : ''}
         ${csRows ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Cost Stress Sweep (1x–5x Friction)</span><span class="bt-note">Break-even: ${cs.breakeven_cost_multiple != null ? num(cs.breakeven_cost_multiple, 2) + 'x' : 'unbounded (zero cost)'}</span></div><div class="bt-scroll"><table class="bt-t"><thead><tr><th>Cost</th><th class="r">Exp (R)</th><th class="r">Total (R)</th><th class="r">PF</th><th class="r">Max DD %</th></tr></thead><tbody>${csRows}</tbody></table></div></div>` : ''}
         ${szRows ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Bet Sizing Comparison (Block MC)</span></div><div class="bt-scroll"><table class="bt-t"><thead><tr><th>Method</th><th class="r">Median Mult</th><th class="r">P5 Mult</th><th class="r">Worst-5% DD</th><th class="r">P(Ruin)</th></tr></thead><tbody>${szRows}</tbody></table></div></div>` : ''}`;
@@ -684,14 +832,21 @@
 
     if (tab === 'wfo') {
       const p = ph.wfo || {}, wm = p.metrics || {}, wins = (p.detail && p.detail.windows) || [];
+      const allTs = wins.flatMap(w => [Date.parse(w.is_start), Date.parse(w.oos_end)]).filter(v => !isNaN(v));
+      const minMs = allTs.length ? Math.min(...allTs) : 0;
+      const spanMs = allTs.length ? Math.max(1, Math.max(...allTs) - minMs) : 0;
       return `${p.reason ? `<div class="bt-banner warn">${esc(p.reason)}</div>` : ''}${checksTable(p.checks)}
         ${wm.param_stability != null ? `<div class="bt-tiles" style="margin-top:10px">
-          <div class="bt-tile"><div class="l">Walk-Forward Efficiency</div><div class="v">${num(wm.wfe, 3)}</div></div>
-          <div class="bt-tile"><div class="l">Parameter Stability</div><div class="v ${wm.param_stability >= 0.6 ? 'pos' : ''}">${num(wm.param_stability * 100, 0)}%</div></div>
+          <div class="bt-tile" title="Out-of-sample expectancy divided by in-sample expectancy (>= 0.4–0.5 shows edge holds on unseen bars)"><div class="l">Walk-Forward Efficiency</div><div class="v">${num(wm.wfe, 3)}</div></div>
+          <div class="bt-tile" title="Consistency of winning parameters chosen across WFO folds"><div class="l">Parameter Stability</div><div class="v ${wm.param_stability >= 0.6 ? 'pos' : ''}">${num(wm.param_stability * 100, 0)}%</div></div>
           <div class="bt-tile"><div class="l">Selection Mode</div><div class="v">${wm.plateau_selection ? 'Plateau-Weighted' : 'Peak IS'}</div></div>
         </div>` : ''}
-        ${wins.length ? `<div class="bt-scroll" style="margin-top:12px"><table class="bt-t"><thead><tr><th>#</th><th>IS Start</th><th>OOS Window</th><th class="r">IS R</th><th class="r">OOS R</th><th class="r">OOS Trades</th><th class="r">Default R</th><th class="r">Changed</th></tr></thead><tbody>
-          ${wins.map(w => `<tr><td>${esc(w.window)}</td><td>${esc(w.is_start)}</td><td>${esc(w.oos_start)} → ${esc(w.oos_end)}</td><td class="r">${sgn(w.is_exp, 3)}</td><td class="r">${sgn(w.oos_exp, 3)}</td><td class="r">${esc(w.oos_trades)}</td><td class="r">${sgn(w.oos_default_exp, 3)}</td><td class="r">${Object.keys(w.chosen || {}).length}</td></tr>`).join('')}
+        ${wins.length ? `<div class="bt-scroll" style="margin-top:12px"><table class="bt-t"><thead><tr><th>#</th><th>IS Start</th><th>OOS Window</th><th>Timeline (IS / OOS)</th><th class="r">IS R</th><th class="r">OOS R</th><th class="r">WFE</th><th class="r">OOS Trades</th><th class="r">Default R</th><th>Chosen Params</th></tr></thead><tbody>
+          ${wins.map(w => {
+            const wfe = (Number(w.is_exp) > 0 && w.oos_exp != null) ? (Number(w.oos_exp) / Number(w.is_exp)) : null;
+            const chEntries = Object.entries(w.chosen || {}).map(([k, v]) => `${k}=${v}`).join(', ');
+            return `<tr><td>${esc(w.window)}</td><td>${esc(w.is_start)}</td><td>${esc(w.oos_start)} → ${esc(w.oos_end)}</td><td>${wfoTimelineBar(w, minMs, spanMs)}</td><td class="r">${sgn(w.is_exp, 3)}</td><td class="r">${sgn(w.oos_exp, 3)}</td><td class="r">${wfe == null ? '–' : num(wfe, 2)}</td><td class="r">${esc(w.oos_trades)}</td><td class="r">${sgn(w.oos_default_exp, 3)}</td><td><span class="bt-note">${esc(chEntries || 'defaults')}</span></td></tr>`;
+          }).join('')}
         </tbody></table></div>` : ''}
         ${wm.selection_note ? `<div class="bt-note" style="margin-top:8px">${esc(wm.selection_note)}</div>` : ''}`;
     }
@@ -756,8 +911,7 @@
             <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=html" download>⬇ Tear Sheet</a>
             <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=md" download>⬇ Markdown</a>
             <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=json" download>⬇ JSON</a>
-            <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=csv" download>⬇ CSV</a>
-            <a class="bt-btn ghost" target="_blank" rel="noopener" href="${base()}/robustness-desk">Robustness Desk ↗</a>` : ''}
+            <a class="bt-btn ghost" href="${base()}/api/backtests/${encodeURIComponent(j.job_id)}/export?format=csv" download>⬇ CSV</a>` : ''}
           ${j.verdict === 'ROBUST' ? '<button type="button" class="bt-btn" id="bt-promote">➕ Promote</button>' : ''}
           ${!isRunning(j) ? '<button type="button" class="bt-btn danger ghost" id="bt-delete-detail">🗑 Delete</button>' : ''}
         </div>
@@ -779,6 +933,27 @@
     const pBtn = wrap.querySelector('#bt-promote'); if (pBtn) pBtn.onclick = promoteSymbol;
     const aBtn = wrap.querySelector('#bt-accept-council'); if (aBtn) aBtn.onclick = acceptCouncilSuggestions;
     const dBtn = wrap.querySelector('#bt-delete-detail'); if (dBtn) dBtn.onclick = () => deleteJob(j.job_id, true);
+    const readMcInputs = () => {
+      st.mcCfg = {
+        sims: Math.max(200, Math.min(10000, parseInt(wrap.querySelector('#bt-mc-sims')?.value, 10) || 2000)),
+        riskPct: Math.max(0.1, Math.min(10.0, Number(wrap.querySelector('#bt-mc-risk')?.value) || 1.0)),
+        ruinPct: Math.max(1.0, Math.min(80.0, Number(wrap.querySelector('#bt-mc-ruin')?.value) || 10.0)),
+        mode: wrap.querySelector('#bt-mc-mode')?.value || 'block',
+        spaghetti: !!wrap.querySelector('#bt-mc-spaghetti')?.checked,
+      };
+    };
+    const mcRunBtn = wrap.querySelector('#bt-mc-run');
+    if (mcRunBtn) mcRunBtn.onclick = () => {
+      readMcInputs();
+      const tradesR = (st.report && Array.isArray(st.report.equity_curve)) ? st.report.equity_curve.map(t => Number(t.net_r || 0)) : [];
+      st.mcCustom = simulateMcClient(tradesR, st.mcCfg);
+      st.mcJobId = j.job_id;
+      renderDetailPage();
+    };
+    const mcResetBtn = wrap.querySelector('#bt-mc-reset');
+    if (mcResetBtn) mcResetBtn.onclick = () => { st.mcCustom = null; st.mcJobId = j.job_id; renderDetailPage(); };
+    const mcSpChk = wrap.querySelector('#bt-mc-spaghetti');
+    if (mcSpChk) mcSpChk.onchange = () => { readMcInputs(); renderDetailPage(); };
   }
 
   function renderRunningBanner() {
@@ -891,6 +1066,7 @@
     st.view = 'detail';
     st.tab = 'overview';
     st.report = null; st.reportId = null;
+    st.mcCustom = null; st.mcJobId = id;
     try {
       apply(await api('/api/backtests/' + encodeURIComponent(id)));
     } catch (e) {

@@ -6,24 +6,33 @@
 # ─── Data & Analysis ─────────────────────
 pandas>=2.0.0
 numpy>=1.24.0
+scipy>=1.11.0
 yfinance>=0.2.55
-ta>=0.11.0
+pyarrow>=14.0.0
 xgboost>=2.0.0
 scikit-learn>=1.4.0
+torch>=2.0.0
 
 # ─── Brokers ─────────────────────────────
-python-binance>=1.0.19
-alpaca-trade-api>=3.0.0
+MetaTrader5>=5.0.0; platform_system == "Windows"
+ccxt>=4.0.0
+alpaca-py>=0.20.0
 kiteconnect>=5.0.0
 
-# ─── WebSocket & Networking ─────────────
-websocket-client>=1.6.0
+# ─── Web Dashboard, API & Networking ─────
+flask>=3.0.0
+flask-cors>=4.0.0
 requests>=2.31.0
+websocket-client>=1.6.0
 
-# ─── Database ────────────────────────────
+# ─── Database & Cloud ────────────────────
 supabase>=2.0.0
+boto3>=1.34.0
 
-# ─── Telegram ────────────────────────────
+# ─── Intelligence, News & Telegram ──────
+google-genai>=1.0.0
+openai>=1.30.0
+feedparser>=6.0.0
 python-telegram-bot>=20.0
 
 # ─── Security & Utilities ────────────────
@@ -32,14 +41,11 @@ python-dotenv>=1.0.0
 psutil>=5.9.0
 schedule>=1.2.0
 bcrypt>=4.0.0
+pywin32>=306; platform_system == "Windows"
 
-# ─── Optional (install if needed) ────────
-# pyotp>=2.9.0           # Zerodha TOTP auto-login
-# flask>=3.0.0           # Local web dashboard
-# boto3>=1.34.0          # AWS node management
-# beautifulsoup4>=4.12.0 # News scraping
-
-# ─── v12 Intelligence Layer ──────────────
-feedparser>=6.0.0
-MetaTrader5>=5.0.0; platform_system == "Windows"
-pyarrow>=14
+# ─── Testing & Optional Legacy ───────────
+# pytest>=8.0.0            # Test suite runner
+# playwright>=1.40.0       # Real-browser UI smoke checks
+# alpaca-trade-api>=3.0.0  # Legacy fallback in alpaca_stocks_agent.py
+# pyotp>=2.9.0             # Optional TOTP automation helper
+# beautifulsoup4>=4.12.0   # Optional HTML scraping helpers

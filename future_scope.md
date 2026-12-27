@@ -57,3 +57,39 @@
 4. **Risk-Gated Execution & Backtest Parity**
    - Route all calendar blackouts, volatility size-scaling, and post-news/event trades through `core/trading_loop.py`, `core/risk_agent.py`, and `risk/portfolio_risk_engine.py` (eliminating direct untracked order placement in `news_trader.py`).
    - Export historical point-in-time event windows into `backtesting/pipeline/data_store.py` (`aux_data["econ_events"]`) so strategies and `BacktestContext` can simulate the exact same pre/post-news blackout and volatility rules offline.
+
+---
+
+## 3. Institutional Backtest Report Overhaul & Multi-Strategy Analytics — PLANNED
+
+**Goal:** Transform the unified Backtest tab (`dashboard/js/pages/backtest-page.js` + `backtesting/pipeline/runner.py`, `phases.py`, `report.py`) from an overwhelming set of dense validation summaries into a clear, actionable research workstation modeled on the best practices observed in the 14-tab `swing-target-nq` report screenshots—while preserving CRAVE's strict anti-overfitting and frozen-holdout guarantees.
+
+> **Consolidation completed first:** Interactive Monte Carlo What-If controls (`Sims`, `Risk %`, `Prop DD Limit`, `Fan Mode`, 120-path spaghetti overlay, diagnostic preview on skipped runs) and the WFO IS/OOS timeline bar are now built directly into `dashboard/js/pages/backtest-page.js`, and the separate `dashboard/robustness_desk.html` / `/robustness-desk` page has been removed.
+
+### Planned Phased Upgrades (Adapted From Reference Screenshots)
+
+1. **Phase 3A — 3-Tier Verdict Clarity & Plain-English Measures (`Overview` & `Measures`)**
+   - Organize validation rules into three explicit visual buckets so traders immediately know what failed vs. what is advisory:
+     - **`STOPS` (Hard Gates):** Look-ahead check, real friction costs modeled, net expectancy > 0, frozen holdout pass.
+     - **`Threshold Warnings (Does Not Stop)`:** Trade count depth, top-10 trade profit concentration (`≤ 25%`), profitable years share, neighbor fragility, low-N warnings.
+     - **`Information / Research Context`:** Deflated Sharpe (DSR), CSCV PBO, Price-Path Null rank, Hansen SPA / t-stat.
+   - Add a **Measures Table** switching cleanly between `All | Longs | Shorts` and **`Before Costs | After 1x Costs | After 2x Costs`**, paired with a 1-line plain-English **`Explanation`** column next to every metric (`SQN`, `Expectancy R`, `Profit Factor`, `Cost at PF = 1`, `WFE`, `DSR`, `PBO`).
+   - Show Search (In-Sample) vs. Frozen Holdout metrics **side-by-side** (summary-only on Holdout).
+
+2. **Phase 3B — Cost-Comparison Equity, Underwater Drawdowns & Heatmaps (`Result & Equity`)**
+   - Render overlaid **`Before Costs | After Costs | After 2x Costs`** equity curves (`engine.py` / `report.py` already record gross `rg`, cost `c`, and net `r` per trade).
+   - Add an **Underwater Equity Drawdown** chart showing how long capital remains below peak, plus a **Top-10 Largest Drawdowns** table (`Peak Date`, `Bottom Date`, `Recovery Date`, `Depth ($ and %)`, `Days to Bottom`, `Recovery Days`, `Total Underwater Days`).
+   - Add a **Month × Year Net Profit Heatmap** (`Jan–Dec` columns × `Year` rows) and **Annual Results Breakdown** table (`Before / After / After 2x` profit, PF, Sharpe, trades) directly inside the UI tab (expanding `yearly_breakdown` already computed in `engine.py` / `report.py`).
+   - Add **Rolling 63-day / 126-day Sharpe Ratio** and **Rolling Annualized Volatility** charts to expose regime decay (e.g., an edge that worked in one year and flatlined afterward).
+
+3. **Phase 3C — Actionable Trade Diagnostics & Time Splits (`Trades` & `MAE/MFE` — Strictly In-Sample)**
+   - **Per-Trade Ledger Tab:** Sortable/filterable table reading `report.equity_curve` (Entry/Exit timestamps, side, prices, SL, lots, Gross R, Cost R, Net R, PnL $, MAE R, MFE R, Bars held, Exit outcome).
+   - **Distribution & Execution Quality Charts:** Trade PnL histogram with mean marker, Result vs. Hold Duration scatter (`time in trade` vs outcome), **MAE vs. MFE scatter** (how far price went against vs. with the trade), Profit Capture Ratio (`result / MFE`), and **Exit Reasons** breakdown (`exit_outcomes`: TP vs. SL vs. Trailing vs. Timeout).
+   - **Time-of-Day / Day-of-Week / Month Breakdown:** Average net trade + PF + win rate by Entry Hour (exchange/NY timezone), Day of Week, and Calendar Month with **95% confidence error bars** and automatic **muted greying whenever `n < 30` trades** plus a warning banner that mining filters from this tab adds a new search trial.
+   - **Strict Anti-Leakage Guardrail (Improvement over Reference Screenshots):** Never render trade-level `Time`, `MAE/MFE`, or `Distribution` slicing on **Frozen Holdout** data; keep those diagnostic views restricted to **In-Sample / Non-Holdout** bars so the sealed holdout cannot be subtly peeked and tuned against.
+
+4. **Phase 3D — Full Multi-Strategy Portfolio Parity (`_run_portfolio_job`)**
+   - Upgrade `_run_portfolio_job()` in `backtesting/pipeline/runner.py` so multi-strategy portfolio jobs stop returning `PORTFOLIO_PARTIAL`:
+     - Compute portfolio-wide **Institutional Scorecard**, **Cost Stress Sweep**, **DSR / PBO**, and **Consolidated Equity / Annual / Monthly Heatmaps / Top-10 Drawdowns**.
+     - Aggregate **WFO** and **Sensitivity** checks across all portfolio legs (or a synchronized portfolio WFO pass) rather than only evaluating `primary_leg`.
+     - Retain CRAVE's stronger **Block Bootstrap + Skip+Noise** simulation (enhanced visually with sample spaghetti curves and prop-firm DD limit lines) over order-only shuffling, and keep the calibrated **`PBO ≤ 0.50`** gate rather than overly sensitive `≤ 0.05` cutoffs on correlated parameter grids.

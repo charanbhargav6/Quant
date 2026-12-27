@@ -23,7 +23,7 @@ ROLE_PROVIDERS = {
     "MacroResearcher":   "openrouter",  # Gemini: good at geopolitical / macro
     "DevilsAdvocate":    "groq",        # fast, adversarial challenges
     "RiskManager":       "groq",        # fast, risk arithmetic
-    "Director":          "openrouter",  # synthesiser — benefits from larger context
+    "Director":          "groq",        # synthesiser — avoids reasoning-model JSON truncation
 }
 
 
@@ -170,12 +170,14 @@ class SentimentAnalyst(BaseSpecialist):
         bias    = context.get("daily_bias", "neutral")
         regime  = context.get("regime", "unknown")
         news    = context.get("news_events", [])
+        snap    = (context.get("market") or {}).get("snapshot") or {}
 
         user = (
             f"Evaluate market sentiment for this potential trade.\n\n"
             f"Symbol: {signal.get('symbol', 'Unknown')}\n"
             f"Direction: {signal.get('direction', 'Unknown')}\n"
             f"Session: {session} | Daily bias: {bias} | Regime: {regime}\n"
+            f"Market snapshot: {json.dumps(snap) if snap else 'None provided'}\n"
             f"Upcoming news events: {json.dumps(news[:5]) if news else 'None provided'}\n\n"
             f"Reply with JSON:\n"
             f'{{"analysis": "...", "stance": "bullish|bearish|neutral|caution", '
@@ -220,11 +222,15 @@ class MacroResearcher(BaseSpecialist):
         symbol  = signal.get("symbol", "Unknown")
         regime  = context.get("regime", "unknown")
         atr_ratio = context.get("atr_ratio", 1.0)
+        snap    = (context.get("market") or {}).get("snapshot") or {}
+        news    = context.get("news_events", [])
 
         user = (
             f"Assess the macro environment for a potential {signal.get('direction','?')} trade on {symbol}.\n\n"
             f"Market regime: {regime}\n"
             f"ATR ratio (current/average): {atr_ratio:.2f}\n"
+            f"Market snapshot: {json.dumps(snap) if snap else 'None'}\n"
+            f"Upcoming news events: {json.dumps(news[:5]) if news else 'None'}\n"
             f"Signal details: {json.dumps(signal, indent=2)}\n\n"
             f"Consider: USD correlation, risk-on/risk-off environment, "
             f"relevant central bank stance, and any known macro headwinds or tailwinds.\n\n"
@@ -269,9 +275,11 @@ class DevilsAdvocate(BaseSpecialist):
 
     def analyze(self, context: dict) -> dict:
         signal = context.get("signal", {})
+        snap   = (context.get("market") or {}).get("snapshot") or {}
         user = (
             f"The council is considering this trade. Find every reason it could fail.\n\n"
-            f"Signal: {json.dumps(signal, indent=2)}\n\n"
+            f"Signal: {json.dumps(signal, indent=2)}\n"
+            f"Market snapshot: {json.dumps(snap) if snap else 'None'}\n\n"
             f"Reply with JSON:\n"
             f'{{"challenge": "...", "failure_modes": ['
             f'{{"mode": "...", "probability": 0-100, "severity": "low|medium|high"}}], '
@@ -349,6 +357,7 @@ class RiskManager(BaseSpecialist):
         drawdown    = context.get("drawdown_pct", 0.0)
         adx         = context.get("adx", 0)
         rsi         = context.get("rsi", 50)
+        snap        = (context.get("market") or {}).get("snapshot") or {}
 
         entry  = signal.get("limit_price") or signal.get("entry_price", 0)
         sl     = signal.get("stop_loss", 0)
@@ -364,7 +373,8 @@ class RiskManager(BaseSpecialist):
             f"Entry: {entry} | SL: {sl} | TP1: {tp1} | TP2: {tp2}\n"
             f"R:R ratio to TP2: {rr_ratio:.2f}\n"
             f"Current account drawdown: {drawdown:.1f}%\n"
-            f"ADX (trend strength): {adx} | RSI: {rsi}\n\n"
+            f"ADX (trend strength): {adx} | RSI: {rsi}\n"
+            f"Market snapshot: {json.dumps(snap) if snap else 'None'}\n\n"
             f"Assess: Is the R:R acceptable? Is the position appropriate given current drawdown? "
             f"Are there any risk red flags?\n\n"
             f"Reply with JSON:\n"
@@ -468,7 +478,12 @@ class Director(BaseSpecialist):
             if d.get("challenge", "N/A") != "N/A"
         )
         r3 = "\n".join(
-            f"[{a} rebuts] {t[:150]}"
+            (
+                f"[{a} rebuts -> {t.get('revised_stance', '?')}] "
+                f"{str(t.get('rebuttal') or t.get('content') or '')[:180]}"
+                if isinstance(t, dict)
+                else f"[{a} rebuts] {str(t)[:180]}"
+            )
             for a, t in transcript.get("round3", {}).items()
             if t
         )
@@ -501,13 +516,23 @@ class Director(BaseSpecialist):
             f'"dissent": "...", "watch_levels": {{"support": 0.0, "resistance": 0.0}}}}'
         )
         try:
-            raw, provider = self._call(self.SYSTEM, user, max_tokens=1400)
+            raw, provider = self._call(self.SYSTEM, user, max_tokens=1600)
             data = _safe_json(raw)
+            reasoning_txt = str(data.get("reasoning") or data.get("summary") or "").strip()
+            if not reasoning_txt:
+                clean_raw = re.sub(r"<think>.*?</think>", "", str(raw or ""), flags=re.DOTALL).strip()
+                if clean_raw.lower().startswith(("the user wants me", "let me analyze", "okay, let")):
+                    reasoning_txt = (
+                        f"Consensus leans {str(data.get('recommendation', 'hold')).upper()} "
+                        f"with mixed council signals ({approve_count}/{len(transcript.get('round1', {}))} aligned)."
+                    )
+                else:
+                    reasoning_txt = clean_raw[:400]
             return {
                 "agent":          self.name,
                 "recommendation": data.get("recommendation", "hold"),
                 "confidence":     int(data.get("confidence", 50)),
-                "reasoning":      data.get("reasoning", raw[:400]),
+                "reasoning":      reasoning_txt,
                 "key_factors":    data.get("key_factors", []),
                 "dissent":        data.get("dissent", ""),
                 "watch_levels":   data.get("watch_levels", {}),

@@ -511,15 +511,3 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             "terminals": terminals,
             "replay_csv": get_replay_csv_status(),
         })
-
-    @app.route("/robustness-desk", methods=["GET"])
-    def bt_robustness_desk():
-        """Serve interactive CRAVE WFO / Monte-Carlo Robustness Desk workbench."""
-        desk = S.ROOT / "dashboard" / "robustness_desk.html"
-        if not desk.exists():
-            abort(404)
-        r = make_response(send_file(str(desk)))
-        r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        r.headers["Pragma"] = "no-cache"
-        r.headers["Expires"] = "0"
-        return r

@@ -1444,6 +1444,168 @@ def api_strategies_generate_code():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# /api/strategies/forge*  — 4-Agent Closed-Loop Strategy Forge + SSE Stream
+# ─────────────────────────────────────────────────────────────────────────────
+
+_forge_runs: dict[str, dict] = {}
+_forge_lock = threading.Lock()
+
+
+def _parse_forge_request(data: dict) -> tuple[str, dict]:
+    source = (data.get("source") or data.get("code") or data.get("idea") or "").strip()
+    instruments = data.get("instruments") or []
+    if isinstance(instruments, str):
+        instruments = [s.strip() for s in instruments.split(",") if s.strip()]
+    elif not isinstance(instruments, list):
+        instruments = [str(instruments)]
+    try:
+        max_loops = max(1, min(int(data.get("max_loops", 2)), 3))
+    except (TypeError, ValueError):
+        max_loops = 2
+    opts = {
+        "name": str(data.get("name") or "").strip(),
+        "source_kind": str(data.get("source_kind") or "auto").strip(),
+        "timeframe": str(data.get("timeframe") or "1h").strip(),
+        "market": str(data.get("market") or "auto").strip(),
+        "instruments": instruments,
+        "max_loops": max_loops,
+        "online_research": bool(data.get("online_research", False)),
+    }
+    return source, opts
+
+
+@app.route("/api/strategies/forge", methods=["POST"])
+def api_strategies_forge():
+    """Synchronous 4-agent closed-loop strategy forge endpoint."""
+    data = request.get_json(force=True, silent=True) or {}
+    source, opts = _parse_forge_request(data)
+    if not source:
+        return jsonify({"ok": False, "error": "Field 'source' is required"}), 400
+    from intelligence.strategy_forge import get_strategy_forge
+    res = get_strategy_forge().forge(source, **opts)
+    return jsonify(res), (200 if res.get("ok") else 422)
+
+
+@app.route("/api/strategies/forge_async", methods=["POST"])
+def api_strategies_forge_async():
+    """Start 4-agent closed-loop Strategy Forge in background; stream via /api/strategies/forge_stream/<run_id>."""
+    import queue as _q
+    import uuid as _uuid
+
+    data = request.get_json(force=True, silent=True) or {}
+    source, opts = _parse_forge_request(data)
+    if not source:
+        return jsonify({"ok": False, "error": "Field 'source' is required"}), 400
+
+    run_id = "frg_" + _uuid.uuid4().hex[:10]
+    ev_q = _q.Queue()
+
+    def _on_event(stage: str, payload: dict):
+        ev = {
+            "run_id": run_id,
+            "stage": stage,
+            "ts": datetime.now(timezone.utc).isoformat(),
+            **payload,
+        }
+        with _forge_lock:
+            rec = _forge_runs.get(run_id)
+            if rec is not None:
+                rec["events"].append(ev)
+                rec["stage"] = stage
+                if stage in ("architect_start", "research_start", "build_start", "audit_start"):
+                    rec["active_agent"] = payload.get("agent")
+                elif stage == "architect_done":
+                    rec["architect"] = payload.get("plan")
+                    rec["active_agent"] = None
+                elif stage == "research_done":
+                    rec["research"] = payload.get("research")
+                    rec["telemetry"] = payload.get("telemetry")
+                    rec["active_agent"] = None
+                elif stage in ("test_done", "audit_done"):
+                    rec["active_agent"] = None
+        ev_q.put(ev)
+
+    def _worker():
+        from intelligence.strategy_forge import get_strategy_forge
+        try:
+            res = get_strategy_forge().forge(source, on_event=_on_event, **opts)
+            with _forge_lock:
+                rec = _forge_runs.get(run_id)
+                if rec is not None:
+                    rec["status"] = "completed" if res.get("ok") else "failed"
+                    rec["result"] = res
+                    rec["error"] = res.get("error")
+            ev_q.put({"run_id": run_id, "stage": "completed", "result": res})
+        except Exception as exc:
+            log.error(f"[StrategyForge] Async run {run_id} failed: {exc}", exc_info=True)
+            with _forge_lock:
+                rec = _forge_runs.get(run_id)
+                if rec is not None:
+                    rec["status"] = "failed"
+                    rec["error"] = str(exc)
+            ev_q.put({"run_id": run_id, "stage": "error", "error": str(exc)})
+        finally:
+            ev_q.put(None)
+
+    with _forge_lock:
+        if len(_forge_runs) > 12:
+            for old_k in list(_forge_runs.keys())[:-12]:
+                _forge_runs.pop(old_k, None)
+        _forge_runs[run_id] = {
+            "run_id": run_id,
+            "name": opts["name"] or "Auto",
+            "status": "running",
+            "stage": "queued",
+            "active_agent": None,
+            "architect": None,
+            "research": None,
+            "telemetry": None,
+            "events": [],
+            "result": None,
+            "error": None,
+            "_queue": ev_q,
+        }
+    threading.Thread(target=_worker, daemon=True, name=f"StratForge-{run_id}").start()
+    return jsonify({"ok": True, "run_id": run_id, "status": "running"}), 202
+
+
+@app.route("/api/strategies/forge_status/<run_id>", methods=["GET"])
+def api_strategies_forge_status(run_id: str):
+    """Polling fallback for active or finished Strategy Forge run."""
+    with _forge_lock:
+        rec = _forge_runs.get(run_id)
+        if not rec:
+            return jsonify({"ok": False, "error": "run_id not found"}), 404
+        return jsonify({"ok": True, **{k: v for k, v in rec.items() if k != "_queue"}})
+
+
+@app.route("/api/strategies/forge_stream/<run_id>", methods=["GET"])
+def api_strategies_forge_stream(run_id: str):
+    """Server-Sent Events stream for live 4-agent Strategy Forge progress."""
+    import queue as _q
+    with _forge_lock:
+        rec = _forge_runs.get(run_id)
+        if not rec:
+            return jsonify({"ok": False, "error": "run_id not found"}), 404
+        ev_q = rec["_queue"]
+
+    def _gen():
+        while True:
+            try:
+                ev = ev_q.get(timeout=20)
+            except _q.Empty:
+                yield ": keepalive\n\n"
+                continue
+            if ev is None:
+                break
+            yield f"data: {json.dumps(ev, default=str)}\n\n"
+            if ev.get("stage") in ("completed", "error"):
+                break
+
+    return Response(_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # /api/strategies/upload_code  — Python strategy upload with AST safety gate
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -5636,6 +5798,160 @@ def api_council():
         "last_debate": council_v2 or None,
         "advisory_only": os.environ.get("COUNCIL_ADVISORY_ONLY", "true").lower() == "true",
     })
+
+
+def _council_proxy_headers():
+    hdrs = {"Content-Type": "application/json"}
+    sec = os.environ.get("COUNCIL_API_SECRET", "").strip()
+    if sec:
+        hdrs["X-Council-Secret"] = sec
+    return hdrs
+
+
+@app.route("/api/council/providers")
+def api_council_providers_proxy():
+    """Proxy Council v2 providers status from :8766 with in-process fallback."""
+    port = int(os.environ.get("COUNCIL_PORT", "8766"))
+    try:
+        import requests as _req
+        r = _req.get(f"http://127.0.0.1:{port}/api/council/providers", headers=_council_proxy_headers(), timeout=2)
+        if r.status_code == 200:
+            return jsonify(r.json())
+    except Exception:
+        pass
+    try:
+        from intelligence.council_v2.provider_registry import get_registry
+        reg = get_registry()
+        pstatus = reg.provider_status()
+        return jsonify({
+            "available": reg.available_providers(),
+            "configured": {k: pstatus.get(k, {}).get("configured", False) for k in ("gemini", "groq", "openrouter", "openai", "ollama")},
+            "status": pstatus,
+            "advisory_only": os.environ.get("COUNCIL_ADVISORY_ONLY", "true").lower() == "true",
+            "mode": "in_process",
+        })
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/council/last")
+def api_council_last_proxy():
+    """Proxy last Council v2 debate from :8766 with in-process fallback."""
+    port = int(os.environ.get("COUNCIL_PORT", "8766"))
+    try:
+        import requests as _req
+        r = _req.get(f"http://127.0.0.1:{port}/api/council/last", headers=_council_proxy_headers(), timeout=2)
+        if r.status_code == 200:
+            return jsonify(r.json())
+    except Exception:
+        pass
+    try:
+        from intelligence.council_v2.debate_engine import get_debate_engine
+        last = get_debate_engine().get_last_result()
+        return jsonify(last or {"status": "no_debate_yet", "message": "No council debate has run this session."})
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/council/assess", methods=["POST"])
+def api_council_assess_proxy():
+    """Proxy synchronous Council v2 assessment to :8766 with in-process fallback."""
+    body = request.get_json(silent=True) or {}
+    port = int(os.environ.get("COUNCIL_PORT", "8766"))
+    try:
+        import requests as _req
+        r = _req.post(f"http://127.0.0.1:{port}/api/council/assess", json=body, headers=_council_proxy_headers(), timeout=110)
+        if r.status_code == 200:
+            return jsonify(r.json())
+    except Exception:
+        pass
+    try:
+        from intelligence.council_v2.debate_engine import get_debate_engine
+        res = get_debate_engine().quick_market_assessment(body.get("topic", "market"), body.get("context") or {})
+        return jsonify(res)
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.route("/api/council/assess_async", methods=["POST"])
+def api_council_assess_async_proxy():
+    """Start live multi-agent assessment via :8766 or in-process fallback."""
+    body = request.get_json(silent=True) or {}
+    port = int(os.environ.get("COUNCIL_PORT", "8766"))
+    try:
+        import requests as _req
+        r = _req.post(f"http://127.0.0.1:{port}/api/council/assess_async", json=body, headers=_council_proxy_headers(), timeout=3)
+        if r.status_code in (200, 202):
+            return jsonify(r.json()), r.status_code
+    except Exception:
+        pass
+    from intelligence.council_v2.council_server import _start_async_assessment
+    run_id = _start_async_assessment(str(body.get("topic") or "market").strip(), body.get("context") or {})
+    return jsonify({"ok": True, "run_id": run_id, "status": "running", "mode": "in_process"}), 202
+
+
+@app.route("/api/council/assess_status/<run_id>", methods=["GET"])
+def api_council_assess_status_proxy(run_id: str):
+    """Polling status proxy/fallback for live Council assessment."""
+    port = int(os.environ.get("COUNCIL_PORT", "8766"))
+    try:
+        import requests as _req
+        r = _req.get(f"http://127.0.0.1:{port}/api/council/assess_status/{run_id}", headers=_council_proxy_headers(), timeout=3)
+        if r.status_code == 200:
+            return jsonify(r.json())
+    except Exception:
+        pass
+    from intelligence.council_v2 import council_server as _cs
+    with _cs._assess_lock:
+        rec = _cs._assess_runs.get(run_id)
+        if not rec:
+            return jsonify({"ok": False, "error": "run_id not found"}), 404
+        return jsonify({"ok": True, **{k: v for k, v in rec.items() if k != "_queue"}})
+
+
+@app.route("/api/council/stream/<run_id>", methods=["GET"])
+def api_council_stream_proxy(run_id: str):
+    """SSE stream proxy/fallback for live Council assessment."""
+    import queue as _q
+    from intelligence.council_v2 import council_server as _cs
+    with _cs._assess_lock:
+        local_rec = _cs._assess_runs.get(run_id)
+        local_q = local_rec["_queue"] if local_rec else None
+
+    if local_q is not None:
+        def _local_gen():
+            while True:
+                try:
+                    ev = local_q.get(timeout=20)
+                except _q.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if ev is None:
+                    break
+                yield f"data: {json.dumps(ev, default=str)}\n\n"
+                if ev.get("stage") in ("completed", "error"):
+                    break
+        return Response(_local_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    port = int(os.environ.get("COUNCIL_PORT", "8766"))
+    try:
+        import requests as _req
+        upstream = _req.get(
+            f"http://127.0.0.1:{port}/api/council/stream/{run_id}",
+            headers=_council_proxy_headers(),
+            stream=True,
+            timeout=(3, 120),
+        )
+        if upstream.status_code == 200:
+            def _proxy_gen():
+                for line in upstream.iter_lines(decode_unicode=True):
+                    if line is None:
+                        continue
+                    yield line + "\n"
+            return Response(_proxy_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
+    except Exception:
+        pass
+    return jsonify({"ok": False, "error": "run_id not found"}), 404
 
 @app.route("/api/candidates")
 def api_candidates():

@@ -127,5 +127,5 @@ def test_p8_end_to_end_runner_markdown_workbench_and_route(tmp_path, monkeypatch
     wb = json.loads(r_wb.data)
     assert "stitched_trades" in wb and "cost_stress" in wb and "scorecard" in wb and "sizing" in wb
 
-    r_ui = client.get("/robustness-desk")
-    assert r_ui.status_code == 200 and b"CRAVE ROBUSTNESS DESK" in r_ui.data and b"Cost Stress Sweep" in r_ui.data
+    # Standalone /robustness-desk route is retired and consolidated into BacktestPage
+    assert client.get("/robustness-desk").status_code == 404

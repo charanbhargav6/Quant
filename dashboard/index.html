@@ -75,6 +75,11 @@
     .status-dot.connecting   { background: #64748b; animation: blink 1.5s infinite; }
 
     @keyframes blink { 0%,100%{opacity:1} 50%{opacity:0.2} }
+    @keyframes ai-dot-bounce { 0%,80%,100%{transform:translateY(0);opacity:0.45} 40%{transform:translateY(-4px);opacity:1} }
+    .ai-dots { display:inline-flex; align-items:center; gap:4px; vertical-align:middle; }
+    .ai-dots i { width:5px; height:5px; border-radius:50%; background:currentColor; display:inline-block; animation:ai-dot-bounce 1.2s ease-in-out infinite; }
+    .ai-dots i:nth-child(2) { animation-delay:0.16s; }
+    .ai-dots i:nth-child(3) { animation-delay:0.32s; }
 
     /* ── Data mode bar states ─────────────────────────────────── */
     .data-mode-bar.warn  { background: rgba(245,158,11,0.1); border-color: rgba(245,158,11,0.3); color: #fbbf24; }
@@ -152,6 +157,28 @@
       font-size: 10px; font-weight: 700; letter-spacing: 0.1em; text-transform: uppercase;
       color: var(--text-muted); padding: var(--space-2) var(--space-4);
       border-top: 1px solid var(--border-subtle); margin-top: var(--space-2);
+    }
+    .council-seat {
+      display: grid; grid-template-columns: 28px 1fr; gap: 8px; padding: 8px;
+      border: 1px solid var(--border-subtle); border-left-width: 3px;
+      border-radius: 8px; margin-bottom: 6px; background: var(--surface-2);
+      transition: border-color .25s ease, box-shadow .25s ease, transform .2s ease;
+    }
+    .council-seat.talk {
+      border-color: #6366f1;
+      box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.35), 0 0 14px rgba(99, 102, 241, 0.25);
+      transform: translateX(2px);
+    }
+    .council-conf-track {
+      height: 4px; border-radius: 999px; background: rgba(148,163,184,0.16);
+      overflow: hidden; margin-top: 5px;
+    }
+    .council-conf-fill {
+      height: 100%; border-radius: 999px; transition: width .35s ease;
+    }
+    .council-vote-pill {
+      display: inline-block; font-size: 10px; font-weight: 700; padding: 2px 7px;
+      border-radius: 999px; border: 1px solid transparent; letter-spacing: 0.03em;
     }
 
     /* Analytics page */
@@ -1166,20 +1193,35 @@
         <span class="badge badge-amber" style="font-size:10px">Advisory Only</span>
         <!-- Progress steps -->
         <div id="council-steps" style="display:flex;align-items:center;gap:14px;margin-left:auto"></div>
-        <!-- Topic + run -->
-        <div style="display:flex;gap:6px;align-items:center">
-          <input id="council-topic-input" class="input" placeholder="Symbol or topic (e.g. BTCUSDT)"
-            style="width:220px;font-size:12px;padding:4px 8px;height:28px;border-radius:6px;background:var(--bg-elevated);border:1px solid var(--border-subtle);color:var(--text-primary)">
-          <button class="btn btn-primary" style="font-size:12px;padding:4px 12px;height:28px"
+        <!-- Topic + proposal controls + run -->
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+          <input id="council-topic-input" class="input" placeholder="Symbol or topic (e.g. XAUUSD=X, BTC-USD)"
+            style="width:205px;font-size:12px;padding:4px 8px;height:28px;border-radius:6px;background:var(--bg-elevated);border:1px solid var(--border-subtle);color:var(--text-primary)">
+          <select id="council-side-select" class="crave-select" style="font-size:11px;padding:3px 7px;height:28px;width:auto" title="Advisory bias or direction">
+            <option value="research">Research</option>
+            <option value="long">Long</option>
+            <option value="short">Short</option>
+          </select>
+          <select id="council-horizon-select" class="crave-select" style="font-size:11px;padding:3px 7px;height:28px;width:auto" title="Holding horizon">
+            <option value="Intraday">Intraday</option>
+            <option value="Swing" selected>Swing</option>
+            <option value="Position">Position</option>
+          </select>
+          <select id="council-style-select" class="crave-select" style="font-size:11px;padding:3px 7px;height:28px;width:auto" title="Risk posture (Conservative enables RiskManager veto)">
+            <option value="bal" selected>Balanced</option>
+            <option value="cons">Conservative (Veto)</option>
+            <option value="aggr">Aggressive</option>
+          </select>
+          <button id="council-run-btn" class="btn btn-primary" style="font-size:12px;padding:4px 12px;height:28px"
             onclick="runCouncilAssessment(document.getElementById('council-topic-input').value||'market')">
             🎙 Run Assessment
           </button>
-          <button class="btn btn-ghost" style="font-size:12px;padding:4px 10px;height:28px" onclick="loadCouncil()">↺</button>
+          <button class="btn btn-ghost" style="font-size:12px;padding:4px 10px;height:28px" onclick="resetCouncilUI()" title="Clear board & reload">↺</button>
         </div>
       </div>
 
       <!-- 3-column main layout -->
-      <div style="display:grid;grid-template-columns:220px 1fr 220px;gap:var(--space-4);align-items:start">
+      <div style="display:grid;grid-template-columns:230px 1fr 250px;gap:var(--space-4);align-items:start">
 
         <!-- Col 1: Agent Roster -->
         <div style="display:flex;flex-direction:column;gap:var(--space-4)">
@@ -1197,15 +1239,27 @@
         <div class="panel" style="min-height:520px;display:flex;flex-direction:column">
           <div class="panel-header">
             <div class="panel-title"><i data-lucide="message-square" width="13" height="13"></i> Debate</div>
-            <span class="badge badge-blue" id="council-decision-badge">—</span>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span id="council-live-status" style="display:none;font-size:11px;color:var(--accent-primary)"></span>
+              <span class="badge badge-blue" id="council-decision-badge">—</span>
+            </div>
           </div>
           <div style="flex:1;overflow-y:auto;padding:var(--space-4);max-height:calc(100vh - 320px)">
             <div class="council-flow" id="council-flow"></div>
           </div>
         </div>
 
-        <!-- Col 3: Conviction + Decision + Track Record -->
+        <!-- Col 3: Market Snapshot + Conviction + Decision + Track Record -->
         <div style="display:flex;flex-direction:column;gap:var(--space-4)">
+
+          <!-- Live Market Snapshot -->
+          <div class="panel" id="council-snapshot-card" style="display:none">
+            <div class="panel-header">
+              <div class="panel-title" style="font-size:11px">Market Snapshot</div>
+              <span class="badge badge-muted" id="council-snapshot-src" style="font-size:9px">—</span>
+            </div>
+            <div style="padding:10px 12px" id="council-snapshot-body"></div>
+          </div>
 
           <!-- Conviction Gauge -->
           <div class="panel">
@@ -1221,6 +1275,7 @@
                 <span id="council-net-score" style="font-weight:600;color:var(--text-primary)">net 0.00</span>
                 <span>PROCEED</span>
               </div>
+              <div id="council-vote-summary" style="display:none;margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);font-size:10px;justify-content:space-between;gap:4px"></div>
             </div>
           </div>
 
@@ -3330,18 +3385,26 @@ function requestCouncilReview(strategyId, strategyName) {
 // ── Council UI helpers ────────────────────────────────────────────
 // ── Council UI constants & helpers ──────────────────────────
 const COUNCIL_AGENTS = [
-  { id: 'QuantAnalyst',     name: 'Quant',          role: 'Data Scientist',    color: '#22d3ee' },
-  { id: 'SentimentAnalyst', name: 'Sentiment',       role: 'Market Analyst',    color: '#f472b6' },
-  { id: 'MacroResearcher',  name: 'Macro',           role: 'Macro Researcher',  color: '#fb923c' },
-  { id: 'DevilsAdvocate',   name: "Devil's Advocate",role: 'Contrarian',        color: '#f87171' },
-  { id: 'RiskManager',      name: 'Risk',            role: 'Risk Manager',      color: '#facc15' },
-  { id: 'Director',         name: 'Director',        role: 'Portfolio Manager', color: '#a78bfa' },
+  { id: 'QuantAnalyst',     name: 'Quant',            role: 'Data Scientist',    weight: 1.15, color: '#22d3ee' },
+  { id: 'SentimentAnalyst', name: 'Sentiment',        role: 'Market Analyst',    weight: 0.90, color: '#f472b6' },
+  { id: 'MacroResearcher',  name: 'Macro',            role: 'Macro Researcher',  weight: 1.00, color: '#fb923c' },
+  { id: 'DevilsAdvocate',   name: "Devil's Advocate", role: 'Contrarian',        weight: 0.90, color: '#f87171' },
+  { id: 'RiskManager',      name: 'Risk',             role: 'Risk Manager',      weight: 1.30, color: '#facc15' },
+  { id: 'Director',         name: 'Director',         role: 'Portfolio Manager', weight: null, color: '#a78bfa' },
 ];
 const COUNCIL_STEPS = ['Brief', 'Analysis', 'Rebuttal', 'Vote', 'Decision'];
 
+function _councilEndpoint(path) {
+  // Always route through same-origin quant_server proxy (which forwards to :8766 and falls back in-process)
+  if (typeof window !== 'undefined' && window.CRAVE_COUNCIL_BASE) {
+    return window.CRAVE_COUNCIL_BASE.replace(/\/$/, '') + path;
+  }
+  return _apiUrl(path);
+}
+
 function _agentInfo(id) {
   return COUNCIL_AGENTS.find(a => a.id === id || a.name === id)
-    || { id, name: id, role: 'Agent', color: '#8793a8' };
+    || { id, name: id, role: 'Agent', weight: null, color: '#8793a8' };
 }
 
 function _agentAvatar(ag, size) {
@@ -3356,36 +3419,89 @@ function _councilSteps(activeIdx) {
     const done = i < activeIdx, active = i === activeIdx;
     const bg  = done ? '#34d399' : active ? '#6366f1' : 'var(--border-subtle,#1f2a3d)';
     const col = (done || active) ? 'var(--text-primary)' : 'var(--text-muted)';
-    return '<div style="position:relative;text-align:center;font-size:10px;color:'+col+';min-width:60px"><div style="width:16px;height:16px;border-radius:50%;background:'+bg+';margin:0 auto 3px;border:2px solid '+bg+'"></div>'+s+'</div>';
+    return '<div style="position:relative;text-align:center;font-size:10px;color:'+col+';min-width:56px"><div style="width:15px;height:15px;border-radius:50%;background:'+bg+';margin:0 auto 3px;border:2px solid '+bg+';'+(active?'box-shadow:0 0 8px rgba(99,102,241,0.6)':'')+'"></div>'+s+'</div>';
   }).join('');
 }
 
-function _buildRoster(agentStances) {
+function _buildRoster(agentStateMap, activeAgents) {
   const roster = document.getElementById('council-roster');
   if (!roster) return;
+  const activeSet = new Set(Array.isArray(activeAgents) ? activeAgents : (activeAgents ? [activeAgents] : []));
   roster.innerHTML = COUNCIL_AGENTS.map(ag => {
-    const st = (agentStances[ag.id] || agentStances[ag.name] || '').toLowerCase();
-    const isPos = st.includes('bull') || st === 'support' || st === 'proceed';
-    const isNeg = st.includes('bear') || st === 'oppose' || st === 'avoid';
-    const stCol  = !st ? 'var(--text-muted)' : isPos ? '#34d399' : isNeg ? '#f87171' : '#fbbf24';
-    const stLabel = !st ? 'WAITING' : st.toUpperCase().slice(0, 10);
-    return '<div style="display:grid;grid-template-columns:28px 1fr;gap:8px;padding:7px;border:1px solid var(--border-subtle);border-left:3px solid '+ag.color+';border-radius:8px;margin-bottom:6px;background:var(--surface-2)">'+
+    const raw = (agentStateMap || {})[ag.id] || (agentStateMap || {})[ag.name];
+    const obj = (typeof raw === 'string') ? { stance: raw } : (raw || {});
+    const st = String(obj.revised_stance || obj.stance || obj.recommendation || '').toLowerCase();
+    const isThinking = activeSet.has(ag.id) || obj.status === 'thinking';
+    const isPos = st.includes('bull') || st === 'support' || st === 'proceed' || st === 'approve';
+    const isNeg = st.includes('bear') || st === 'oppose' || st === 'avoid' || st === 'reject';
+    const stCol = isThinking ? '#818cf8' : !st ? 'var(--text-muted)' : isPos ? '#34d399' : isNeg ? '#f87171' : '#fbbf24';
+    const stLabel = isThinking ? _aiDotsHtml('THINKING') : (!st ? 'WAITING' : _escHtml(st.toUpperCase().slice(0, 12)));
+    const conf = typeof obj.confidence === 'number' ? Math.max(0, Math.min(100, obj.confidence)) : 0;
+    const wtHtml = ag.weight ? '<span style="font-size:9px;color:var(--text-muted);font-family:var(--font-mono)">'+ag.weight.toFixed(2)+'x</span>' : '';
+    return '<div class="council-seat'+(isThinking?' talk':'')+'" style="border-left-color:'+ag.color+'">'+
       _agentAvatar(ag, 24)+
-      '<div><div style="font-size:12px;font-weight:600">'+ag.name+'</div>'+
+      '<div>'+
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:4px"><span style="font-size:12px;font-weight:600">'+ag.name+'</span>'+wtHtml+'</div>'+
       '<div style="font-size:10px;color:var(--text-muted)">'+ag.role+'</div>'+
-      (st ? '<div style="font-size:10px;color:'+stCol+';font-weight:600;margin-top:2px">'+stLabel+'</div>' : '')+
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-top:3px;font-size:10px;color:'+stCol+';font-weight:600">'+
+        '<span>'+stLabel+'</span>'+
+        (conf ? '<span style="font-family:var(--font-mono);color:var(--text-muted)">'+conf+'%</span>' : '')+
+      '</div>'+
+      '<div class="council-conf-track"><div class="council-conf-fill" style="width:'+(isThinking ? 45 : conf)+'%;background:'+ag.color+'"></div></div>'+
       '</div></div>';
   }).join('');
 }
 
-function _setGauge(score) {
-  const needle = document.getElementById('council-gauge-needle');
-  const label  = document.getElementById('council-net-score');
-  if (needle) needle.style.left = (50 + Math.min(1, Math.max(-1, score)) * 48) + '%';
-  if (label)  label.textContent = 'net ' + (score >= 0 ? '+' : '') + score.toFixed(2);
+function _renderSnapshotCard(snap) {
+  const card = document.getElementById('council-snapshot-card');
+  const body = document.getElementById('council-snapshot-body');
+  const srcEl = document.getElementById('council-snapshot-src');
+  if (!card || !body) return;
+  if (!snap || typeof snap.last_price !== 'number') {
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = 'block';
+  if (srcEl) srcEl.textContent = _escHtml(snap.data_source || 'live');
+  const chg = Number(snap.change_24h_pct || 0);
+  const chgCol = chg >= 0 ? '#34d399' : '#f87171';
+  body.innerHTML =
+    '<div style="display:flex;justify-content:space-between;align-items:baseline;margin-bottom:6px">'+
+      '<span style="font-size:15px;font-weight:700;font-family:var(--font-mono)">'+_escHtml(String(snap.last_price))+'</span>'+
+      '<span style="font-size:11px;font-weight:600;color:'+chgCol+'">'+(chg>=0?'+':'')+chg.toFixed(2)+'%</span>'+
+    '</div>'+
+    '<div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 8px;font-size:11px">'+
+      '<div><span class="text-muted">Trend:</span> <strong>'+_escHtml(snap.trend_bias||'—')+'</strong></div>'+
+      '<div><span class="text-muted">Regime:</span> <strong>'+_escHtml(snap.regime||'—')+'</strong></div>'+
+      '<div><span class="text-muted">RSI(14):</span> <span class="mono">'+_escHtml(String(snap.rsi14??'—'))+'</span></div>'+
+      '<div><span class="text-muted">ADX(14):</span> <span class="mono">'+_escHtml(String(snap.adx14??'—'))+'</span></div>'+
+      '<div><span class="text-muted">ATR%:</span> <span class="mono">'+_escHtml(String(snap.atr_pct??'—'))+'%</span></div>'+
+      '<div><span class="text-muted">EMA200:</span> <span class="mono">'+_escHtml(String(snap.ema200??'—'))+'</span></div>'+
+      '<div><span class="text-muted">Supp:</span> <span class="mono">'+_escHtml(String(snap.support??'—'))+'</span></div>'+
+      '<div><span class="text-muted">Res:</span> <span class="mono">'+_escHtml(String(snap.resistance??'—'))+'</span></div>'+
+    '</div>';
 }
 
-function _showDecision(verdict) {
+function _setGauge(score, voteTally) {
+  const needle = document.getElementById('council-gauge-needle');
+  const label  = document.getElementById('council-net-score');
+  const sumEl  = document.getElementById('council-vote-summary');
+  if (needle) needle.style.left = (50 + Math.min(1, Math.max(-1, Number(score || 0))) * 48) + '%';
+  if (label)  label.textContent = 'net ' + (score >= 0 ? '+' : '') + Number(score || 0).toFixed(2);
+  if (sumEl) {
+    if (voteTally && (voteTally.yes || voteTally.no || voteTally.abstain)) {
+      sumEl.style.display = 'flex';
+      sumEl.innerHTML =
+        '<span class="text-green">YES: <strong>'+(voteTally.yes||0)+'</strong></span>'+
+        '<span class="text-red">NO: <strong>'+(voteTally.no||0)+'</strong></span>'+
+        '<span class="text-muted">ABSTAIN: <strong>'+(voteTally.abstain||0)+'</strong></span>';
+    } else {
+      sumEl.style.display = 'none';
+    }
+  }
+}
+
+function _showDecision(verdict, tradePlan, vetoReason) {
   const card  = document.getElementById('council-decision-card');
   const body  = document.getElementById('council-decision-body');
   const badge = document.getElementById('council-decision-badge');
@@ -3395,10 +3511,22 @@ function _showDecision(verdict) {
   const col   = rec === 'proceed' || rec === 'approve' ? '#34d399' : rec === 'avoid' || rec === 'reject' ? '#f87171' : '#fbbf24';
   const label = rec === 'proceed' || rec === 'approve' ? 'PROCEED' : rec === 'avoid' || rec === 'reject' ? 'AVOID' : 'HOLD';
   if (badge) { badge.textContent = label; badge.style.cssText = 'background:'+col+'22;color:'+col+';border:1px solid '+col+';border-radius:6px;padding:2px 8px;font-size:11px'; }
+  const planHtml = tradePlan ? (
+    '<div style="margin-top:10px;padding:8px;border-radius:6px;background:var(--bg-elevated);border:1px solid var(--border-subtle);font-size:11px">'+
+      '<div style="font-weight:700;margin-bottom:4px;color:var(--text-primary)">Advisory Plan ('+_escHtml(tradePlan.side)+' · '+_escHtml(tradePlan.horizon)+')</div>'+
+      '<div style="display:grid;grid-template-columns:1fr 1fr;gap:3px 6px;font-family:var(--font-mono)">'+
+        '<span>Entry: '+tradePlan.entry+'</span><span>Stop: '+tradePlan.stop+'</span>'+
+        '<span>Target: '+tradePlan.target+'</span><span>R:R: '+tradePlan.rr+'x</span>'+
+      '</div>'+
+      '<div style="margin-top:4px;font-size:10px;color:var(--text-muted)">Risk '+tradePlan.risk_pct+'% ($'+tradePlan.risk_amount+') · Advisory only</div>'+
+    '</div>'
+  ) : '';
+  const vetoHtml = vetoReason ? '<div style="margin-top:6px;padding:6px 8px;border-radius:6px;background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.35);color:#fca5a5;font-size:11px">🛑 '+_escHtml(vetoReason)+'</div>' : '';
   body.innerHTML =
     '<div style="font-size:20px;font-weight:700;color:'+col+';margin-bottom:4px">'+label+'</div>'+
     '<div style="font-size:11px;color:var(--text-muted);margin-bottom:8px">'+conf+'% confidence</div>'+
-    '<div style="font-size:12px;color:var(--text-secondary);line-height:1.5">'+(verdict.reasoning || '')+'</div>';
+    '<div style="font-size:12px;color:var(--text-secondary);line-height:1.5">'+_escHtml(verdict.reasoning || '')+'</div>'+
+    vetoHtml + planHtml;
   card.style.display = 'block';
 }
 
@@ -3421,7 +3549,7 @@ function _councilMsg(agentId, text, tags) {
     '<div style="display:grid;grid-template-columns:28px 1fr;gap:10px;margin-bottom:12px">'+
     _agentAvatar(ag, 28)+
     '<div style="background:var(--surface-2,#0d1320);border:1px solid var(--border-subtle);border-left:3px solid '+ag.color+';border-radius:8px;padding:9px 12px">'+
-    '<div style="display:flex;align-items:center;gap:6px;margin-bottom:4px;font-size:12px;color:var(--text-muted)">'+
+    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;font-size:12px;color:var(--text-muted)">'+
     '<strong style="color:var(--text-primary)">'+ag.name+'</strong><span>'+ag.role+'</span>'+tagsHtml+'</div>'+
     '<div style="font-size:13px;line-height:1.5;color:var(--text-secondary)">'+text+'</div>'+
     '</div></div>');
@@ -3436,21 +3564,37 @@ function _renderV2Debate(flow, debate) {
   const round1 = transcript.round1 || {};
   const round2 = transcript.round2 || {};
   const round3 = transcript.round3 || {};
-  const stances = {};
-  for (const [nm, d] of Object.entries(round1)) stances[nm] = d.stance || 'neutral';
-  _buildRoster(stances);
+  const rosterState = {};
+  for (const [nm, d] of Object.entries(round1)) rosterState[nm] = { ...d };
+  for (const [nm, d] of Object.entries(round3)) {
+    if (rosterState[nm]) rosterState[nm] = { ...rosterState[nm], ...d };
+  }
+  rosterState['Director'] = { recommendation: debate.recommendation, confidence: debate.confidence };
+  _buildRoster(rosterState, []);
+  _renderSnapshotCard(debate.market_snapshot);
   _councilSteps(4);
   const scoreMap = { proceed: 1, approve: 0.9, hold: 0, watch: 0.1, avoid: -0.9, reject: -1 };
-  _setGauge(scoreMap[(debate.recommendation || 'hold').toLowerCase()] || 0);
+  const netVal = typeof debate.weighted_net === 'number'
+    ? debate.weighted_net
+    : (scoreMap[(debate.recommendation || 'hold').toLowerCase()] || 0);
+  _setGauge(netVal, debate.vote_tally);
   if (debate.degraded && debate.error) {
     _councilMsg('Director', '⚠️ Provider notice: ' + _escHtml(debate.error), ['DEGRADED']);
+  }
+  if (debate.market_snapshot && debate.market_snapshot.last_price) {
+    const s = debate.market_snapshot;
+    _councilDivider('Brief — Market Context');
+    _councilMsg('Director',
+      'Loaded <strong>'+_escHtml(s.symbol||debate.symbol||'')+'</strong> H1 snapshot ('+_escHtml(s.data_source||'cache')+'): Price <strong>'+s.last_price+'</strong> ('+(s.change_24h_pct>=0?'+':'')+s.change_24h_pct+'%), Trend <strong>'+_escHtml(s.trend_bias)+'</strong>, RSI '+s.rsi14+', ADX '+s.adx14+', Regime <strong>'+_escHtml(s.regime)+'</strong>.',
+      ['BRIEF', _escHtml(debate.direction||'research').toUpperCase()]
+    );
   }
   if (Object.keys(round1).length) {
     _councilDivider('Round 1 — Analysis');
     for (const [nm, d] of Object.entries(round1)) {
       const tags = [String(d.stance || 'neutral').toUpperCase()];
       if (d.confidence != null) tags.push(d.confidence + '% conf');
-      if (d.provider) tags.push(d.provider);
+      if (d.provider) tags.push(_escHtml(d.provider));
       const pts = (d.key_points || []).slice(0, 3).map(p => '• ' + _escHtml(p)).join('<br>');
       const body = _escHtml(d.analysis || d.content || '[no data]') + (pts ? '<div style="margin-top:6px;font-size:11px;color:var(--text-muted)">' + pts + '</div>' : '');
       _councilMsg(nm, body, tags);
@@ -3459,74 +3603,189 @@ function _renderV2Debate(flow, debate) {
   if (Object.keys(round2).length) {
     _councilDivider('Round 2 — Cross-Examination');
     for (const [nm, d] of Object.entries(round2)) {
-      _councilMsg(nm, _escHtml(d.challenge || d.content || '[no data]'), (d.targets || []).map(t => _escHtml(t)));
+      const tags = (d.targets || []).map(t => _escHtml(t));
+      if (d.severity) tags.unshift(String(d.severity).toUpperCase());
+      _councilMsg(nm, _escHtml(d.challenge || d.content || '[no data]'), tags);
     }
   }
   if (Object.keys(round3).length) {
-    _councilDivider('Round 3 — Rebuttals');
+    _councilDivider('Round 3 — Rebuttals & Stance Updates');
     for (const [nm, d] of Object.entries(round3)) {
-      _councilMsg(nm, _escHtml(d.rebuttal || d.content || d.analysis || '[no data]'), d.revised_stance ? [String(d.revised_stance).toUpperCase()] : []);
+      const tags = [];
+      if (d.revised_stance) tags.push(String(d.revised_stance).toUpperCase());
+      if (d.flipped) tags.push('FLIPPED: ' + _escHtml(d.flipped));
+      _councilMsg(nm, _escHtml(d.rebuttal || d.content || d.analysis || '[no data]'), tags);
     }
+  }
+  if (debate.votes && Object.keys(debate.votes).length) {
+    _councilDivider('Round 4 — Weighted Vote');
+    const pills = Object.entries(debate.votes).map(([nm, v]) => {
+      const col = v.vote === 'YES' ? '#34d399' : v.vote === 'NO' ? '#f87171' : '#94a3b8';
+      return '<span class="council-vote-pill" style="color:'+col+';border-color:'+col+'55;background:'+col+'18">'+_escHtml(_agentInfo(nm).name)+': '+_escHtml(v.vote)+' ('+v.confidence+'% · '+v.weight+'x)</span>';
+    }).join(' ');
+    _councilMsg('Director', '<div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:4px">'+pills+'</div><div style="font-size:11px;color:var(--text-muted)">Weighted net conviction: <strong>'+(netVal>=0?'+':'')+netVal.toFixed(2)+'</strong></div>', ['VOTE']);
   }
   _councilDivider('Director Verdict');
   const dTags = [(verdict.recommendation || 'hold').toUpperCase(), (verdict.confidence || 0) + '% conf'];
+  if (debate.vetoed) dTags.push('RISK VETO');
   if (debate.dissent) dTags.push('Dissent noted');
   const vBody = _escHtml(verdict.reasoning || 'Debate concluded.') +
     (debate.dissent ? '<div style="margin-top:6px;font-size:11px;color:#fbbf24"><strong>Dissent:</strong> ' + _escHtml(debate.dissent) + '</div>' : '');
   _councilMsg('Director', vBody, dTags);
-  _showDecision(verdict);
+  _showDecision(verdict, debate.trade_plan, debate.veto_reason);
+}
+
+function resetCouncilUI() {
+  const inp = document.getElementById('council-topic-input');
+  if (inp) inp.value = '';
+  loadCouncil();
 }
 
 async function runCouncilAssessment(topic) {
   topic = (topic || 'market').trim();
   const flow = document.getElementById('council-flow');
   if (!flow) return;
+  const side = document.getElementById('council-side-select')?.value || 'research';
+  const horizon = document.getElementById('council-horizon-select')?.value || 'Swing';
+  const style = document.getElementById('council-style-select')?.value || 'bal';
+  const runBtn = document.getElementById('council-run-btn');
+  const liveStatus = document.getElementById('council-live-status');
+
+  const _setBusy = (busy, txt) => {
+    if (runBtn) {
+      runBtn.disabled = busy;
+      runBtn.innerHTML = busy ? _aiDotsHtml('Running') : '🎙 Run Assessment';
+    }
+    if (liveStatus) {
+      liveStatus.style.display = busy ? 'inline-flex' : 'none';
+      liveStatus.innerHTML = busy ? _aiDotsHtml(txt || 'Council convening') : '';
+    }
+  };
+
   flow.innerHTML = '';
-  _buildRoster({});
+  const seatState = {};
+  const thinkingSet = new Set();
+  _buildRoster(seatState, []);
+  _renderSnapshotCard(null);
   _councilSteps(0);
   _setGauge(0);
   const decCard = document.getElementById('council-decision-card');
   if (decCard) decCard.style.display = 'none';
   const badge = document.getElementById('council-decision-badge');
-  if (badge) { badge.textContent = '—'; badge.removeAttribute('style'); badge.className = 'badge badge-blue'; }
+  if (badge) { badge.textContent = 'LIVE'; badge.className = 'badge badge-amber'; badge.removeAttribute('style'); }
   _councilDivider('Brief');
-  _councilMsg('Director', 'Council convened. Topic: ' + _escHtml(topic) + '. Agents, deliver your independent assessments.', []);
-  _councilSteps(1);
+  _councilMsg('Director', 'Council convened on <strong>' + _escHtml(topic) + '</strong> (' + _escHtml(side.toUpperCase()) + ' · ' + _escHtml(horizon) + '). Loading market context…', []);
+  _setBusy(true, 'Loading market snapshot');
+
+  const payload = { topic, context: { side, horizon, style } };
+
   try {
-    const resp = await fetch(_councilUrl('/api/council/assess'), {
+    // 1. Try live async + SSE stream endpoint first
+    const startResp = await fetch(_councilEndpoint('/api/council/assess_async'), {
       method: 'POST',
       headers: _apiHeaders(),
-      body: JSON.stringify({ topic: topic, context: {} })
+      body: JSON.stringify(payload),
+    });
+    if (startResp.ok) {
+      const { run_id } = await startResp.json();
+      await new Promise((resolve, reject) => {
+        let r1Shown = false, r2Shown = false, r3Shown = false;
+        const es = new EventSource(_councilEndpoint('/api/council/stream/' + encodeURIComponent(run_id)));
+        const finish = (fn) => { try { es.close(); } catch(_) {} fn(); };
+        es.onmessage = (msg) => {
+          let ev;
+          try { ev = JSON.parse(msg.data); } catch(_) { return; }
+          const st = ev.stage;
+          if (st === 'brief_ready') {
+            _renderSnapshotCard(ev.snapshot);
+            if (ev.snapshot && ev.snapshot.last_price) {
+              _councilMsg('Director', 'Snapshot ('+_escHtml(ev.snapshot.data_source||'live')+'): <strong>'+ev.snapshot.last_price+'</strong> | Trend '+_escHtml(ev.snapshot.trend_bias||'?')+' | RSI '+ev.snapshot.rsi14+' | Regime '+_escHtml(ev.snapshot.regime||'?'), ['SNAPSHOT']);
+            }
+          } else if (st === 'round1_start') {
+            _councilSteps(1);
+            _setBusy(true, 'Round 1 analysis');
+            (ev.agents || []).forEach(a => thinkingSet.add(a));
+            _buildRoster(seatState, [...thinkingSet]);
+            if (!r1Shown) { _councilDivider('Round 1 — Independent Analysis'); r1Shown = true; }
+          } else if (st === 'agent_start') {
+            if (ev.round === 2 && !r2Shown) { _councilSteps(2); _setBusy(true, 'Round 2 cross-exam'); _councilDivider('Round 2 — Cross-Examination'); r2Shown = true; }
+            if (ev.round === 3 && !r3Shown) { _councilSteps(2); _setBusy(true, 'Round 3 rebuttals'); _councilDivider('Round 3 — Rebuttals'); r3Shown = true; }
+            if (ev.agent) thinkingSet.add(ev.agent);
+            _buildRoster(seatState, [...thinkingSet]);
+          } else if (st === 'agent_done') {
+            const ag = ev.agent;
+            const d = ev.data || {};
+            if (ag) thinkingSet.delete(ag);
+            if (ag) seatState[ag] = { ...(seatState[ag] || {}), ...d, status: 'done' };
+            _buildRoster(seatState, [...thinkingSet]);
+            if (ev.round === 1) {
+              const tags = [String(d.stance || 'neutral').toUpperCase()];
+              if (d.confidence != null) tags.push(d.confidence + '% conf');
+              if (d.provider) tags.push(_escHtml(d.provider));
+              const pts = (d.key_points || []).slice(0, 3).map(p => '• ' + _escHtml(p)).join('<br>');
+              _councilMsg(ag, _escHtml(d.analysis || '[no data]') + (pts ? '<div style="margin-top:6px;font-size:11px;color:var(--text-muted)">'+pts+'</div>' : ''), tags);
+            } else if (ev.round === 2) {
+              _councilMsg(ag, _escHtml(d.challenge || '[no data]'), (d.targets || []).map(t => _escHtml(t)));
+            } else if (ev.round === 3) {
+              const tags = d.flipped ? ['FLIPPED: ' + _escHtml(d.flipped)] : [];
+              _councilMsg(ag, _escHtml(d.rebuttal || '[no data]'), tags);
+            }
+          } else if (st === 'vote_ready') {
+            _councilSteps(3);
+            _setBusy(true, 'Tallying weighted votes');
+            _setGauge(ev.weighted_net, ev.vote_tally);
+          } else if (st === 'director_start') {
+            _councilSteps(4);
+            _setBusy(true, 'Director synthesising verdict');
+            thinkingSet.add('Director');
+            _buildRoster(seatState, [...thinkingSet]);
+          } else if (st === 'completed' || st === 'director_done') {
+            if (ev.result) _renderV2Debate(flow, ev.result);
+            if (st === 'completed') finish(resolve);
+          } else if (st === 'error') {
+            finish(() => reject(new Error(ev.error || 'Council stream error')));
+          }
+        };
+        es.onerror = async () => {
+          // Stream dropped — check polling status once before failing
+          try {
+            const stResp = await fetch(_councilEndpoint('/api/council/assess_status/' + encodeURIComponent(run_id)));
+            if (stResp.ok) {
+              const stJson = await stResp.json();
+              if (stJson.status === 'completed' && stJson.result) {
+                _renderV2Debate(flow, stJson.result);
+                return finish(resolve);
+              }
+            }
+          } catch(_) {}
+          finish(() => reject(new Error('Council live stream disconnected')));
+        };
+      });
+      _updateCouncilProviderBadges();
+      return;
+    }
+
+    // 2. Fallback to synchronous POST
+    const resp = await fetch(_councilEndpoint('/api/council/assess'), {
+      method: 'POST',
+      headers: _apiHeaders(),
+      body: JSON.stringify(payload),
     });
     if (!resp.ok) throw new Error('Council server returned ' + resp.status);
     const data = await resp.json();
-    if (data.transcript && (data.transcript.round1 || data.transcript.round2 || data.transcript.round3)) {
-      _renderV2Debate(flow, data);
-    } else {
-      _councilSteps(4);
-      const views = data.agent_views || {};
-      if (Object.keys(views).length) {
-        _councilDivider('Round 1 — Agent Views');
-        for (const [nm, stance] of Object.entries(views)) {
-          _councilMsg(nm, 'Stance on ' + _escHtml(topic) + ': ' + _escHtml((stance || 'neutral').toUpperCase()), [_escHtml(stance || 'neutral')]);
-        }
-        _buildRoster(views);
-      }
-      _councilDivider('Director Verdict');
-      _councilMsg('Director', _escHtml(data.reasoning || 'Assessment complete.'), [_escHtml((data.recommendation || 'hold').toUpperCase())]);
-      const scoreMap = { proceed: 1, approve: 0.9, hold: 0, watch: 0.1, avoid: -0.9, reject: -1 };
-      _setGauge(scoreMap[(data.recommendation || 'hold').toLowerCase()] || 0);
-      _showDecision({ recommendation: data.recommendation, confidence: data.confidence, reasoning: data.reasoning });
-    }
+    _renderV2Debate(flow, data);
     _updateCouncilProviderBadges();
   } catch(e) {
-    _councilMsg('Director', 'Council unavailable: ' + _escHtml(e.message) + '. Make sure the bot is running.', ['ERROR']);
+    _councilMsg('Director', 'Council unavailable: ' + _escHtml(e.message) + '. Make sure the server is running.', ['ERROR']);
+    if (badge) { badge.textContent = 'ERR'; badge.className = 'badge badge-red'; }
+  } finally {
+    _setBusy(false, '');
   }
 }
 
 async function _updateCouncilProviderBadges() {
   try {
-    const r = await fetch(_councilUrl('/api/council/providers'),
+    const r = await fetch(_councilEndpoint('/api/council/providers'),
       { signal: AbortSignal.timeout(3000) });
     if (!r.ok) throw new Error('no server');
     const pdata = await r.json();
@@ -3625,7 +3884,7 @@ async function loadCouncil() {
   } else {
     let rendered = false;
     try {
-      const r2 = await fetch(_councilUrl('/api/council/last'), { signal: AbortSignal.timeout(3000) });
+      const r2 = await fetch(_councilEndpoint('/api/council/last'), { signal: AbortSignal.timeout(3000) });
       if (r2.ok) {
         const ld = await r2.json();
         if (ld && ld.transcript) { _renderV2Debate(flow, ld); rendered = true; }
@@ -3969,7 +4228,7 @@ function _renderOptimizerWorkflow(reviewObj) {
     const isThinking = st.status === 'thinking';
     const isDone = st.status === 'done';
     const pill = isThinking
-      ? '<span class="badge badge-amber">🧠 Thinking…</span>'
+      ? '<span class="badge badge-amber">Thinking <span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span></span>'
       : isDone
         ? (role === 'Director'
             ? `<span class="badge badge-green">${_escHtml((st.recommendation || 'DONE').toUpperCase())} · ${st.confidence ?? 0}%</span>`
@@ -3984,7 +4243,7 @@ function _renderOptimizerWorkflow(reviewObj) {
         </div>
         ${st.provider ? `<div class="text-muted" style="font-size:10px;margin-bottom:4px">Provider: ${_escHtml(st.provider)}</div>` : ''}
         <div style="font-size:12px;color:var(--text-secondary);line-height:1.45">
-          ${isThinking ? 'Analyzing strategy code, backtest metrics &amp; regime stability…' : _escHtml(st.analysis || st.summary || (isDone ? 'Completed.' : 'Waiting to start…'))}
+          ${isThinking ? 'Analyzing strategy code, backtest metrics &amp; regime stability <span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span>' : _escHtml(st.analysis || st.summary || (isDone ? 'Completed.' : 'Waiting to start…'))}
         </div>
         ${kp ? `<ul style="margin:6px 0 0 16px;font-size:11px;color:var(--text-muted)">${kp}</ul>` : ''}
       </div>
@@ -4041,7 +4300,7 @@ async function runOptimizerAnalysis(strategyId) {
   const checkedIds = strategyId ? [strategyId] : Array.from(document.querySelectorAll('.opt-strat-chk:checked')).map(el => el.value);
   window._optTargetSid = checkedIds.length === 1 ? checkedIds[0] : '';
   box.style.display = 'block';
-  if (badge) { badge.className = 'badge badge-amber'; badge.textContent = 'Running Live Agents…'; }
+  if (badge) { badge.className = 'badge badge-amber'; badge.innerHTML = 'Running Live Agents <span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span>'; }
   _optAgentState = {
     QuantAnalyst: { status: 'waiting' },
     RiskManager: { status: 'waiting' },
@@ -4140,7 +4399,7 @@ function initChat() {
     msgs.innerHTML += `
       <div class="chat-msg" id="${typingId}">
         <div class="chat-msg-avatar ai">J</div>
-        <div><div class="chat-msg-bubble text-muted"><span style="animation:blink 1s infinite">▊</span> Jarvis thinking...</div></div>
+        <div><div class="chat-msg-bubble text-muted" style="display:inline-flex;align-items:center;gap:8px"><span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span><span>Jarvis thinking</span></div></div>
       </div>
     `;
     msgs.scrollTop = msgs.scrollHeight;
@@ -4634,7 +4893,7 @@ function renderStrategyDetail(s) {
       </div>
       <div id="sd-edit-status" style="display:none;font-size:11px;margin-bottom:8px;padding:7px 9px;border-radius:var(--radius)"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn btn-primary btn-sm" style="flex:1;justify-content:center" onclick="saveStrategyEdits('${_escHtml(s.id)}')">
+        <button id="sd-save-btn" class="btn btn-primary btn-sm" style="flex:1;justify-content:center" onclick="saveStrategyEdits('${_escHtml(s.id)}')">
           <i data-lucide="save" width="13" height="13"></i>&nbsp; Save Settings
         </button>
         ${s.live_ready
@@ -4662,11 +4921,14 @@ function _sdMsg(ok, msg) {
 }
 
 async function saveStrategyEdits(sid) {
+  const saveBtn = document.getElementById('sd-save-btn');
   const riskRaw = (document.getElementById('sd-edit-risk')?.value || '').trim();
   const maxpos = parseInt(document.getElementById('sd-edit-maxpos')?.value) || 1;
   const tf = (document.getElementById('sd-edit-tf')?.value || '').trim();
   const market = (document.getElementById('sd-edit-market')?.value || '').trim();
   const inst = (document.getElementById('sd-edit-inst')?.value || '').trim();
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.innerHTML = _aiDotsHtml('Saving'); }
+  _sdMsg(true, 'Saving strategy settings…');
   try {
     const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid)), {
       method: 'PATCH',
@@ -4688,6 +4950,13 @@ async function saveStrategyEdits(sid) {
     DS.invalidate('getStrategies');
     if (typeof loadStrategies === 'function') loadStrategies();
   } catch (e) { _sdMsg(false, e.message); }
+  finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.innerHTML = '<i data-lucide="save" width="13" height="13"></i>&nbsp; Save Settings';
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+  }
 }
 
 async function toggleStrategyLiveReady(sid, makeLive) {
@@ -4862,11 +5131,25 @@ window.addEventListener('accountChanged', function(e) {
 
       <div id="sc-status" style="display:none;padding:12px 14px;border-radius:var(--radius);font-size:13px;line-height:1.5"></div>
 
-      <!-- STEP 1: AI Converter Workspace (must convert & verify before entering Validate & Save) -->
+      <!-- STEP 1: AI Forge & Converter Workspace (4-agent closed loop -> Verified Code) -->
       <div id="sc-step-ai" class="crave-modal-section" style="display:none">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
           <div class="crave-modal-section-title" style="margin:0">2 · AI Studio Input (Rules, PineScript or Multi-File Code)</div>
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <select id="sc-ai-mode" class="crave-select" style="width:auto;padding:4px 8px;font-size:11.5px" data-tip="4-Agent Forge runs Architect -> Researcher -> Build & Nudge Loop -> System Auditor">
+              <option value="forge" selected>4-Agent Forge Loop</option>
+              <option value="fast">Fast Single-Agent</option>
+            </select>
+            <select id="sc-ai-loops" class="crave-select" style="width:auto;padding:4px 8px;font-size:11.5px" data-tip="Maximum closed-loop optimization & audit iterations">
+              <option value="1">1 Loop</option>
+              <option value="2" selected>2 Loops</option>
+              <option value="3">3 Loops</option>
+            </select>
+            <label style="display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:#cbd5e1;padding:3px 7px;border-radius:6px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);cursor:pointer"
+              data-tip="Query Tavily & arXiv quant papers before generating code">
+              <input type="checkbox" id="sc-ai-online" style="accent-color:#6366f1;width:13px;height:13px">
+              Online Research
+            </label>
             <select id="sc-ai-kind" class="crave-select" style="width:auto;padding:4px 8px;font-size:11.5px" data-tip="Choose input source format or auto-detect">
               <option value="auto" selected>Auto-Detect Input</option>
               <option value="english">Plain-English Rules</option>
@@ -4881,11 +5164,40 @@ window.addEventListener('accountChanged', function(e) {
           </div>
         </div>
         <div id="sc-ai-files-chip" style="display:none;font-size:11.5px;color:#93c5fd;padding:6px 10px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.28);border-radius:8px"></div>
-        <textarea id="sc-ai-source" rows="10" class="crave-textarea"
+        <textarea id="sc-ai-source" rows="7" class="crave-textarea"
           style="font-family:var(--font-mono);font-size:12px;line-height:1.6;resize:vertical"
-          placeholder="Describe your strategy rules in plain English, OR paste PineScript / external Python code, OR load multiple files above...&#10;&#10;On Convert &amp; Verify, AI generates causal CRAVE Python code, verifies AST + Look-ahead + Live Parity, and opens the Save step automatically."></textarea>
+          placeholder="Describe your strategy rules in plain English, OR paste PineScript / external Python code, OR load multiple files above...&#10;&#10;4-Agent Forge Loop runs: 1. RequirementArchitect (clarifies &amp; fills gaps) → 2. ModelResearcher (market telemetry &amp; params) → 3. StrategyBuilder &amp; Parameter Nudger (IS test loop) → 4. SystemAuditor (overall algorithm check)."></textarea>
+
+        <!-- Live 4-Agent Forge Pipeline & Output View -->
+        <div id="sc-forge-live-panel" class="forge-live-panel" style="display:none">
+          <div class="forge-pipeline" id="sc-forge-pipeline"></div>
+          <div class="forge-kpi-grid" id="sc-forge-kpis" style="display:none"></div>
+          <div id="sc-forge-tabs-wrap" style="display:none">
+            <div class="forge-tabs" id="sc-forge-tabs">
+              <button type="button" class="forge-tab active" onclick="_switchForgeTab('plan')">Plan &amp; Specs</button>
+              <button type="button" class="forge-tab" onclick="_switchForgeTab('research')">Research &amp; Params</button>
+              <button type="button" class="forge-tab" onclick="_switchForgeTab('loop')">Test &amp; Nudge Loop</button>
+              <button type="button" class="forge-tab" onclick="_switchForgeTab('audit')">System Audit</button>
+            </div>
+            <div class="forge-tab-body" id="sc-forge-tab-body"></div>
+          </div>
+          <div id="sc-forge-actions" style="display:none;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-top:6px;border-top:1px solid rgba(255,255,255,0.08)">
+            <span id="sc-forge-verdict-line" style="font-size:12px;font-weight:600"></span>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" id="sc-forge-save-bt-btn" class="btn btn-secondary btn-sm" onclick="saveAndBacktestForgedStrategy()"
+                style="border-color:rgba(16,185,129,0.45);color:#34d399"
+                data-tip="Save strategy directly and queue full P1-P8 pipeline backtest">
+                <i data-lucide="play" width="13" height="13"></i> Save &amp; Run Full Backtest
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="openStrategyWizardStep('code', 'ai')">
+                Inspect Verified Code &amp; Save <i data-lucide="arrow-right" width="13" height="13"></i>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div class="crave-field-hint">
-          Note: External scripts cannot skip straight to Save — click <strong>Convert &amp; Verify</strong> to compile &amp; verify against CRAVE's strategy contract first.
+          Note: External scripts run through AST, causality, live parity, real IS telemetry checks &amp; parameter nudging before Save.
         </div>
       </div>
 
@@ -5135,6 +5447,8 @@ function openStrategyWizardStep(step, fromStep) {
   const titleEl    = document.getElementById('sc-modal-title');
   const subEl      = document.getElementById('sc-modal-sub');
   const loadPyWrap = document.getElementById('sc-load-py-wrap');
+  const modalBox   = document.querySelector('#strategy-creator-overlay .crave-modal');
+  if (modalBox) modalBox.classList.toggle('forge-wide', _scWizardStep === 'ai');
 
   if (stepChoose) stepChoose.style.display = (_scWizardStep === 'choose') ? 'flex' : 'none';
   if (metaWrap)   metaWrap.style.display   = (_scWizardStep === 'choose') ? 'none' : 'flex';
@@ -5286,6 +5600,172 @@ function downloadStrategyPy() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+let _forgeLastResult = null;
+let _forgeActiveTab = 'plan';
+
+const _FORGE_STAGES = [
+  { key: 'architect', num: '1', label: 'Architect',      sub: 'Requirements & plan' },
+  { key: 'research',  num: '2', label: 'Researcher',     sub: 'Models & IS telemetry' },
+  { key: 'build',     num: '3', label: 'Build & Nudge',  sub: 'Code + IS test loop' },
+  { key: 'audit',     num: '4', label: 'System Audit',   sub: 'Algorithm & parity' },
+];
+
+function _renderForgePipeline(states, activeKey, loopLabel) {
+  const wrap = document.getElementById('sc-forge-pipeline');
+  if (!wrap) return;
+  wrap.innerHTML = _FORGE_STAGES.map(st => {
+    const stInfo = (states && states[st.key]) || {};
+    const status = st.key === activeKey ? 'active' : (stInfo.status || 'idle');
+    const badge = status === 'active'
+      ? _aiDotsHtml(loopLabel && (st.key === 'build' || st.key === 'audit') ? loopLabel : 'Working')
+      : status === 'done' ? '<span style="color:#34d399">✓ Done</span>'
+      : status === 'warn' ? '<span style="color:#fbbf24">! Review</span>'
+      : '<span style="color:#64748b">Queued</span>';
+    const subTxt = _escHtml(stInfo.detail || st.sub);
+    return `<div class="forge-step ${status}">
+      <div class="forge-step-head"><span>${st.num}. ${st.label}</span><span>${badge}</span></div>
+      <div class="forge-step-sub">${subTxt}</div>
+    </div>`;
+  }).join('');
+}
+
+function _switchForgeTab(tab) {
+  _forgeActiveTab = tab || 'plan';
+  const tabs = document.querySelectorAll('#sc-forge-tabs .forge-tab');
+  const keys = ['plan', 'research', 'loop', 'audit'];
+  tabs.forEach((btn, idx) => btn.classList.toggle('active', keys[idx] === _forgeActiveTab));
+  _renderForgeTabBody();
+}
+
+function _renderForgeTabBody() {
+  const body = document.getElementById('sc-forge-tab-body');
+  if (!body || !_forgeLastResult) return;
+  const r = _forgeLastResult;
+  if (_forgeActiveTab === 'plan') {
+    const a = r.architect || {};
+    const p = a.plan || {};
+    const listHtml = (arr) => (arr && arr.length) ? arr.map(x => `<div>• ${_escHtml(String(x))}</div>`).join('') : '<div style="color:#64748b">None flagged</div>';
+    body.innerHTML = `
+      <div class="forge-box"><div class="forge-box-title">Clarified Strategy Architecture (${_escHtml(a.archetype || 'hybrid')})</div>
+        <div><strong>Long:</strong> ${_escHtml(p.entry_long || '—')}</div>
+        <div><strong>Short:</strong> ${_escHtml(p.entry_short || '—')}</div>
+        <div><strong>Regime Guard:</strong> ${_escHtml(p.regime_filter || '—')}</div>
+        <div><strong>Exit &amp; Risk:</strong> ${_escHtml(p.exit_and_risk || '—')}</div>
+        <div><strong>Cooldown / Cadence:</strong> ${_escHtml(p.cooldown_and_frequency || '—')}</div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <div class="forge-box"><div class="forge-box-title">Missing Items Detected &amp; Clarified</div>${listHtml([...(a.missing_detected || []), ...(a.clarification_notes || [])])}</div>
+        <div class="forge-box"><div class="forge-box-title">Safeguards Injected</div>${listHtml(a.added_safeguards)}</div>
+      </div>`;
+  } else if (_forgeActiveTab === 'research') {
+    const res = r.research || {};
+    const tel = r.telemetry || {};
+    const pRows = (res.recommended_params || []).map(p =>
+      `<tr><td>${_escHtml(p.name)}</td><td>${_escHtml(String(p.default))}</td><td>[${_escHtml(String(p.lo))}, ${_escHtml(String(p.hi))}]</td><td>${_escHtml(p.rationale || '')}</td></tr>`
+    ).join('');
+    const onlineRows = (res.online_sources || []).map(s => {
+      const safeUrl = /^https?:\/\//i.test(String(s.url || '')) ? _escHtml(s.url) : '';
+      const titleHtml = safeUrl
+        ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;text-decoration:underline">${_escHtml(s.title || s.url)}</a>`
+        : `<strong>${_escHtml(s.title || '')}</strong>`;
+      return `<div style="padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.05)">
+        <span class="badge badge-muted" style="font-size:9px;margin-right:6px">${_escHtml(s.source_type || 'web')}</span>${titleHtml}
+        ${s.snippet ? `<div style="font-size:11px;color:#94a3b8;margin-top:2px">${_escHtml(s.snippet)}</div>` : ''}
+      </div>`;
+    }).join('');
+    body.innerHTML = `
+      <div class="forge-box"><div class="forge-box-title">IS Market Telemetry (${_escHtml(tel.symbol || r.symbol || '?')} · ${_escHtml(tel.data_source || 'none')})</div>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;font-family:var(--font-mono)">
+          <span>IS Range: ${_escHtml(tel.is_range || '—')} (${tel.bars_is || 0} bars)</span>
+          <span>Median ATR: ${_escHtml(String(tel.median_atr14 ?? '—'))} (${_escHtml(String(tel.median_atr_pct ?? '—'))}%)</span>
+          <span>Spread: ${_escHtml(String(tel.median_spread ?? '—'))}</span>
+          <span>Rec Min SL%: ${_escHtml(String(tel.rec_min_sl_pct ?? '—'))}%</span>
+        </div>
+      </div>
+      <div class="forge-box"><div class="forge-box-title">Selected Model &amp; Rules</div>
+        <div><strong>Model:</strong> ${_escHtml(res.selected_model || '—')}</div>
+        <div><strong>Regime Coherence:</strong> ${_escHtml(res.regime_coherence_rule || '—')}</div>
+        <div><strong>Cost &amp; Spacing:</strong> ${_escHtml(res.cost_and_spacing_rule || '—')}</div>
+      </div>
+      ${onlineRows ? `<div class="forge-box"><div class="forge-box-title">Online Research Sources (Tavily / arXiv)</div>${onlineRows}</div>` : ''}
+      ${pRows ? `<div class="forge-box"><div class="forge-box-title">Research Parameter Priors</div><table class="forge-table"><thead><tr><th>Param</th><th>Default</th><th>Range</th><th>Rationale</th></tr></thead><tbody>${pRows}</tbody></table></div>` : ''}`;
+  } else if (_forgeActiveTab === 'loop') {
+    const iters = r.iterations || [];
+    const ev = r.best_is_eval || {};
+    const nudgeRows = (ev.nudge_trials || []).map(t => {
+      const isBest = ev.best_params && ev.best_params[t.param] === t.value && ev.improved_by_nudge;
+      return `<tr style="${isBest ? 'background:rgba(16,185,129,0.12);color:#6ee7b7' : ''}">
+        <td>${_escHtml(t.param)}</td><td>${_escHtml(t.delta)}</td><td>${t.trades}</td>
+        <td>${t.win_rate}%</td><td>${t.profit_factor}</td><td>${t.expectancy_r >= 0 ? '+' : ''}${t.expectancy_r}R</td>
+        <td>${t.max_dd_pct}%</td><td>${isBest ? '★ BEST' : ''}</td></tr>`;
+    }).join('');
+    const iterCards = iters.map(it => {
+      const bm = (it.is_eval && it.is_eval.best_metrics) || {};
+      const au = it.audit || {};
+      return `<div class="forge-box">
+        <div class="forge-box-title">Loop #${it.iteration} · ${_escHtml(it.class_name || '—')} · Audit ${au.score ?? 0}/100 (${_escHtml(au.verdict || '?')})${it.reverted_to_best ? ` · Reverted to #${it.reverted_to_best}` : ''}</div>
+        <div style="font-family:var(--font-mono)">IS Trades: ${bm.trades ?? '—'} · WR: ${bm.win_rate ?? '—'}% · PF: ${bm.profit_factor ?? '—'} · NetR: ${bm.expectancy_r ?? '—'} · CostR: ${bm.avg_cost_r ?? '—'}</div>
+        ${(au.blockers && au.blockers.length) ? `<div style="color:#fca5a5;margin-top:4px">Blockers: ${_escHtml(au.blockers.join('; '))}</div>` : ''}
+      </div>`;
+    }).join('');
+    body.innerHTML = iterCards + (nudgeRows
+      ? `<div class="forge-box"><div class="forge-box-title">IS Coordinate Parameter Nudge Matrix (Best Loop #${r.best_iteration || 1})</div>
+           <table class="forge-table"><thead><tr><th>Param</th><th>Nudge</th><th>Trades</th><th>WR</th><th>PF</th><th>Net R</th><th>MaxDD</th><th></th></tr></thead><tbody>${nudgeRows}</tbody></table></div>`
+      : '');
+  } else {
+    const au = r.best_audit || {};
+    const chkHtml = (au.checks || []).map(c =>
+      `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.05)">
+        <span>${c.ok ? '<span style="color:#34d399">✓</span>' : '<span style="color:#f87171">✗</span>'} <strong>${_escHtml(c.name)}</strong></span>
+        <span style="font-family:var(--font-mono);color:#94a3b8">${_escHtml(c.detail || '')}</span>
+      </div>`
+    ).join('');
+    const algoList = (au.algorithm_findings || []).map(x => `<div>• ${_escHtml(x)}</div>`).join('') || '<div style="color:#64748b">No critical algorithmic flaws detected.</div>';
+    body.innerHTML = `
+      <div class="forge-box"><div class="forge-box-title">System Health Checklist (Score ${au.score ?? 0}/100 · ${_escHtml(au.verdict || '?')})</div>${chkHtml}</div>
+      <div class="forge-box"><div class="forge-box-title">Algorithmic Findings &amp; Strengths</div>${algoList}
+        ${(au.strengths && au.strengths.length) ? `<div style="margin-top:6px;color:#6ee7b7"><strong>Strengths:</strong> ${_escHtml(au.strengths.join(' · '))}</div>` : ''}
+      </div>`;
+  }
+}
+
+function _renderForgeResult(data) {
+  _forgeLastResult = data;
+  const kpiWrap = document.getElementById('sc-forge-kpis');
+  const tabsWrap = document.getElementById('sc-forge-tabs-wrap');
+  const actWrap = document.getElementById('sc-forge-actions');
+  const verdEl = document.getElementById('sc-forge-verdict-line');
+  const ev = data.best_is_eval || {};
+  const bm = ev.best_metrics || {};
+  const au = data.best_audit || {};
+
+  if (kpiWrap) {
+    kpiWrap.style.display = 'grid';
+    const scCol = (au.score || 0) >= 75 ? '#34d399' : (au.score || 0) >= 55 ? '#fbbf24' : '#f87171';
+    kpiWrap.innerHTML = `
+      <div class="forge-kpi"><div class="forge-kpi-label">Audit Score</div><div class="forge-kpi-val" style="color:${scCol}">${au.score ?? 0}/100</div></div>
+      <div class="forge-kpi"><div class="forge-kpi-label">IS Trades</div><div class="forge-kpi-val">${ev.ran ? bm.trades : 'Synth'}</div></div>
+      <div class="forge-kpi"><div class="forge-kpi-label">Win Rate</div><div class="forge-kpi-val">${ev.ran ? bm.win_rate + '%' : '—'}</div></div>
+      <div class="forge-kpi"><div class="forge-kpi-label">Profit Factor</div><div class="forge-kpi-val">${ev.ran ? bm.profit_factor : '—'}</div></div>
+      <div class="forge-kpi"><div class="forge-kpi-label">IS Expectancy</div><div class="forge-kpi-val">${ev.ran ? ((bm.expectancy_r >= 0 ? '+' : '') + bm.expectancy_r + 'R') : '—'}</div></div>
+      <div class="forge-kpi"><div class="forge-kpi-label">Loops / Nudged</div><div class="forge-kpi-val">${data.loops_executed || 1} · ${ev.improved_by_nudge ? 'Yes' : 'Base'}</div></div>
+    `;
+  }
+  if (tabsWrap) { tabsWrap.style.display = 'block'; _switchForgeTab(_forgeActiveTab || 'plan'); }
+  if (actWrap && verdEl) {
+    actWrap.style.display = data.ok ? 'flex' : 'none';
+    const vCol = au.verdict === 'READY' ? '#34d399' : '#fbbf24';
+    verdEl.innerHTML = `<span style="color:${vCol}">● ${_escHtml(au.verdict || 'VERIFIED')}</span> · ${_escHtml(data.class_name || '')} (${data.elapsed_s || 0}s)`;
+  }
+  _renderForgePipeline({
+    architect: { status: 'done', detail: _escHtml((data.architect || {}).archetype || 'Plan ready') },
+    research:  { status: 'done', detail: _escHtml((data.telemetry || {}).data_source || 'Researched') },
+    build:     { status: data.ok ? 'done' : 'warn', detail: `Loop ${data.best_iteration || 1}/${data.loops_executed || 1}${ev.improved_by_nudge ? ' (Nudged)' : ''}` },
+    audit:     { status: au.verdict === 'READY' ? 'done' : 'warn', detail: `${au.verdict || '?'} (${au.score ?? 0}/100)` },
+  }, null, '');
+  if (typeof lucide !== 'undefined') lucide.createIcons();
+}
+
 async function runAiStrategyConverter() {
   const source = (document.getElementById('sc-ai-source')?.value || '').trim();
   if (!source) {
@@ -5298,54 +5778,186 @@ async function runAiStrategyConverter() {
   const instruments = (document.getElementById('sc-instruments')?.value || '').trim();
   const timeframe = document.getElementById('sc-timeframe')?.value || 'H1';
   const sourceKind = document.getElementById('sc-ai-kind')?.value || 'auto';
+  const mode = document.getElementById('sc-ai-mode')?.value || 'forge';
+  const maxLoops = parseInt(document.getElementById('sc-ai-loops')?.value || '2', 10) || 2;
+  const onlineResearch = !!document.getElementById('sc-ai-online')?.checked;
+  const instArr = instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [];
 
   const runBtn = document.getElementById('sc-ai-run-btn');
-  if (runBtn) { runBtn.disabled = true; runBtn.innerHTML = '<i data-lucide="loader-2" width="14" height="14"></i> Converting &amp; Verifying…'; }
-  _scStatus('info', 'Converting via AI Router and running AST + Causality + Live Parity checks…');
+  const livePanel = document.getElementById('sc-forge-live-panel');
+  if (mode === 'fast') {
+    if (livePanel) livePanel.style.display = 'none';
+    if (runBtn) { runBtn.disabled = true; runBtn.innerHTML = _aiDotsHtml('Converting & Verifying'); }
+    _scStatus('info', 'Converting via AI Router and running AST + Causality + Live Parity checks', true);
+    try {
+      const resp = await fetch(_apiUrl('/api/strategies/generate_code'), {
+        method: 'POST',
+        headers: _apiHeaders(),
+        body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr }),
+      });
+      const data = await resp.json();
+      if (data.code) {
+        const codeEl = document.getElementById('sc-code');
+        if (codeEl) codeEl.value = data.code;
+        _applyPyMetaToCreatorUI(data.code);
+      }
+      const badge = document.getElementById('sc-audit-badge');
+      const auditEl = document.getElementById('sc-audit-result');
+      if (resp.ok && data.ok) {
+        _scOriginSource = 'ai';
+        openStrategyWizardStep('code', 'ai');
+        if (badge) {
+          badge.style.display = 'inline-block';
+          badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
+          badge.textContent = `✓ Verified (${data.repair_attempts || 0} repairs · Live Parity)`;
+        }
+        if (auditEl) {
+          auditEl.style.display = 'block';
+          auditEl.style.cssText = 'display:block;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
+          auditEl.textContent = `Class: ${data.class_name} · Causality: OK (${data.causality?.samples || 0} slices) · Live Parity: ${data.live_parity}`;
+        }
+        _scStatus('success', `✓ Converted & verified ${data.class_name}. Review below and click Validate & Save Code.`);
+        _showToast(`AI converted & verified ${data.class_name}`, 'success', 4000);
+      } else {
+        _scStatus('error', `✗ ${data.error || 'Conversion failed — adjust rules and retry.'}`);
+        _showToast(data.error || 'AI conversion failed verification.', 'error', 5000);
+      }
+    } catch (err) {
+      _scStatus('error', `Network error: ${err.message}`);
+      _showToast(`Conversion error: ${err.message}`, 'error', 5000);
+    } finally {
+      if (runBtn) {
+        runBtn.disabled = false;
+        runBtn.innerHTML = '<i data-lucide="sparkles" width="14" height="14"></i> Convert &amp; Verify';
+        lucide.createIcons();
+      }
+    }
+    return;
+  }
 
-  try {
-    const resp = await fetch(_apiUrl('/api/strategies/generate_code'), {
-      method: 'POST',
-      headers: _apiHeaders(),
-      body: JSON.stringify({
-        name,
-        source,
-        source_kind: sourceKind,
-        timeframe,
-        market,
-        instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
-      }),
-    });
-    const data = await resp.json();
+  // ── 4-Agent Closed-Loop Strategy Forge (SSE Live Stream) ──────────────────
+  if (runBtn) { runBtn.disabled = true; runBtn.innerHTML = _aiDotsHtml('Forging Strategy'); }
+  _scStatus('info', 'Running 4-Agent Strategy Forge (Architect → Researcher → Build & Nudge → System Audit)', true);
+  if (livePanel) livePanel.style.display = 'flex';
+  const kpiW = document.getElementById('sc-forge-kpis');
+  const tabsW = document.getElementById('sc-forge-tabs-wrap');
+  const actW = document.getElementById('sc-forge-actions');
+  if (kpiW) kpiW.style.display = 'none';
+  if (tabsW) tabsW.style.display = 'none';
+  if (actW) actW.style.display = 'none';
+
+  const stageStates = { architect: { status: 'idle' }, research: { status: 'idle' }, build: { status: 'idle' }, audit: { status: 'idle' } };
+  _renderForgePipeline(stageStates, 'architect', 'Starting');
+
+  const _handleForgeDone = (data) => {
     if (data.code) {
       const codeEl = document.getElementById('sc-code');
       if (codeEl) codeEl.value = data.code;
       _applyPyMetaToCreatorUI(data.code);
     }
+    _renderForgeResult(data);
     const badge = document.getElementById('sc-audit-badge');
     const auditEl = document.getElementById('sc-audit-result');
-    if (resp.ok && data.ok) {
+    const au = data.best_audit || {};
+    if (data.ok) {
       _scOriginSource = 'ai';
-      openStrategyWizardStep('code', 'ai');
       if (badge) {
         badge.style.display = 'inline-block';
         badge.style.cssText = 'background:rgba(16,185,129,.15);color:#34d399;border:1px solid rgba(16,185,129,.3)';
-        badge.textContent = `✓ Verified (${data.repair_attempts || 0} repairs · Live Parity)`;
+        badge.textContent = `✓ Forge ${au.verdict || 'VERIFIED'} (${au.score ?? 0}/100 · Loop ${data.best_iteration || 1})`;
       }
       if (auditEl) {
         auditEl.style.display = 'block';
         auditEl.style.cssText = 'display:block;margin-top:6px;padding:10px 12px;border-radius:var(--radius);font-size:12px;line-height:1.6;font-family:var(--font-mono);white-space:pre-wrap;background:rgba(16,185,129,.08);border:1px solid rgba(16,185,129,.3);color:#34d399';
-        auditEl.textContent = `Class: ${data.class_name} · Causality: OK (${data.causality?.samples || 0} slices) · Live Parity: ${data.live_parity}`;
+        const bm = (data.best_is_eval || {}).best_metrics || {};
+        auditEl.textContent = `Class: ${data.class_name} · Parity: ${data.live_parity} · IS: ${bm.trades ?? '—'} trades, PF ${bm.profit_factor ?? '—'}, NetR ${bm.expectancy_r ?? '—'}`;
       }
-      _scStatus('success', `✓ Converted & verified ${data.class_name}. Review below and click Validate & Save Code.`);
-      _showToast(`AI converted & verified ${data.class_name}`, 'success', 4000);
+      _scStatus('success', `✓ 4-Agent Forge completed ${data.class_name} (Audit ${au.score ?? 0}/100). Inspect the output tabs or click "Inspect Verified Code & Save".`);
+      _showToast(`Strategy Forge verified ${data.class_name}`, 'success', 4000);
     } else {
-      _scStatus('error', `✗ ${data.error || 'Conversion failed — adjust rules and retry.'}`);
-      _showToast(data.error || 'AI conversion failed verification.', 'error', 5000);
+      _scStatus('error', `✗ ${data.error || 'Forge could not verify valid code — inspect Audit tab and refine.'}`);
+      _showToast(data.error || 'Strategy Forge failed verification.', 'error', 5000);
     }
+  };
+
+  try {
+    const startResp = await fetch(_apiUrl('/api/strategies/forge_async'), {
+      method: 'POST',
+      headers: _apiHeaders(),
+      body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, max_loops: maxLoops, online_research: onlineResearch }),
+    });
+    if (startResp.ok) {
+      const { run_id } = await startResp.json();
+      await new Promise((resolve, reject) => {
+        let curLoop = 1;
+        const es = new EventSource(_apiUrl('/api/strategies/forge_stream/' + encodeURIComponent(run_id)));
+        const done = (fn) => { try { es.close(); } catch(_) {} fn(); };
+        es.onmessage = (msg) => {
+          let ev;
+          try { ev = JSON.parse(msg.data); } catch(_) { return; }
+          const s = ev.stage;
+          if (s === 'architect_start') {
+            _renderForgePipeline(stageStates, 'architect', 'Clarifying');
+          } else if (s === 'architect_done') {
+            stageStates.architect = { status: 'done', detail: (ev.plan && ev.plan.archetype) ? `${ev.plan.archetype} (${ev.timeframe || ''})` : 'Plan ready' };
+            _renderForgePipeline(stageStates, 'research', 'Researching');
+          } else if (s === 'research_start') {
+            _renderForgePipeline(stageStates, 'research', 'Telemetry');
+          } else if (s === 'research_done') {
+            const tel = ev.telemetry || {};
+            stageStates.research = { status: 'done', detail: tel.available ? `${tel.bars_is} IS bars · Spread ${tel.median_spread}` : 'Priors ready' };
+            _renderForgePipeline(stageStates, 'build', 'Loop 1');
+          } else if (s === 'loop_start' || s === 'build_start') {
+            curLoop = ev.iteration || curLoop;
+            _renderForgePipeline(stageStates, 'build', `Loop ${curLoop}`);
+          } else if (s === 'test_start') {
+            _renderForgePipeline(stageStates, 'build', `Nudging #${curLoop}`);
+          } else if (s === 'test_done') {
+            const evi = ev.is_eval || {};
+            const bm = evi.best_metrics || {};
+            stageStates.build = { status: 'done', detail: evi.ran ? `#${curLoop}: ${bm.trades} tr · PF ${bm.profit_factor}` : 'Verified syntax' };
+            _renderForgePipeline(stageStates, 'audit', `Audit #${curLoop}`);
+          } else if (s === 'audit_start') {
+            _renderForgePipeline(stageStates, 'audit', `Auditing #${curLoop}`);
+          } else if (s === 'audit_done') {
+            const au = ev.audit || {};
+            stageStates.audit = { status: au.verdict === 'READY' ? 'done' : 'warn', detail: `${au.verdict || '?'} (${au.score ?? 0}/100)` };
+            _renderForgePipeline(stageStates, null, '');
+          } else if (s === 'completed' || s === 'forge_done') {
+            if (ev.result) _handleForgeDone(ev.result);
+            if (s === 'completed') done(resolve);
+          } else if (s === 'error') {
+            done(() => reject(new Error(ev.error || 'Forge stream failed')));
+          }
+        };
+        es.onerror = async () => {
+          try {
+            const stR = await fetch(_apiUrl('/api/strategies/forge_status/' + encodeURIComponent(run_id)));
+            if (stR.ok) {
+              const stJ = await stR.json();
+              if ((stJ.status === 'completed' || stJ.status === 'failed') && stJ.result) {
+                _handleForgeDone(stJ.result);
+                return done(resolve);
+              }
+            }
+          } catch(_) {}
+          done(() => reject(new Error('Forge live stream disconnected')));
+        };
+      });
+      return;
+    }
+
+    // Fallback to synchronous Forge endpoint
+    const resp = await fetch(_apiUrl('/api/strategies/forge'), {
+      method: 'POST',
+      headers: _apiHeaders(),
+      body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, max_loops: maxLoops, online_research: onlineResearch }),
+    });
+    const data = await resp.json();
+    _handleForgeDone(data);
   } catch (err) {
     _scStatus('error', `Network error: ${err.message}`);
-    _showToast(`Conversion error: ${err.message}`, 'error', 5000);
+    _showToast(`Forge error: ${err.message}`, 'error', 5000);
   } finally {
     if (runBtn) {
       runBtn.disabled = false;
@@ -5355,7 +5967,54 @@ async function runAiStrategyConverter() {
   }
 }
 
-function _scStatus(type, msg) {
+async function saveAndBacktestForgedStrategy() {
+  if (!_forgeLastResult || !_forgeLastResult.ok || !_forgeLastResult.code) {
+    _showToast('No verified strategy code ready to save.', 'warn', 3500);
+    return;
+  }
+  const btn = document.getElementById('sc-forge-save-bt-btn');
+  if (btn) { btn.disabled = true; btn.innerHTML = _aiDotsHtml('Saving & Queueing'); }
+  try {
+    const r = _forgeLastResult;
+    const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {
+      method: 'POST',
+      headers: _apiHeaders(),
+      body: JSON.stringify({
+        name: (document.getElementById('sc-name')?.value || '').trim() || r.name || r.class_name || 'Forged Strategy',
+        code: r.code,
+        market: r.market || 'auto',
+        instruments: r.instruments || [],
+        timeframe: r.timeframe || '1h',
+        risk_per_trade: parseFloat(document.getElementById('sc-risk')?.value || '1.0') || 1.0,
+        max_positions: parseInt(document.getElementById('sc-maxpos')?.value || '1', 10) || 1,
+        run_backtest: true,
+        days: 180,
+      }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || ('HTTP ' + resp.status));
+    const jids = (d.job_ids || []).map(x => `${x.symbol}: ${x.job_id}`).join(', ');
+    _scStatus('success', `✓ Saved ${d.class_name} (${d.id}) and queued P1–P8 backtest (${jids || 'queued'}).`);
+    _showToast(`Saved & queued P1–P8 backtest for ${d.class_name}`, 'success', 4500);
+    if (typeof DS !== 'undefined' && DS.invalidate) DS.invalidate('getStrategies');
+    if (typeof loadStrategies === 'function') loadStrategies();
+  } catch (err) {
+    _scStatus('error', `Save & Backtest failed: ${err.message}`);
+    _showToast(`Save error: ${err.message}`, 'error', 5000);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = '<i data-lucide="play" width="13" height="13"></i> Save &amp; Run Full Backtest';
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+  }
+}
+
+function _aiDotsHtml(label) {
+  return `<span style="display:inline-flex;align-items:center;gap:8px"><span>${_escHtml(label)}</span><span class="ai-dots" aria-hidden="true"><i></i><i></i><i></i></span></span>`;
+}
+
+function _scStatus(type, msg, loading = false) {
   const el = document.getElementById('sc-status');
   if (!el) return;
   el.style.display = 'block';
@@ -5365,7 +6024,11 @@ function _scStatus(type, msg) {
     info:    'background:linear-gradient(135deg,rgba(59,130,246,.16),rgba(15,23,42,.92));border:1px solid rgba(59,130,246,.35);border-left:3px solid #3b82f6;color:#93c5fd'
   };
   el.setAttribute('style', `display:block;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.5;box-shadow:0 8px 20px -6px rgba(0,0,0,0.5);${styles[type] || styles.info}`);
-  el.textContent = msg;
+  if (loading) {
+    el.innerHTML = _aiDotsHtml(msg);
+  } else {
+    el.textContent = msg;
+  }
 }
 
 async function submitStrategyCreator() {
@@ -5381,8 +6044,8 @@ async function submitStrategyCreator() {
   if (!code) { _scStatus('error', '⚠ Please provide Python strategy code first.'); return; }
 
   const btn = document.getElementById('sc-submit');
-  if (btn) { btn.disabled = true; btn.innerHTML = '⏳ Validating code…'; }
-  _scStatus('info', 'Running AST safety gate on your code…');
+  if (btn) { btn.disabled = true; btn.innerHTML = _aiDotsHtml('Validating & Saving'); }
+  _scStatus('info', 'Running AST safety gate & AI verification on your Python code', true);
 
   try {
     const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {

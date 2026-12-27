@@ -454,66 +454,84 @@ setTimeout(() => { console.log(JSON.stringify({ html: reportBox.innerHTML })); }
     assert res["html"] and "<img" not in res["html"], res["html"]
 
 
-def test_3_7_robustness_desk_escapes_xss_and_displays_real_labels_and_pbo():
-    html = (DASH / "robustness_desk.html").read_text(encoding="utf-8")
-    scripts = re.findall(r"<script(?:\s+[^>]*)?>(.*?)</script>", html, re.S)
-    inline_scripts = [s for s in scripts if s.strip()]
-    assert inline_scripts
-    js = "\n".join(inline_scripts)
+def test_3_7_backtest_page_integrates_mc_whatif_and_removes_standalone_desk():
+    assert not (DASH / "robustness_desk.html").exists(), "standalone robustness_desk.html must be removed"
+    bt_js = (DASH / "js" / "pages" / "backtest-page.js").read_text(encoding="utf-8")
+    assert "robustness-desk" not in bt_js and "robustness_desk" not in bt_js
 
-    script = f"""
+    clean_e2e = r"""
+const fs = require('fs');
 const vm = require('vm');
-const els = new Proxy({{}}, {{ get: (t, k) => (t[k] || (t[k] = {{ innerHTML: '', textContent: '', value: 'crave', checked: false, style: {{}}, addEventListener: () => {{}} }})) }});
-els['sims'].value = '500'; els['rf'].value = '0.01'; els['ruin'].value = '0.2';
-const ctx = {{
-  console: {{ log: () => {{}}, warn: () => {{}}, error: () => {{}} }},
-  location: {{ protocol: 'http:' }},
-  Chart: Object.assign(function() {{ this.destroy = () => {{}}; }}, {{ defaults: {{ color: '', font: {{}} }} }}),
-  getComputedStyle: () => ({{ getPropertyValue: () => '#fff' }}),
-  document: {{ documentElement: {{}}, getElementById: (id) => els[id] }},
-  fetch: async () => ({{ ok: true, json: async () => ({{ jobs: [{{ job_id: 'j1', status: 'completed', strategy_name: '<img src=x onerror=alert(1)>', symbol: 'EURUSD', verdict: 'ROBUST' }}] }}) }}),
+const makeEl = () => ({ innerHTML: '', textContent: '', value: '', checked: false, style: {}, dataset: {}, className: '', options: [], classList: { toggle: () => {} }, addEventListener: () => {}, querySelector: () => null, querySelectorAll: () => [] });
+const els = new Proxy({}, { get: (t, k) => (t[k] || (t[k] = makeEl())) });
+const root = makeEl();
+const tabs = ['overview', 'is_oos', 'monte_carlo', 'wfo', 'sensitivity'].map(t => ({ dataset: { tab: t }, onclick: null }));
+const detailEls = new Proxy({}, { get: (t, k) => (t[k] || (t[k] = makeEl())) });
+const detailWrap = els['#bt-detail-wrap'];
+detailWrap.querySelector = (s) => detailEls[s];
+detailWrap.querySelectorAll = (s) => s === '.bt-tab' ? tabs : [];
+const runBanner = makeEl();
+const inspectBtn = makeEl();
+runBanner.querySelector = (s) => s === '#bt-inspect-live' ? inspectBtn : makeEl();
+els['#bt-running-banner'] = runBanner;
+root.querySelector = (s) => els[s];
+root.querySelectorAll = () => [];
+const activeJob = { job_id: 'bt_test_1', strategy_name: '<img src=x onerror=alert(1)>', symbol: 'EURUSD=X', days: 180, status: 'running' };
+const doneJob = {
+  job_id: 'bt_test_1',
+  strategy_name: '<img src=x onerror=alert(1)>',
+  symbol: 'EURUSD=X',
+  days: 180,
+  status: 'negative',
+  verdict: '<script>alert(1)</script>',
+  phases: {
+    data: { status: 'pass', progress: 1 },
+    backtest: { status: 'fail', progress: 1, metrics: { trades: 14, return_pct: -2.0 } },
+    monte_carlo: { status: 'skipped', progress: 0, metrics: {} },
+    wfo: { status: 'pass', progress: 1, metrics: { wfe: 0.625, param_stability: 0.8 }, detail: { windows: [{ window: 1, is_start: '2025-01-01', oos_start: '2025-03-01', oos_end: '2025-04-01', is_exp: 0.4, oos_exp: 0.25, oos_trades: 14, oos_default_exp: 0.1, chosen: { fast: 10 } }] } },
+    sensitivity: { status: 'skipped', detail: {} },
+  },
+};
+const repPayload = {
+  equity_curve: Array.from({ length: 14 }, (_, i) => ({ net_r: i % 3 === 0 ? -0.9 : 1.4, cum_r: i * 0.3 })),
+};
+const ctx = {
+  console: { log: () => {}, warn: () => {}, error: () => {} },
+  location: { protocol: 'http:' },
+  document: { visibilityState: 'visible', getElementById: (id) => els['#' + id] },
+  requestAnimationFrame: (cb) => { cb(); return 1; },
+  cancelAnimationFrame: () => {},
+  setInterval: () => 1, clearInterval: () => {},
   setTimeout, clearTimeout,
-}};
+  escHtml: (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
+  fetch: async (url) => {
+    if (url.endsWith('/export?format=json')) return { ok: true, json: async () => repPayload };
+    if (url.endsWith('/api/backtests/bt_test_1')) return { ok: true, json: async () => doneJob };
+    if (url.includes('/api/backtests?limit=')) return { ok: true, json: async () => ({ jobs: [activeJob] }) };
+    return { ok: true, json: async () => ({ strategies: [], accounts: [], found: false, terminals: [] }) };
+  },
+};
 ctx.window = ctx;
-vm.runInNewContext({json.dumps(js)}, ctx);
-(async () => {{
-  await ctx.loadCraveList();
-  const res = {{
-    folds: [{{ k: 1, is: ['a', 'b'], oos: ['<script>x</script>', 'd'], p: {{ fast: 10 }}, ret: 0.05, n: 10, wfe: 0.7 }}],
-    r: [0.02, -0.01, 0.03, 0.01, 0.02, 0.01],
-    bh: 0.01,
-    wfe: 0.7,
-    pf: 1.0,
-    pbo: 0.125,
-    nudge: {{
-      center: {{ fast: 10, slow: 30 }},
-      verdict: 'ROBUST',
-      robust_score: 0.8,
-      axes: ['fast', 'slow'],
-      factors: [8, 10, 12],
-      row_labels: [8, 10, 12],
-      col_labels: [20, 30, 40],
-      returns: [[0.1, 0.2, 0.1], [0.2, 0.3, 0.2], [0.1, 0.2, 0.1]],
-    }},
-    scorecard: {{ total: 80, grade: '<img src=x onerror=alert(1)>', components: {{ wfo: {{ score: 0.8, weight: 0.3 }} }} }},
-  }};
-  const A = [{{ mode: 'bootstrap', P: {{ 5:[1],25:[1],50:[1],75:[1],95:[1] }}, cols:[0], paths:[[1]], H:[1], f5:100, f50:105, f95:110, ddw:0.05, loss:0.1, ror:0.0 }}];
-  ctx.render(res, A);
-  console.log(JSON.stringify({{
-    craveJob: els['crave-job'].innerHTML,
-    scCard: els['sc-card'].innerHTML,
-    ft: els['ft'].innerHTML,
-    nd: els['nd'].innerHTML,
-    kpis: els['kpis'].innerHTML,
-  }}));
-}})();
+vm.runInNewContext(fs.readFileSync('dashboard/js/pages/backtest-page.js', 'utf8'), ctx);
+(async () => {
+  await ctx.BacktestPage.mount(root);
+  await inspectBtn.onclick();
+  await new Promise(r => setTimeout(r, 30));
+  ctx.BacktestPage._state.mcCfg.spaghetti = true;
+  tabs[2].onclick(); // monte_carlo
+  const mcHtml = detailWrap.innerHTML;
+  tabs[3].onclick(); // wfo
+  const wfoHtml = detailWrap.innerHTML;
+  console.log(JSON.stringify({ mcHtml, wfoHtml }));
+})();
 """
-    res = _run_node(script)
-    assert "<img" not in res["craveJob"], res["craveJob"]
-    assert "<img" not in res["scCard"], res["scCard"]
-    assert "<script>" not in res["ft"], res["ft"]
-    assert "+800%" not in res["nd"] and "+1000%" not in res["nd"], res["nd"]
-    assert "PBO" in res["kpis"].upper() or "12.5%" in res["kpis"], res["kpis"]
+    res = _run_node(clean_e2e)
+    assert "<img" not in res["mcHtml"] and "<script>" not in res["mcHtml"], res["mcHtml"]
+    assert "Interactive Monte Carlo What-If Simulator" in res["mcHtml"]
+    assert "Diagnostic Monte Carlo Preview (Phase 2 Skipped)" in res["mcHtml"]
+    assert "Limit 10.0%" in res["mcHtml"]
+    assert "120 raw paths" in res["mcHtml"]
+    assert 'class="bt-tl"' in res["wfoHtml"] and "fast=10" in res["wfoHtml"]
 
 
 def test_3_7_index_html_chat_escapes_user_and_api_html():

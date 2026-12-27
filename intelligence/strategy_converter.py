@@ -112,9 +112,20 @@ def build_live_contract_snapshot() -> str:
     - Keep live parity clean (`detect_live_parity`): do NOT set custom `PARTIAL_STAGES` tuples outside list rules,
       and if overriding `generate_with_context`, declare live resolvable symbols in `AUX_SYMBOLS`.
 
-    CAUSALITY & PANDAS SAFETY RULES:
+    CAUSALITY & PANDAS SAFETY RULES (CRITICAL — ZERO LOOK-AHEAD):
     - STRICTLY CAUSAL: Signal on bar i must depend ONLY on bars 0..i. NEVER use `.shift(-k)`, `center=True`,
       or full-dataset min/max/z-score normalization.
+    - SAFE PREVIOUS-DAY HIGH/LOW (PDH/PDL) & DAILY-RESET VWAP:
+      Do NOT use `df.resample("1D")` or raw cumulative sums for PDH/PDL or VWAP. Instead accumulate in a forward loop:
+        dates = pd.to_datetime(df["time"], utc=True).dt.floor("D")
+        if d_i != cur_day: prev_hi, prev_lo = cur_hi, cur_lo; cur_hi, cur_lo = hi[i], lo[i]; cum_pv = 0.0; cum_vol = 0.0
+      This guarantees exact prefix invariance in `causality_check`!
+    - SAFE HTF / MULTI-TIMEFRAME INDICATORS:
+      Prefer scaled primary-bar indicators (`EMA(50*4)=EMA(200)` on 1h for 4h trend) over `pd.resample("4h")` + nanosecond offsets,
+      which easily fail truncation checks on partial last buckets or weekend gaps.
+    - SAFE EQUAL HIGHS/LOWS (EQH/EQL) & SWEEPS:
+      Confirm pivots strictly using backward slicing (`p = c - lb` confirmed at bar `c` using `hi[p-lb:p+lb+1]`), and only compare price against pivots confirmed at `c <= i - confirm_bars`!
+    - CHART OVERLAYS: `Signals` executes trades only (no matplotlib/chart drawing calls inside Strategy).
     - For Pandas 2/3/4 UTC nanosecond indexing, use `.dt.as_unit("ns")` before casting to int64.
     - Reference causal helper convention:
     {textwrap.indent(sweep_hint, "      ")}
