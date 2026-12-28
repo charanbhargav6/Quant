@@ -96,11 +96,14 @@ const SupabaseClient = (() => {
       return false;
     }
 
-    // 2. Load Supabase JS SDK from CDN (lazy — only if configured)
+    // 2. Load Supabase JS SDK from local self-hosted vendor bundle (lazy — only if configured)
     if (!window.supabase) {
-      await _loadScript(
-        'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js'
-      );
+      try {
+        await _loadScript('js/vendor/supabase.min.js');
+      } catch (e) {
+        console.warn('[SupabaseClient] Could not load Supabase SDK:', e && e.message ? e.message : e);
+        return false;
+      }
     }
 
     // 3. Create client with anon key (RLS enforced)
