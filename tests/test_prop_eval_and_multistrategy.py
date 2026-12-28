@@ -187,15 +187,15 @@ def test_prop_eval_routes_and_multi_strategy_submit(tmp_path, monkeypatch):
     # Real multi-strategy submission creates portfolio job cleanly
     monkeypatch.setattr(be, "get_manager", lambda log=None: None)
     jid = be.submit_backtest(
-        "custom_4c5a65eb",
+        "adapter:liquidity_sweep",
         days=180,
-        strategy_refs=["custom_4c5a65eb", "custom:ema_cross_smoke"],
+        strategy_refs=["adapter:liquidity_sweep", "custom:ema_cross_smoke"],
         cache_only=True,
     )
     from backtesting.pipeline import store
     job = store.get_job(jid)
     assert job is not None
-    assert job["params"]["strategy_refs"] == ["custom_4c5a65eb", "custom:ema_cross_smoke"]
+    assert job["params"]["strategy_refs"] == ["adapter:liquidity_sweep", "custom:ema_cross_smoke"]
     store.delete_job(jid)
 
     # Admin & Supabase health endpoints expose real supabase dict

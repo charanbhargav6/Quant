@@ -81,9 +81,9 @@ def _import_mt5():
     except Exception as e:
         raise MT5Unavailable(f"MetaTrader5 python package unavailable ({e}). Windows only: pip install MetaTrader5")
 
-TERMINAL_CANDIDATES = [r"C:\Program Files\XM Global MT5\terminal64.exe",
-                       r"C:\Program Files\MetaTrader 5\terminal64.exe",
-                       r"C:\Program Files (x86)\MetaTrader 5\terminal64.exe"]
+TERMINAL_CANDIDATES = [r"C:\Program Files\MetaTrader 5\terminal64.exe",
+                       r"C:\Program Files (x86)\MetaTrader 5\terminal64.exe",
+                       r"C:\Program Files\XM Global MT5\terminal64.exe"]
 
 class MT5History:
     def __init__(self, mt5=None, clock: ServerClock = None):
@@ -94,7 +94,15 @@ class MT5History:
     def connect(self):
         if self.mt5 is None:
             self.mt5 = _import_mt5()
-        path = os.environ.get("MT5_TERMINAL_PATH") or next((p for p in TERMINAL_CANDIDATES if os.path.exists(p)), None)
+        path = os.environ.get("MT5_TERMINAL_PATH")
+        if not path:
+            try:
+                from backtesting.mt5_tester import find_mt5_terminal
+                path = find_mt5_terminal() or None
+            except Exception:
+                path = None
+        if not path:
+            path = next((p for p in TERMINAL_CANDIDATES if os.path.exists(p)), None)
         ok = self.mt5.initialize(path=path) if path else self.mt5.initialize()   # attach only, NO login
         if not ok:
             raise MT5Unavailable(f"mt5.initialize() failed: {self.mt5.last_error()}")

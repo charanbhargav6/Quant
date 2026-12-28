@@ -195,3 +195,48 @@ def test_news_sentinel_empty_asset_result_has_stable_schema(monkeypatch):
         "impact": "low",
         "count": 0,
     }
+
+
+def test_account_activate_launches_profile_specific_terminal(tmp_path, monkeypatch):
+    import quant_server as qs
+    import brokers.mt5_agent as ma
+    from core.database_manager import DatabaseManager
+    from core.secrets_vault import encrypt_secret
+
+    db = DatabaseManager(db_path=str(tmp_path / "activate.db"))
+    try:
+        enc = encrypt_secret("pw123")
+        db.add_account("prop_firm", "889900", enc, "FTMO-Demo", 100000.0, "connected", '["all"]')
+        db.execute("UPDATE accounts SET broker='mt5', profile='ftmo_prof' WHERE login='889900'")
+
+        fake_term = tmp_path / "MetaTrader 5" / "terminal64.exe"
+        fake_term.parent.mkdir(parents=True)
+        fake_term.write_text("", encoding="utf-8")
+        monkeypatch.setattr(
+            ma,
+            "resolve_profile_terminal_path",
+            lambda profile=None, server=None: str(fake_term) if profile == "ftmo_prof" else None,
+        )
+
+        calls = []
+        fake_mt5 = MagicMock()
+        fake_mt5.connect.side_effect = lambda **kw: calls.append(kw) or True
+        fake_mt5.is_connected.return_value = True
+        fake_mt5.get_account_info.return_value = {"login": 889900, "server": "FTMO-Demo", "balance": 100000.0}
+        monkeypatch.setattr(qs, "_db", db)
+        monkeypatch.setattr(qs, "get_db_agent", lambda: db)
+        monkeypatch.setattr(qs, "get_broker_agent", lambda: fake_mt5)
+
+        client = qs.app.test_client()
+        r = client.post("/api/accounts/889900/activate", json={}, headers={"Origin": "http://127.0.0.1:8765"})
+        assert r.status_code == 200
+        body = r.get_json()
+        assert body["ok"] is True
+        assert body["terminal_path"] == str(fake_term)
+        assert calls and calls[0]["terminal_path"] == str(fake_term)
+        assert calls[0]["server"] == "FTMO-Demo"
+    finally:
+        conn = getattr(getattr(db, "_local", None), "conn", None)
+        if conn is not None:
+            conn.close()
+            db._local.conn = None

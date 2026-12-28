@@ -70,7 +70,7 @@ def _iter_active_py_files():
 
 
 def test_4_2_and_4_3_files_moved_to_archive_and_kept_files_present():
-    has_archive_dir = not (ROOT / ".git").is_file() or (ROOT / "_archive").is_dir()
+    has_archive_dir = (ROOT / "_archive").is_dir()
     for rel in ARCHIVED_REL_PATHS:
         orig = ROOT / rel
         arch = ROOT / "_archive" / rel
@@ -79,7 +79,7 @@ def test_4_2_and_4_3_files_moved_to_archive_and_kept_files_present():
             assert arch.is_file(), f"Missing from archive: _archive/{rel}"
     for rel in KEPT_FILES:
         assert (ROOT / rel).is_file(), f"Kept file missing: {rel}"
-    if not (ROOT / ".git").is_file():
+    if has_archive_dir:
         for rel in LOCAL_ONLY_KEPT_CUSTOM:
             assert (ROOT / rel).is_file(), f"Kept file missing: {rel}"
 

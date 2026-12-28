@@ -321,6 +321,33 @@ def test_3_4_mt5_tester_isolates_ini_paths_per_run(tmp_path, monkeypatch):
     assert r1["ini_path"] != r2["ini_path"]
 
 
+def test_3_4_mt5_terminal_discovery_prefers_official_and_scans_origin_txt(tmp_path, monkeypatch):
+    # Official MetaTrader 5 precedes XM Global MT5 in default candidate order
+    joined = [str(p).lower() for p in mt5_tester._CANDIDATE_PATHS]
+    idx_official = next(i for i, p in enumerate(joined) if "metatrader 5\\terminal64.exe" in p and "x86" not in p)
+    idx_xm = next(i for i, p in enumerate(joined) if "xm global mt5\\terminal64.exe" in p)
+    assert idx_official < idx_xm
+
+    # Dynamic discovery finds terminals from %APPDATA%\MetaQuotes\Terminal\*\origin.txt
+    appdata = tmp_path / "AppData"
+    hash_dir = appdata / "MetaQuotes" / "Terminal" / "ABC123"
+    hash_dir.mkdir(parents=True)
+    ftmo_dir = tmp_path / "FTMO MT5"
+    ftmo_dir.mkdir()
+    ftmo_exe = ftmo_dir / "terminal64.exe"
+    ftmo_exe.write_text("", encoding="utf-8")
+    (hash_dir / "origin.txt").write_bytes(str(ftmo_dir).encode("utf-16"))
+
+    monkeypatch.delenv("MT5_TERMINAL_PATH", raising=False)
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("ProgramFiles", str(tmp_path / "empty_pf"))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "empty_pf86"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty_local"))
+    monkeypatch.setattr(mt5_tester, "_CANDIDATE_PATHS", [])
+    found = mt5_tester._dedup_paths()
+    assert found == [str(ftmo_exe)]
+
+
 # ── 3.5: prefix invariance (n < N_MIN guard > start) ─────────────────────────
 def test_3_5_custom_4c5a65eb_causality_on_1h():
     if not (pathlib.Path(__file__).resolve().parents[2] / "backtesting" / "strategies_custom" / "custom_4c5a65eb.py").exists():

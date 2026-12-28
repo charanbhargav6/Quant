@@ -73,6 +73,7 @@ def _verify_mt5(credentials: dict) -> dict:
     login    = credentials.get("login")
     password = credentials.get("password")
     server   = credentials.get("server")
+    term_path = str(credentials.get("terminal_path") or "").strip() or None
 
     if not (login and password and server):
         return _fail("Login, password, and server are all required for MT5.")
@@ -82,7 +83,7 @@ def _verify_mt5(credentials: dict) -> dict:
         # account must never disturb whatever account is currently live-trading.
         from brokers.mt5_agent import MT5Agent
         agent = MT5Agent()
-        connected = agent.connect(login=login, password=password, server=server)
+        connected = agent.connect(login=login, password=password, server=server, terminal_path=term_path)
 
         if not connected:
             return _fail(

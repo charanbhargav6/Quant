@@ -429,8 +429,10 @@ def _handle(req):
     if "df" in req and req["df"] is not None:
         df = _df_from_json(req["df"])
         if df_id:
-            if len(_DF_CACHE) > 8:
-                _DF_CACHE.clear()
+            if df_id in _DF_CACHE:
+                _DF_CACHE.pop(df_id, None)
+            elif len(_DF_CACHE) >= 32:
+                _DF_CACHE.pop(next(iter(_DF_CACHE)), None)
             _DF_CACHE[df_id] = df
     elif df_id and df_id in _DF_CACHE:
         df = _DF_CACHE[df_id]
@@ -565,50 +567,57 @@ class _SandboxWorker:
 
     def call(self, payload: dict, timeout_s: float = 25.0) -> dict:
         with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
-                self._start()
-            req = dict(payload)
-            req["code_key"] = self.code_key
-            if self._sent_code:
-                req.pop("code", None)
-            df_id = req.get("df_id")
-            if df_id and df_id in self._sent_dfs:
-                req.pop("df", None)
-            line = json.dumps(req) + "\n"
-            q: queue.Queue = queue.Queue(maxsize=1)
+            for _attempt in range(2):
+                if self._proc is None or self._proc.poll() is not None:
+                    self._start()
+                req = dict(payload)
+                req["code_key"] = self.code_key
+                if self._sent_code:
+                    req.pop("code", None)
+                df_id = req.get("df_id")
+                if _attempt == 0 and df_id and df_id in self._sent_dfs:
+                    req.pop("df", None)
+                line = json.dumps(req) + "\n"
+                q: queue.Queue = queue.Queue(maxsize=1)
 
-            def _io():
-                try:
-                    self._proc.stdin.write(line)
-                    self._proc.stdin.flush()
-                    resp_line = self._proc.stdout.readline()
-                    q.put((True, resp_line))
-                except Exception as exc:
-                    q.put((False, exc))
+                def _io():
+                    try:
+                        self._proc.stdin.write(line)
+                        self._proc.stdin.flush()
+                        resp_line = self._proc.stdout.readline()
+                        q.put((True, resp_line))
+                    except Exception as exc:
+                        q.put((False, exc))
 
-            t = threading.Thread(target=_io, daemon=True)
-            t.start()
-            try:
-                ok, val = q.get(timeout=timeout_s)
-            except queue.Empty:
-                self.close()
-                raise TimeoutError(f"Sandboxed strategy timed out after {timeout_s}s")
-            if not ok or not val:
-                stderr_tail = ""
+                t = threading.Thread(target=_io, daemon=True)
+                t.start()
                 try:
-                    if self._proc and self._proc.poll() is not None and self._proc.stderr:
-                        stderr_tail = self._proc.stderr.read()[-400:]
-                except Exception:
-                    pass
-                self.close()
-                raise RuntimeError(f"Sandboxed strategy worker crashed: {val or stderr_tail}")
-            self._sent_code = True
-            if df_id:
-                self._sent_dfs.add(df_id)
-            resp = json.loads(val)
-            if not resp.get("ok"):
-                raise RuntimeError(f"Sandboxed strategy execution error: {resp.get('error')}")
-            return resp["result"]
+                    ok, val = q.get(timeout=timeout_s)
+                except queue.Empty:
+                    self.close()
+                    raise TimeoutError(f"Sandboxed strategy timed out after {timeout_s}s")
+                if not ok or not val:
+                    stderr_tail = ""
+                    try:
+                        if self._proc and self._proc.poll() is not None and self._proc.stderr:
+                            stderr_tail = self._proc.stderr.read()[-400:]
+                    except Exception:
+                        pass
+                    self.close()
+                    raise RuntimeError(f"Sandboxed strategy worker crashed: {val or stderr_tail}")
+                self._sent_code = True
+                resp = json.loads(val)
+                if not resp.get("ok"):
+                    err_msg = str(resp.get("error") or "")
+                    if _attempt == 0 and df_id and ("Missing DataFrame payload" in err_msg or "No Strategy subclass" in err_msg):
+                        self._sent_dfs.discard(df_id)
+                        if "No Strategy subclass" in err_msg:
+                            self._sent_code = False
+                        continue
+                    raise RuntimeError(f"Sandboxed strategy execution error: {err_msg}")
+                if df_id:
+                    self._sent_dfs.add(df_id)
+                return resp["result"]
 
 
 _WORKER_POOL: dict[str, _SandboxWorker] = {}

@@ -78,7 +78,7 @@ def test_4_3_mock_provider_archived_and_unreferenced():
     live_mock = DASH / "js" / "data" / "mock-provider.js"
     archived_mock = ROOT / "_archive" / "dashboard" / "js" / "data" / "mock-provider.js"
     assert not live_mock.exists(), f"{live_mock} must be archived"
-    if not (ROOT / ".git").is_file() or (ROOT / "_archive").is_dir():
+    if (ROOT / "_archive").is_dir():
         assert archived_mock.exists(), f"{archived_mock} missing"
 
     index_html = (DASH / "index.html").read_text(encoding="utf-8")

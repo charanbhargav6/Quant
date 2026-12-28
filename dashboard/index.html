@@ -2933,10 +2933,12 @@ function openAcctDetail(idx) {
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:8px">
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <span class="badge ${a.risk_halted ? 'badge-red' : (a.connected ? 'badge-green' : 'badge-muted')}" style="font-size:12px;padding:4px 12px">${a.risk_halted ? 'Halted' : (a.connected ? 'Connected' : 'Offline')}</span>
+        ${a.terminal_name ? `<span class="badge badge-muted" style="font-size:12px;padding:4px 12px" title="${_escHtml(a.terminal_path || '')}">Terminal: ${_escHtml(a.terminal_name)}</span>` : ''}
         <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Risk: ${_escHtml(a.risk_status || '—')}</span>
         <span class="badge badge-muted" style="font-size:12px;padding:4px 12px">Strategies: ${Array.isArray(a.strategies_enabled) && a.strategies_enabled[0]==='all' ? 'All' : (a.strategies_enabled||[]).length}</span>
       </div>
       <div id="acct-del-wrap" style="display:flex;gap:6px;align-items:center">
+        ${(a.broker === 'mt5' || !a.broker) ? `<button class="btn btn-secondary btn-sm" onclick="activateMt5Account('${_escHtml(a.db_id != null ? a.db_id : a.id)}', ${idx})">🖥️ Launch / Switch Terminal</button>` : ''}
         <button class="btn btn-ghost btn-sm" style="color:#f87171"
           onclick="armDeleteAccount('${_escHtml(a.db_id != null ? a.db_id : a.id)}')">
           <i data-lucide="trash-2" width="13" height="13"></i> Delete Account
@@ -2948,6 +2950,28 @@ function openAcctDetail(idx) {
   overlay.classList.add('open');
   if (typeof lucide !== 'undefined') lucide.createIcons();
   _loadAccountStrategyAssigner(a, idx);
+  if ((a.broker === 'mt5' || !a.broker) && !a.connected) {
+    activateMt5Account(a.db_id != null ? a.db_id : a.id, idx, true);
+  }
+}
+
+async function activateMt5Account(accRef, idx, silent) {
+  try {
+    if (!silent) _showToast('Launching & switching to account MT5 terminal...', 'info', 3000);
+    const r = await fetch(_apiUrl('/api/accounts/' + encodeURIComponent(accRef) + '/activate'), {
+      method: 'POST', headers: _apiHeaders(), body: '{}',
+    });
+    const d = await _safeJson(r);
+    if (r.ok && d.ok) {
+      if (!silent) _showToast(`Connected via ${d.terminal_name || 'MT5'} (${d.server || ''})`, 'success', 3500);
+      if (typeof loadAccounts === 'function') await loadAccounts();
+      if (window.accountSelector && typeof window.accountSelector.reload === 'function') window.accountSelector.reload();
+    } else if (!silent) {
+      _showToast(d.error || 'Could not switch MT5 terminal', 'warn', 4500);
+    }
+  } catch (e) {
+    if (!silent) _showToast('Terminal switch failed: ' + e.message, 'error', 4500);
+  }
 }
 
 async function _loadAccountStrategyAssigner(a, idx) {
@@ -5344,8 +5368,12 @@ window.addEventListener('accountChanged', function(e) {
             <input id="aw-password" type="password" placeholder="Encrypted at rest" class="crave-input">
           </div>
           <div>
-            <label for="aw-terminal-path" class="crave-field-label">MT5 Terminal Path (Optional)</label>
-            <input id="aw-terminal-path" type="text" placeholder="Blank = shared terminal switching" class="crave-input">
+            <label for="aw-terminal-select" class="crave-field-label">MT5 Terminal</label>
+            <select id="aw-terminal-select" class="crave-select" onchange="onAwTerminalChange()">
+              <option value="">Shared default (auto-detect)</option>
+              <option value="__custom__">Custom terminal64.exe path...</option>
+            </select>
+            <input id="aw-terminal-path" type="text" placeholder="Custom terminal64.exe path" class="crave-input" style="display:none;margin-top:6px">
           </div>
         </div>
         <label id="aw-live-confirm-wrap" style="display:none;align-items:center;gap:8px;font-size:12px;color:#fca5a5;cursor:pointer">
@@ -5987,6 +6015,7 @@ async function saveAndBacktestForgedStrategy() {
         timeframe: r.timeframe || '1h',
         risk_per_trade: parseFloat(document.getElementById('sc-risk')?.value || '1.0') || 1.0,
         max_positions: parseInt(document.getElementById('sc-maxpos')?.value || '1', 10) || 1,
+        lineage_id: r.lineage_id || null,
         run_backtest: true,
         days: 180,
       }),
@@ -6058,6 +6087,7 @@ async function submitStrategyCreator() {
         timeframe,
         risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
         max_positions: maxpos || null,
+        lineage_id: (_scOriginSource === 'ai' && _forgeLastResult?.lineage_id) ? _forgeLastResult.lineage_id : null,
         run_backtest: autoBacktest,
         days: 180,
       })
@@ -6162,9 +6192,68 @@ function onAwModeChange() {
   if (w2) w2.style.display = m2 ? 'flex' : 'none';
 }
 
+let _awDetectedTerminals = null;
+async function _loadAwTerminals(force) {
+  const sel = document.getElementById('aw-terminal-select');
+  const inp = document.getElementById('aw-terminal-path');
+  if (!sel) return;
+  if (_awDetectedTerminals && !force) return _renderAwTerminals(_awDetectedTerminals);
+  try {
+    const resp = await fetch(_apiUrl('/api/backtests/mt5_status'));
+    const data = await resp.json();
+    _awDetectedTerminals = Array.isArray(data.terminals) ? data.terminals : [];
+    _renderAwTerminals(_awDetectedTerminals);
+  } catch (_) {
+    _renderAwTerminals([]);
+  }
+}
+
+function _renderAwTerminals(terms) {
+  const sel = document.getElementById('aw-terminal-select');
+  const inp = document.getElementById('aw-terminal-path');
+  if (!sel) return;
+  const prevVal = (inp && inp.value) || sel.value || '';
+  const opts = [];
+  for (const t of (terms || [])) {
+    const lbl = `${t.name} ${t.running ? '● Running' : '○ Idle'}${t.default ? ' (Default)' : ''}`;
+    opts.push(`<option value="${_escHtml(t.path)}">${_escHtml(lbl)} — ${_escHtml(t.path)}</option>`);
+  }
+  opts.push('<option value="">Shared default (auto-detect)</option>');
+  opts.push('<option value="__custom__">Custom terminal64.exe path...</option>');
+  sel.innerHTML = opts.join('');
+  if (prevVal && prevVal !== '__custom__' && Array.from(sel.options).some(o => o.value === prevVal)) {
+    sel.value = prevVal;
+  } else if (terms && terms.length) {
+    const accType = document.getElementById('aw-type')?.value || 'demo';
+    const officialT = terms.find(t => String(t.name || '').toLowerCase() === 'metatrader 5');
+    const defT = (accType === 'prop_firm' && officialT) ? officialT : (officialT || terms.find(t => t.default) || terms[0]);
+    sel.value = defT.path || '';
+  } else {
+    sel.value = '';
+  }
+  onAwTerminalChange();
+}
+
+function onAwTerminalChange() {
+  const sel = document.getElementById('aw-terminal-select');
+  const inp = document.getElementById('aw-terminal-path');
+  if (!sel || !inp) return;
+  if (sel.value === '__custom__') {
+    inp.style.display = 'block';
+    if (inp.value === '__custom__') inp.value = '';
+    inp.focus();
+  } else {
+    inp.style.display = 'none';
+    inp.value = sel.value || '';
+  }
+}
+
 function openAccountWizard() {
   _awSelectedBroker = null;
+  const tpInp = document.getElementById('aw-terminal-path');
+  if (tpInp) tpInp.value = '';
   _loadPropFirms();
+  _loadAwTerminals(true);
   const ov = document.getElementById('account-wizard-overlay');
   if (ov) { ov.style.display = 'block'; lucide.createIcons(); }
   document.querySelectorAll('.aw-broker-btn').forEach(b => {
@@ -6201,6 +6290,7 @@ function selectBroker(broker) {
   if (broker === 'mt5') {
     if (mt5f) mt5f.style.display = 'flex';
     if (oth)  oth.style.display  = 'none';
+    _loadAwTerminals(false);
   } else {
     if (mt5f) mt5f.style.display = 'none';
     if (oth)  oth.style.display  = 'flex';

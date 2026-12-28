@@ -89,6 +89,16 @@
     } else {
       var acc = _accounts.find(function(a){ return a.id === val; });
       _active = acc || { id: val, name: val, type: "unknown" };
+      if (acc && (!acc.broker || acc.broker === "mt5") && !acc.connected) {
+        var accRef = acc.db_id != null ? acc.db_id : acc.id;
+        var hdrs = { "Content-Type": "application/json" };
+        if (typeof window !== "undefined" && window.CRAVE_API_TOKEN) hdrs["X-CRAVE-Token"] = window.CRAVE_API_TOKEN;
+        fetch(apiBase() + "/api/accounts/" + encodeURIComponent(accRef) + "/activate", {
+          method: "POST", headers: hdrs, body: "{}"
+        }).then(function(r){ return r.ok ? r.json() : null; }).then(function(d){
+          if (d && d.ok) load();
+        }).catch(function(){});
+      }
     }
     _updateDot();
     // Invalidate DataService cache so pages re-fetch with new account scope

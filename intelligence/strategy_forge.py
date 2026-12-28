@@ -24,6 +24,7 @@ in-sample bars; the 30% holdout remains untouched for backtesting.pipeline.runne
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ import os
 import re
 import textwrap
 import time
+import uuid
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
@@ -99,7 +101,50 @@ def _gather_symbol_telemetry(symbol: str, timeframe: str, days: int = 165) -> di
             "bars_is": 0,
         }
 
+    # Align IS slice strictly before the frozen holdout (freeze on first use) so
+    # sliding `days` windows can never leak frozen holdout bars into Forge telemetry.
     is_end = max(60, int(len(bars) * 0.70))
+    holdout_note = "fallback_70pct"
+    try:
+        from backtesting.pipeline import holdout as HO, settings as S, store
+        embargo_bars = S.WFO.get("EMBARGO_BARS", 5) if isinstance(getattr(S, "WFO", None), dict) else 5
+        ho_plan = HO.plan_split(symbol, eff_tf, bars, 70.0, embargo_bars, "forge_telemetry")
+        if ho_plan and ho_plan.get("available"):
+            is_end = int(ho_plan["is_end_idx"])
+            holdout_note = "frozen_now" if ho_plan.get("frozen_now") else "frozen_reused"
+        else:
+            fr = store.get_frozen_holdout(symbol, eff_tf)
+            if fr is not None and "time" in bars.columns:
+                t_utc = pd.to_datetime(bars["time"], utc=True).reset_index(drop=True)
+                hs = pd.Timestamp(fr["holdout_start"])
+                strict_is_end = int(t_utc.searchsorted(hs, side="left"))
+                if strict_is_end >= 60:
+                    is_end = strict_is_end
+                    holdout_note = "frozen_pre_holdout"
+                else:
+                    return {
+                        "available": False,
+                        "symbol": symbol,
+                        "timeframe": eff_tf,
+                        "bar_minutes": bar_min,
+                        "data_source": source,
+                        "bars_is": 0,
+                        "holdout_status": holdout_note,
+                        "reason": (ho_plan or {}).get("reason") or f"Loaded bars start inside/after frozen holdout ({hs.date()}).",
+                    }
+            elif ho_plan and ho_plan.get("reason"):
+                return {
+                    "available": False,
+                    "symbol": symbol,
+                    "timeframe": eff_tf,
+                    "bar_minutes": bar_min,
+                    "data_source": source,
+                    "bars_is": 0,
+                    "reason": ho_plan.get("reason"),
+                }
+    except Exception:
+        pass
+
     is_df = bars.iloc[:is_end].reset_index(drop=True)
     hi = pd.to_numeric(is_df["high"], errors="coerce").to_numpy(dtype=float)
     lo = pd.to_numeric(is_df["low"], errors="coerce").to_numpy(dtype=float)
@@ -503,23 +548,85 @@ def _run_model_researcher(
 # Agent 3 Helper: Real-Data IS Evaluation + Coordinate Parameter Nudging
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _evaluate_and_nudge_on_is(code: str, class_name: str, symbol: str, telemetry: dict) -> dict:
+def _record_forge_trial(
+    *,
+    lineage_id: str,
+    job_id: str,
+    code_hash: str,
+    params: dict,
+    symbol: str,
+    timeframe: str,
+    data_hash: str,
+    window_key: str,
+    sm: dict,
+    trades: list,
+) -> bool:
+    """Persist Forge IS/nudge evaluation into cumulative trial registry for honest DSR."""
+    if not lineage_id:
+        return False
+    try:
+        from backtesting.pipeline import store
+        store.record_trial(
+            job_id=job_id,
+            lineage_id=lineage_id,
+            strategy_ref=f"forge:{lineage_id}",
+            code_hash=code_hash,
+            params=dict(params or {}),
+            symbol=symbol,
+            timeframe=timeframe,
+            data_hash=data_hash,
+            window_key=window_key,
+            split="is",
+            is_sharpe=sm.get("sharpe"),
+            expectancy_r=sm.get("expectancy_r"),
+            trades=int(sm.get("trades") or 0),
+            sharpe=sm.get("sharpe"),
+            returns=[float(t.get("r", 0.0)) for t in (trades or [])],
+        )
+        return True
+    except Exception as exc:
+        log.debug("[StrategyForge] trial registry log skipped: %s", exc)
+        return False
+
+
+def _evaluate_and_nudge_on_is(
+    code: str,
+    class_name: str,
+    symbol: str,
+    telemetry: dict,
+    *,
+    lineage_id: str = "",
+    iteration: int = 1,
+) -> dict:
     """
-    Instantiate verified strategy, run real-data causality_check + full IS BacktestContext,
-    and nudge top ParamSpec tunables (+/- 1 step) on the 70% IS slice cleanly.
+    Instantiate verified strategy inside the isolated subprocess sandbox, run real-data
+    causality_check + full IS BacktestContext (strictly pre-holdout), nudge top ParamSpec
+    tunables (+/- 1 step), and log every evaluated candidate to the DSR trial registry.
     """
     is_df = telemetry.get("is_df")
     if is_df is None or len(is_df) < 80:
-        return {"ran": False, "reason": f"No cached bars for {symbol}; verified on synthetic data only."}
+        return {"ran": False, "reason": telemetry.get("reason") or f"No cached bars for {symbol}; verified on synthetic data only."}
 
-    ns: dict = {}
-    exec(compile(code, f"<forge:{class_name}>", "exec"), ns, ns)
-    cls = ns[class_name]
-    strat = cls()
+    from backtesting.pipeline import data_store as _ds, engine, runner as _runner, settings as S, strategies as strat_mod, store as _store
 
-    from backtesting.pipeline import data_store as _ds, engine, settings as S, strategies as strat_mod
+    strat, _meta = strat_mod.build_sandboxed_strategy_from_source(
+        code,
+        symbol=symbol,
+        filename=f"<forge:{class_name}>",
+        fallback_key=class_name or "forge_strategy",
+        persistent=True,
+    )
+
+    eff_tf = str(telemetry.get("timeframe") or "1h")
     bar_min = int(telemetry.get("bar_minutes") or 60)
     prof = S.get_friction_profile(symbol, "ecn")
+    swap_kw = _runner._swap_cost_kwargs(prof)
+    code_hash = hashlib.sha256(code.encode("utf-8", errors="replace")).hexdigest()[:16]
+    try:
+        data_hash = _ds.dataset_hash(is_df)
+    except Exception:
+        data_hash = _store._hash_obj([len(is_df), str(is_df["time"].iloc[0]) if "time" in is_df.columns else ""])
+    forge_job_id = f"{lineage_id or 'forge'}_i{int(iteration)}"
     meta_sym = {}
     try:
         meta_sym = _ds.load_meta(symbol) or {}
@@ -541,7 +648,7 @@ def _evaluate_and_nudge_on_is(code: str, class_name: str, symbol: str, telemetry
     causality_df = is_df.tail(min(len(is_df), 4500)).reset_index(drop=True)
     cz = strat_mod.causality_check(strat, causality_df, n_samples=6, bar_minutes=bar_min)
 
-    # 2. Baseline IS Backtest under ECN friction
+    # 2. Baseline IS Backtest under ECN friction (with positive-as-cost swap sign)
     t0 = time.time()
     ctx = engine.BacktestContext(
         is_df,
@@ -552,11 +659,14 @@ def _evaluate_and_nudge_on_is(code: str, class_name: str, symbol: str, telemetry
         slippage_frac=prof.get("slippage_frac", 0.25),
         bar_minutes=bar_min,
     )
-    res_base = ctx.run(
-        swap_long_per_day_r=prof.get("swap_long_r_day", 0.0),
-        swap_short_per_day_r=prof.get("swap_short_r_day", 0.0),
-    )
+    res_base = ctx.run(**swap_kw)
     sm_base = engine.summarize(res_base["trades"], ctx=ctx)
+    trials_logged = int(_record_forge_trial(
+        lineage_id=lineage_id, job_id=forge_job_id, code_hash=code_hash,
+        params=dict(strat.params), symbol=symbol, timeframe=eff_tf,
+        data_hash=data_hash, window_key=f"forge_i{int(iteration)}_base",
+        sm=sm_base, trades=res_base.get("trades") or [],
+    ))
 
     def _score_summary(sm: dict) -> float:
         tr_n = int(sm.get("trades") or 0)
@@ -599,12 +709,14 @@ def _evaluate_and_nudge_on_is(code: str, class_name: str, symbol: str, telemetry
                 continue
             trial_p = {**strat.params, spec.name: cand_val}
             try:
-                res_t = ctx.run(
-                    params=trial_p,
-                    swap_long_per_day_r=prof.get("swap_long_r_day", 0.0),
-                    swap_short_per_day_r=prof.get("swap_short_r_day", 0.0),
-                )
+                res_t = ctx.run(params=trial_p, **swap_kw)
                 sm_t = engine.summarize(res_t["trades"], ctx=ctx)
+                trials_logged += int(_record_forge_trial(
+                    lineage_id=lineage_id, job_id=forge_job_id, code_hash=code_hash,
+                    params=trial_p, symbol=symbol, timeframe=eff_tf,
+                    data_hash=data_hash, window_key=f"forge_i{int(iteration)}_nudge_{spec.name}_{k:+d}",
+                    sm=sm_t, trades=res_t.get("trades") or [],
+                ))
                 sc_t = _score_summary(sm_t)
                 row = {
                     "param": spec.name,
@@ -635,6 +747,8 @@ def _evaluate_and_nudge_on_is(code: str, class_name: str, symbol: str, telemetry
     return {
         "ran": True,
         "symbol": symbol,
+        "lineage_id": lineage_id,
+        "forge_trials_logged": trials_logged,
         "is_days": telemetry.get("is_days"),
         "is_range": telemetry.get("is_range"),
         "real_causality": cz,
@@ -821,6 +935,7 @@ class StrategyForgeEngine:
         instruments: Optional[list] = None,
         max_loops: int = 2,
         online_research: bool = False,
+        lineage_id: str = "",
         on_event: Optional[Callable[[str, dict], None]] = None,
         llm_fn: Optional[Callable[[str, str], str]] = None,
     ) -> dict:
@@ -836,6 +951,7 @@ class StrategyForgeEngine:
         if not src:
             return {"ok": False, "error": "Input specification or script is empty."}
 
+        eff_lineage = re.sub(r"[^A-Za-z0-9_-]", "", str(lineage_id or "").strip())[:64] or f"forge_{uuid.uuid4().hex[:12]}"
         eff_loops = max(1, min(int(max_loops or 2), 3))
         inst_list = _normalize_forge_instruments(instruments, market) if instruments else []
         meta_hints = {
@@ -845,7 +961,7 @@ class StrategyForgeEngine:
             "market": market,
             "instruments": inst_list,
         }
-        _emit("forge_start", {"max_loops": eff_loops, "name": name or "Auto", "online_research": bool(online_research)})
+        _emit("forge_start", {"max_loops": eff_loops, "name": name or "Auto", "lineage_id": eff_lineage, "online_research": bool(online_research)})
 
         # ── Agent 1: RequirementArchitect ─────────────────────────────────────
         _emit("architect_start", {"agent": "RequirementArchitect"})
@@ -940,7 +1056,10 @@ class StrategyForgeEngine:
             if conv.get("ok") and final_code and conv.get("class_name"):
                 _emit("test_start", {"iteration": loop_idx, "class_name": conv["class_name"], "symbol": primary_sym})
                 try:
-                    is_eval = _evaluate_and_nudge_on_is(final_code, conv["class_name"], primary_sym, telemetry)
+                    is_eval = _evaluate_and_nudge_on_is(
+                        final_code, conv["class_name"], primary_sym, telemetry,
+                        lineage_id=eff_lineage, iteration=loop_idx,
+                    )
                 except Exception as exc:
                     is_eval = {"ran": False, "reason": f"IS evaluation error: {exc}"}
                 _emit("test_done", {"iteration": loop_idx, "is_eval": is_eval})
@@ -1019,6 +1138,7 @@ class StrategyForgeEngine:
         result = {
             "ok": bool(best_clean.get("ok")),
             "name": resolved_name,
+            "lineage_id": eff_lineage,
             "symbol": primary_sym,
             "instruments": resolved_inst,
             "timeframe": resolved_tf,

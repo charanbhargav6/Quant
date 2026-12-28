@@ -655,14 +655,14 @@
     const cellW = Math.max(40, Math.min(76, Math.floor(420 / hm.labels2.length)));
     const fmt = v => v == null ? '–' : v.toFixed(2);
     const rows = hm.grid.map((row, i) => {
-      const lbl = typeof hm.labels1[i] === 'number' ? (Number.isInteger(hm.labels1[i]) ? hm.labels1[i] : hm.labels1[i].toFixed(3)) : hm.labels1[i];
+      const lbl = typeof hm.labels1[i] === 'number' ? (Number.isInteger(hm.labels1[i]) ? hm.labels1[i] : hm.labels1[i].toFixed(3)) : esc(hm.labels1[i]);
       const cells = row.map((v, j) => {
         const isBase = Math.abs((hm.labels1[i] - hm.baseline.p1)) < 1e-9 && Math.abs((hm.labels2[j] - hm.baseline.p2)) < 1e-9;
         return `<td style="background:${color(v)};width:${cellW}px;text-align:center;font-size:11px;padding:5px 3px;color:#050811;font-weight:600;${isBase ? 'outline:2px solid #fff;' : ''}">${fmt(v)}</td>`;
       }).join('');
       return `<tr><td style="font-size:11px;padding:4px 8px;white-space:nowrap;color:var(--text-secondary)">${lbl}</td>${cells}</tr>`;
     }).join('');
-    const headers = hm.labels2.map(v => `<th style="font-size:11px;width:${cellW}px;text-align:center;padding:4px">${typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(3)) : v}</th>`).join('');
+    const headers = hm.labels2.map(v => `<th style="font-size:11px;width:${cellW}px;text-align:center;padding:4px">${typeof v === 'number' ? (Number.isInteger(v) ? v : v.toFixed(3)) : esc(v)}</th>`).join('');
     return `<div class="bt-note" style="margin-top:14px"><b>2-D Sensitivity Heatmap</b> · <code>${esc(hm.param1)}</code> × <code>${esc(hm.param2)}</code></div>
     <div style="overflow-x:auto;margin-top:6px"><table style="border-collapse:collapse"><thead><tr><th></th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
   }

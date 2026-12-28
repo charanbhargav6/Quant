@@ -29,11 +29,10 @@ except Exception:
 log = logging.getLogger("crave.mt5_tester")
 
 _CANDIDATE_PATHS = [
-    os.environ.get("MT5_TERMINAL_PATH", ""),
-    r"C:\Program Files\XM Global MT5\terminal64.exe",
     r"C:\Program Files\MetaTrader 5\terminal64.exe",
-    r"C:\Program Files\Vantage Markets MT5 Terminal\terminal64.exe",
     r"C:\Program Files (x86)\MetaTrader 5\terminal64.exe",
+    r"C:\Program Files\XM Global MT5\terminal64.exe",
+    r"C:\Program Files\Vantage Markets MT5 Terminal\terminal64.exe",
 ]
 
 MODEL_MAP = {
@@ -65,10 +64,60 @@ def _safe_is_dir(p: pathlib.Path) -> bool:
         return False
 
 
+def _read_origin_text(orig: pathlib.Path) -> str:
+    raw = orig.read_bytes()
+    return raw.decode("utf-16", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
+
+
+def _discover_installed_candidates() -> list[str]:
+    """Return candidate terminal64.exe paths: env/official first, plus MetaQuotes origin.txt & Program Files."""
+    candidates = list(_CANDIDATE_PATHS)
+    env_p = os.environ.get("MT5_TERMINAL_PATH", "")
+    if env_p:
+        candidates.insert(0, env_p)
+
+    # 1. %APPDATA%\MetaQuotes\Terminal\*\origin.txt records every launched MT5 install folder
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        mq_root = pathlib.Path(appdata) / "MetaQuotes" / "Terminal"
+        if _safe_is_dir(mq_root):
+            try:
+                for sub in sorted(mq_root.iterdir()):
+                    orig = sub / "origin.txt"
+                    if _safe_is_dir(sub) and _safe_is_file(orig):
+                        try:
+                            inst_dir = _read_origin_text(orig).strip()
+                            if inst_dir:
+                                candidates.append(str(pathlib.Path(inst_dir) / "terminal64.exe"))
+                        except Exception:
+                            continue
+            except OSError:
+                pass
+
+    # 2. Scan standard Program Files directories one level deep for broker/prop-firm MT5 installs
+    for pf_env in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        pf_val = os.environ.get(pf_env)
+        if not pf_val:
+            continue
+        pf_root = pathlib.Path(pf_val)
+        if not _safe_is_dir(pf_root):
+            continue
+        try:
+            for sub in sorted(pf_root.iterdir()):
+                if _safe_is_dir(sub):
+                    exe = sub / "terminal64.exe"
+                    if _safe_is_file(exe):
+                        candidates.append(str(exe))
+        except OSError:
+            continue
+
+    return candidates
+
+
 def _dedup_paths():
     seen = set()
     out = []
-    for p in _CANDIDATE_PATHS:
+    for p in _discover_installed_candidates():
         if not p:
             continue
         norm = str(pathlib.Path(p))
@@ -117,10 +166,7 @@ def _terminal_data_dir(terminal_path: str) -> pathlib.Path | None:
         if not _safe_is_file(orig):
             continue
         try:
-            # origin.txt may be UTF-16LE or UTF-8
-            raw = orig.read_bytes()
-            text = raw.decode("utf-16", errors="ignore") if b"\x00" in raw else raw.decode("utf-8", errors="ignore")
-            if text.strip().rstrip("\\/").lower() == install_dir:
+            if _read_origin_text(orig).strip().rstrip("\\/").lower() == install_dir:
                 return sub
         except Exception:
             continue
@@ -215,11 +261,11 @@ def deploy_replay_ea(terminal_path: str = None, force_compile: bool = False) -> 
             need_compile = True
 
     if need_compile:
-        # Prefer metaeditor64.exe alongside target terminal, fallback to XM/MetaTrader 5
+        # Prefer metaeditor64.exe alongside target terminal, fallback to official MetaTrader 5 / XM
         editors = [
             pathlib.Path(tpath).parent / "metaeditor64.exe",
-            pathlib.Path(r"C:\Program Files\XM Global MT5\metaeditor64.exe"),
             pathlib.Path(r"C:\Program Files\MetaTrader 5\metaeditor64.exe"),
+            pathlib.Path(r"C:\Program Files\XM Global MT5\metaeditor64.exe"),
         ]
         editor = next((e for e in editors if _safe_is_file(e)), None)
         if not editor:

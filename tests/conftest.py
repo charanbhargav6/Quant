@@ -1,5 +1,6 @@
 import builtins
 import pathlib
+import subprocess
 import sys
 import types
 
@@ -19,12 +20,23 @@ def _make_live_order_blocker(target_name: str):
 
 
 _GUARDED_MODULES = {
-    "MetaTrader5": ((None, "order_send"),),
+    "MetaTrader5": ((None, "order_send"), (None, "initialize"), (None, "login"), (None, "shutdown")),
     "alpaca.trading.client": (("TradingClient", "submit_order"),),
     "alpaca_trade_api.rest": (("REST", "submit_order"),),
     "kiteconnect": (("KiteConnect", "place_order"),),
     "ccxt": (("Exchange", "create_order"),),
 }
+
+_ORIG_POPEN = subprocess.Popen
+if getattr(_ORIG_POPEN, "_crave_terminal_guard", None) is not True:
+    def _guarded_popen(args, *pargs, **kwargs):
+        cmd0 = str(args[0] if isinstance(args, (list, tuple)) and args else args or "").lower()
+        if "terminal64" in cmd0 or "metaeditor64" in cmd0:
+            raise RuntimeError(f"Blocked unmocked MT5 terminal launch during pytest: {cmd0}")
+        return _ORIG_POPEN(args, *pargs, **kwargs)
+
+    _guarded_popen._crave_terminal_guard = True
+    subprocess.Popen = _guarded_popen
 
 
 def _patch_guarded_module(mod_name: str, mod: object) -> None:

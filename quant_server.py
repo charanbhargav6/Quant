@@ -160,8 +160,7 @@ def _init_broker_background():
         _broker_ready = True
     log.info(f"[Broker] Init done: connected={bool(_mt5 and _mt5.is_connected())}")
 
-# Kick off the Broker connection in the background — Flask starts immediately
-threading.Thread(target=_init_broker_background, daemon=True, name="mt5-init").start()
+# Background threads are started by _start_background_workers() below (skipped under pytest)
 
 def get_broker_agent():
     """Return the Broker agent singleton if initialized (even before connected so SSE can reconnect)."""
@@ -1741,9 +1740,12 @@ def api_strategies_upload_code():
     except Exception as exc:
         return jsonify({"error": f"File write failed: {exc}"}), 500
 
+    raw_lin = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("lineage_id") or "").strip())[:64]
+
     # ── Record in unified State/strategies.json ──────────────────────────────
     saved_entry = {
         "id":              cid,
+        "lineage_id":      raw_lin or cid,
         "name":            name,
         "idea":            f"User-uploaded Python strategy. Class: {class_name}",
         "description":     f"Uploaded Python Strategy ({class_name})",
@@ -2605,6 +2607,14 @@ def api_accounts():
                 except Exception:
                     live_unlocked = False
 
+            acc_terminal = None
+            if (acc.get("broker") or "mt5") == "mt5":
+                try:
+                    from brokers.mt5_agent import resolve_profile_terminal_path
+                    acc_terminal = resolve_profile_terminal_path(acc.get("profile"), acc.get("server"))
+                except Exception:
+                    acc_terminal = None
+
             accounts.append({
                 "db_id":         acc_id,
                 "id":            login,
@@ -2623,6 +2633,8 @@ def api_accounts():
                 "connected":     is_connected and (not halted),
                 "active":        is_connected and (not halted),
                 "server":        acc["server"],
+                "terminal_path": acc_terminal,
+                "terminal_name": Path(acc_terminal).parent.name if acc_terminal else None,
                 "live_trades":   [],
                 "live_win_rate": None,
                 "strategies_enabled": strats,
@@ -2686,6 +2698,54 @@ def api_accounts_list_simple():
         log.error(f"[API] list_simple error: {e}")
 
     return jsonify({"accounts": simple})
+
+
+@app.route("/api/accounts/<acc_id>/activate", methods=["POST"])
+def api_account_activate(acc_id: str):
+    """Automatically launch/switch to an account's dedicated MT5 terminal and log in."""
+    db = get_db_agent()
+    if not db:
+        return jsonify({"ok": False, "error": "Database not available"}), 503
+    acc = None
+    try:
+        if str(acc_id).isdigit():
+            acc = db.get_account(int(acc_id))
+        if not acc:
+            for row in (db.get_accounts() or []):
+                if str(row.get("login", "")) == str(acc_id) or str(row.get("id", "")) == str(acc_id):
+                    acc = row
+                    break
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    if not acc:
+        return jsonify({"ok": False, "error": "Account not found"}), 404
+    broker = (acc.get("broker") or "mt5").lower()
+    if broker != "mt5":
+        return jsonify({"ok": True, "broker": broker, "message": f"{broker} runs in-process"})
+
+    from brokers.mt5_agent import resolve_profile_terminal_path
+    from core.secrets_vault import decrypt_secret
+    term_path = resolve_profile_terminal_path(acc.get("profile"), acc.get("server"))
+    try:
+        pw = decrypt_secret(acc.get("password") or "")
+    except Exception as exc:
+        return jsonify({"ok": False, "error": f"Credential decrypt failed: {exc}"}), 422
+
+    mt5 = get_broker_agent() or _get_or_create_broker_agent()
+    ok = bool(mt5.connect(login=acc.get("login"), password=pw, server=acc.get("server"), terminal_path=term_path))
+    if not ok:
+        return jsonify({"ok": False, "terminal_path": term_path, "error": "Failed to launch or log into account's MT5 terminal"}), 422
+    _conn["mt5"] = True
+    _conn["ts"] = time.time()
+    info = mt5.get_account_info() or {}
+    return jsonify({
+        "ok": True,
+        "login": acc.get("login"),
+        "server": acc.get("server"),
+        "terminal_path": term_path,
+        "terminal_name": Path(term_path).parent.name if term_path else None,
+        "account": info,
+    })
 
 
 @app.route("/api/accounts/<acc_id>")
@@ -4395,9 +4455,6 @@ def _sse_data_loop():
         _t.sleep(1)   # 1 s poll — user confirmed 1s is acceptable (was 5s)
 
 
-threading.Thread(target=_sse_data_loop, daemon=True, name="sse-data").start()
-
-
 def _sse_push_loop():
     """
     Fast heartbeat thread — fires every 1 s using ONLY pre-cached _async_state.
@@ -4527,9 +4584,6 @@ def _sse_push_loop():
 
         _time.sleep(1)
 
-# Start the SSE push loop in a daemon thread
-threading.Thread(target=_sse_push_loop, daemon=True, name="sse-push").start()
-
 
 def _mt5_tick_poll_loop():
     """
@@ -4560,9 +4614,6 @@ def _mt5_tick_poll_loop():
         except Exception:
             pass
         _t.sleep(1)
-
-
-threading.Thread(target=_mt5_tick_poll_loop, daemon=True, name="mt5-tick-poll").start()
 
 
 @app.route("/api/stream")
@@ -5190,8 +5241,29 @@ def _yf_refresh_loop():
         _yf_refresh_all()
 
 
-# Start YF background refresh daemon
-threading.Thread(target=_yf_refresh_loop, daemon=True, name="yf-refresh").start()
+_bg_workers_lock = threading.Lock()
+_bg_workers_started = False
+
+
+def _start_background_workers():
+    """Start server daemon threads once (idempotent; skipped under pytest)."""
+    global _bg_workers_started
+    with _bg_workers_lock:
+        if _bg_workers_started:
+            return
+        _bg_workers_started = True
+        for target, name in (
+            (_init_broker_background, "mt5-init"),
+            (_sse_data_loop, "sse-data"),
+            (_sse_push_loop, "sse-push"),
+            (_mt5_tick_poll_loop, "mt5-tick-poll"),
+            (_yf_refresh_loop, "yf-refresh"),
+        ):
+            threading.Thread(target=target, daemon=True, name=name).start()
+
+
+if not os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get("CRAVE_NO_BG_THREADS") != "1":
+    _start_background_workers()
 
 _markets_cache: dict = {"ts": 0, "data": None}
 _MARKETS_CACHE_TTL  = 10   # 10s live cache
@@ -5980,6 +6052,7 @@ def api_tca_summary():
 if __name__ == "__main__":
     import webbrowser
 
+    _start_background_workers()
     print("=" * 60)
     print("  CRAVE Quant -- Live Backend v2")
     print("=" * 60)

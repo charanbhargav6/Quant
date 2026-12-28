@@ -682,7 +682,9 @@ class BrokerRouter:
                     )
                     last_error = f"Credential decrypt failed for {acc.get('login')}: {type(e).__name__}"
                     continue
-                if not agent.connect(login=acc.get("login"), password=real_password, server=acc.get("server")):
+                from brokers.mt5_agent import resolve_profile_terminal_path
+                acc_term = resolve_profile_terminal_path(acc.get("profile"), acc.get("server"))
+                if not agent.connect(login=acc.get("login"), password=real_password, server=acc.get("server"), terminal_path=acc_term):
                     logger.warning(f"[Router] MT5 login failed for account {acc.get('login')}")
                     continue
 

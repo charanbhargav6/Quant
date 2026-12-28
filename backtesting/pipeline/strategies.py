@@ -228,28 +228,75 @@ class SandboxedStrategy(Strategy):
         return _signals_from_sandbox_dict(res)
 
 
+def build_sandboxed_strategy_from_source(
+    src: str,
+    *,
+    symbol: str = "EURUSD=X",
+    params: dict = None,
+    filename: str = "<sandbox_strategy>",
+    fallback_key: str = "custom_strategy",
+    persistent: bool = True,
+) -> tuple["SandboxedStrategy", dict]:
+    """Validate untrusted strategy Python source via AST gate and instantiate a SandboxedStrategy proxy."""
+    import hashlib as _hl
+    from .code_validator import run_strategy_in_sandbox, validate_strategy_code
+
+    vr = validate_strategy_code(src)
+    if not vr.ok:
+        raise StrategyNotBacktestable(f"Custom strategy failed AST safety gate: {'; '.join(vr.errors[:3])}")
+    try:
+        meta_info = run_strategy_in_sandbox(
+            src, None, class_name=vr.class_name, mode="meta",
+            filename=filename, persistent=persistent,
+        )
+    except Exception as exc:
+        raise StrategyNotBacktestable(f"Custom strategy failed sandbox load: {exc}") from exc
+
+    src_sha = _hl.sha256(src.encode("utf-8", errors="replace")).hexdigest()[:16]
+    cls_name = str(meta_info.get("class_name") or vr.class_name or fallback_key)
+    param_specs = tuple(
+        ParamSpec(
+            str(p["name"]), float(p["default"]), float(p["lo"]),
+            float(p["hi"]), float(p["step"]), str(p.get("kind") or "float"),
+        )
+        for p in (meta_info.get("params") or [])
+    )
+    cls_attrs = {
+        "__qualname__": f"{cls_name}:{src_sha}",
+        "key": meta_info.get("key") or fallback_key,
+        "label": meta_info.get("label") or cls_name,
+        "PARAMS": param_specs,
+        "TIMEFRAME": meta_info.get("timeframe"),
+        "MARKET": meta_info.get("market"),
+        "INSTRUMENTS": tuple(meta_info.get("instruments") or ()),
+        "AUX_SYMBOLS": tuple(meta_info.get("aux_symbols") or ()),
+        "GATE_POLICY": str(meta_info.get("gate_policy") or "legacy"),
+        "ALLOW_REVERSAL": bool(meta_info.get("allow_reversal", False)),
+        "EOD_FLATTEN": bool(meta_info.get("eod_flatten", False)),
+        "PENDING_TTL_BARS": int(meta_info.get("pending_ttl_bars", 10)),
+        "EXIT_STOP_LABEL": str(meta_info.get("exit_stop_label") or "channel_exit"),
+        "EXECUTION_RULES": dict(meta_info.get("execution_rules") or {}),
+        "PARTIAL_STAGES": meta_info.get("partial_stages"),
+        "_source": src,
+        "_filename": filename,
+        "_class_name": cls_name,
+        "_uses_context_flag": bool(meta_info.get("uses_context", False)),
+    }
+    proxy_cls = type(cls_name, (SandboxedStrategy,), cls_attrs)
+    strat_inst = proxy_cls(params=params, symbol=symbol)
+    return strat_inst, meta_info
+
+
 def resolve(ref: str, symbol: str = None, params: dict = None):
     """ref: unified strategy id | 'candidate:<id>' | 'adapter:<key>' | 'custom:<id>'  ->  (strategy, info)"""
     # ── custom uploaded Python strategy ──────────────────────────────────────
     if ref.startswith("custom:"):
         cid = ref.split(":", 1)[1]
-        import hashlib as _hl
         import pathlib as _pl
-        from .code_validator import run_strategy_in_sandbox, validate_strategy_code
         py_path = _pl.Path(__file__).parent.parent / "strategies_custom" / f"{cid}.py"
         if not py_path.exists():
             raise StrategyNotBacktestable(f"Custom strategy file not found: {py_path}")
         src = py_path.read_text(encoding="utf-8")
-        vr = validate_strategy_code(src)
-        if not vr.ok:
-            raise StrategyNotBacktestable(f"Custom strategy failed AST safety gate: {'; '.join(vr.errors[:3])}")
-        try:
-            meta_info = run_strategy_in_sandbox(
-                src, None, class_name=vr.class_name, mode="meta",
-                filename=str(py_path), persistent=True,
-            )
-        except Exception as exc:
-            raise StrategyNotBacktestable(f"Custom strategy failed sandbox load: {exc}") from exc
 
         sym = symbol or "EURUSD=X"
         # Preserve the registry's human-readable name & lineage instead of overwriting with raw class name
@@ -260,38 +307,10 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
                     sdef = cand
                     break
         eff_params = params if params is not None else (sdef or {}).get("params")
-        src_sha = _hl.sha256(src.encode("utf-8", errors="replace")).hexdigest()[:16]
-        cls_name = str(meta_info.get("class_name") or vr.class_name or cid)
-        param_specs = tuple(
-            ParamSpec(
-                str(p["name"]), float(p["default"]), float(p["lo"]),
-                float(p["hi"]), float(p["step"]), str(p.get("kind") or "float"),
-            )
-            for p in (meta_info.get("params") or [])
+        strat_inst, meta_info = build_sandboxed_strategy_from_source(
+            src, symbol=sym, params=eff_params, filename=str(py_path), fallback_key=cid, persistent=True,
         )
-        cls_attrs = {
-            "__qualname__": f"{cls_name}:{src_sha}",
-            "key": meta_info.get("key") or cid,
-            "label": meta_info.get("label") or cls_name,
-            "PARAMS": param_specs,
-            "TIMEFRAME": meta_info.get("timeframe"),
-            "MARKET": meta_info.get("market"),
-            "INSTRUMENTS": tuple(meta_info.get("instruments") or ()),
-            "AUX_SYMBOLS": tuple(meta_info.get("aux_symbols") or ()),
-            "GATE_POLICY": str(meta_info.get("gate_policy") or "legacy"),
-            "ALLOW_REVERSAL": bool(meta_info.get("allow_reversal", False)),
-            "EOD_FLATTEN": bool(meta_info.get("eod_flatten", False)),
-            "PENDING_TTL_BARS": int(meta_info.get("pending_ttl_bars", 10)),
-            "EXIT_STOP_LABEL": str(meta_info.get("exit_stop_label") or "channel_exit"),
-            "EXECUTION_RULES": dict(meta_info.get("execution_rules") or {}),
-            "PARTIAL_STAGES": meta_info.get("partial_stages"),
-            "_source": src,
-            "_filename": str(py_path),
-            "_class_name": cls_name,
-            "_uses_context_flag": bool(meta_info.get("uses_context", False)),
-        }
-        proxy_cls = type(cls_name, (SandboxedStrategy,), cls_attrs)
-        strat_inst = proxy_cls(params=eff_params, symbol=sym)
+        cls_name = str(meta_info.get("class_name") or cid)
         disp_name = (sdef or {}).get("name") or meta_info.get("label") or cls_name
         lineage = (sdef or {}).get("lineage_id") or (sdef or {}).get("parent_id") or cid
         return strat_inst, {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}

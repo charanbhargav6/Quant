@@ -28,6 +28,7 @@ import re
 import threading
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional, Dict, List
 
 logger = logging.getLogger("crave.mt5")
@@ -93,6 +94,40 @@ SYMBOL_MAP = {
 REVERSE_SYMBOL_MAP = {v: k for k, v in SYMBOL_MAP.items()}
 
 
+def resolve_profile_terminal_path(profile: str = None, server: str = None) -> Optional[str]:
+    """Resolve an account's dedicated MT5 terminal64.exe from .env.<profile> or broker server."""
+    if profile:
+        env_file = Path(__file__).resolve().parent.parent / f".env.{profile}"
+        if env_file.exists():
+            try:
+                for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    ls = line.strip()
+                    if ls.startswith("MT5_TERMINAL_PATH="):
+                        val = ls.split("=", 1)[1].strip().strip('"').strip("'")
+                        if val and os.path.exists(val):
+                            return val
+            except Exception:
+                pass
+    try:
+        from backtesting.mt5_tester import _dedup_paths, find_mt5_terminal
+        paths = _dedup_paths()
+        srv = str(server or "").lower()
+        if "xmglobal" in srv or srv.startswith("xm"):
+            xm = next((p for p in paths if "xm" in Path(p).parent.name.lower()), None)
+            if xm:
+                return xm
+        elif "vantage" in srv:
+            vt = next((p for p in paths if "vantage" in Path(p).parent.name.lower()), None)
+            if vt:
+                return vt
+        official = next((p for p in paths if Path(p).parent.name.lower() == "metatrader 5"), None)
+        if official:
+            return official
+        return find_mt5_terminal() or None
+    except Exception:
+        return os.environ.get("MT5_TERMINAL_PATH") or None
+
+
 class MT5Agent:
     """MetaTrader 5 broker agent for live/demo execution."""
 
@@ -136,7 +171,7 @@ class MT5Agent:
     # CONNECTION
     # ─────────────────────────────────────────────────────────────────────────
 
-    def connect(self, login: int = None, password: str = None, server: str = None) -> bool:
+    def connect(self, login: int = None, password: str = None, server: str = None, terminal_path: str = None) -> bool:
         """Initialize MT5 terminal and login."""
         try:
             import MetaTrader5 as mt5
@@ -156,40 +191,57 @@ class MT5Agent:
                 pass
             self._connected = False
 
-            terminal_path = os.environ.get("MT5_TERMINAL_PATH")
-            # If no env var, try XM Global MT5 first (broker-provided terminal),
-            # then fall back to standard MetaTrader 5 installation paths.
+            terminal_path = (str(terminal_path or "").strip() or None) or os.environ.get("MT5_TERMINAL_PATH")
+            # If no explicit path/env var, prefer Official MetaTrader 5 first, then any discovered terminal.
+            if not terminal_path:
+                try:
+                    from backtesting.mt5_tester import find_mt5_terminal
+                    terminal_path = find_mt5_terminal() or None
+                except Exception:
+                    terminal_path = None
             if not terminal_path:
                 for p in [
-                    r"C:\Program Files\XM Global MT5\terminal64.exe",
                     r"C:\Program Files\MetaTrader 5\terminal64.exe",
                     r"C:\Program Files (x86)\MetaTrader 5\terminal64.exe",
+                    r"C:\Program Files\XM Global MT5\terminal64.exe",
                 ]:
                     if os.path.exists(p):
                         terminal_path = p
                         logger.info(f"[MT5] Auto-detected terminal: {p}")
                         break
 
-            # AUTO-LAUNCH: If the terminal is not already running, start it.
-            # mt5.initialize() blocks indefinitely if no terminal process is found.
-            # We check for a running terminal64.exe and launch it if missing.
+            # AUTO-LAUNCH: Check if THIS specific terminal_path executable is running
+            # (not just any terminal64.exe, so XM + Official MT5 / prop terminals launch independently).
             import subprocess, time as _time
             import psutil
-            _terminal_running = any(
-                "terminal64" in (p.name() or "").lower()
-                for p in psutil.process_iter(["name"])
-            )
+
+            def _is_target_terminal_running(target_exe: Optional[str]) -> bool:
+                norm_target = os.path.normcase(os.path.abspath(target_exe)) if target_exe else None
+                for p in psutil.process_iter(["name", "exe"]):
+                    try:
+                        pname = (p.info.get("name") or "").lower()
+                        if "terminal64" not in pname:
+                            continue
+                        if not norm_target:
+                            return True
+                        pexe = p.info.get("exe") or ""
+                        if pexe and os.path.normcase(os.path.abspath(pexe)) == norm_target:
+                            return True
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+                return False
+
+            _terminal_running = _is_target_terminal_running(terminal_path)
             if not _terminal_running and terminal_path and os.path.exists(terminal_path):
-                logger.info(f"[MT5] Terminal not running — launching: {terminal_path}")
+                logger.info(f"[MT5] Target terminal not running — launching: {terminal_path}")
                 subprocess.Popen(
                     [terminal_path],
                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
                 )
-                # Wait for terminal to start and open its IPC pipe (up to 20 s)
+                # Wait for this terminal to start and open its IPC pipe (up to 20 s)
                 for _i in range(20):
                     _time.sleep(1)
-                    if any("terminal64" in (p.name() or "").lower()
-                           for p in psutil.process_iter(["name"])):
+                    if _is_target_terminal_running(terminal_path):
                         logger.info(f"[MT5] Terminal started (waited {_i+1}s)")
                         break
                 else:

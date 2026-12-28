@@ -230,24 +230,17 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         )
         return out
 
-    # Layer 2: compile and execute generate() / causality_check()
-    ns: dict = {}
+    # Layer 2: compile and execute generate() / causality_check() strictly inside the subprocess sandbox
     try:
-        compiled = compile(code, f"<ai_studio:{vr.class_name}>", "exec")
-        exec(compiled, ns, ns)
+        strat, _meta = strat_mod.build_sandboxed_strategy_from_source(
+            code,
+            symbol="EURUSD=X",
+            filename=f"<ai_studio:{vr.class_name}>",
+            fallback_key=vr.class_name or "ai_studio_strategy",
+            persistent=True,
+        )
     except Exception as exc:
-        out["error"] = f"Compile/import error: {type(exc).__name__}: {exc}"
-        return out
-
-    cls = ns.get(vr.class_name)
-    if cls is None or not isinstance(cls, type) or not issubclass(cls, strat_mod.Strategy):
-        out["error"] = f"Class '{vr.class_name}' is not a valid Strategy subclass after execution."
-        return out
-
-    try:
-        strat = cls()
-    except Exception as exc:
-        out["error"] = f"Instantiation error in {vr.class_name}(): {type(exc).__name__}: {exc}"
+        out["error"] = f"Sandbox load/instantiation error in {vr.class_name}: {type(exc).__name__}: {exc}"
         return out
 
     eff_tf = _normalize_timeframe(getattr(strat, "TIMEFRAME", timeframe) or timeframe)

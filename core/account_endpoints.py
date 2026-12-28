@@ -140,12 +140,15 @@ def register_account_routes(app, get_db_agent, log):
             return jsonify({"status": "error",
                              "reason": f"Unknown prop firm '{prop_firm_key}'"})
 
+        terminal_path = str(data.get("mt5_terminal_path") or data.get("path") or "").strip()
+
         # ── Broker-specific credential shape (see account_connector.py) ────
         if broker == "mt5":
             creds = {
                 "login": data.get("login"),
                 "password": data.get("password"),
                 "server": data.get("server"),
+                "terminal_path": terminal_path or None,
             }
         elif broker == "binance":
             creds = {
@@ -231,8 +234,6 @@ def register_account_routes(app, get_db_agent, log):
                 "BROKER_VERIFIED_BALANCE": result["balance"],
             }
 
-        terminal_path = str(data.get("mt5_terminal_path") or data.get("path") or "").strip()
-
         if broker == "mt5":
             _write_profile_env(profile, {
                 "MT5_LOGIN": creds.get("login"),
@@ -279,6 +280,12 @@ def register_account_routes(app, get_db_agent, log):
         launch_result = None
         custom_path = terminal_path
         primary_path = str(os.environ.get("MT5_TERMINAL_PATH") or "").strip()
+        if not primary_path and broker == "mt5":
+            try:
+                from backtesting.mt5_tester import find_mt5_terminal
+                primary_path = find_mt5_terminal()
+            except Exception:
+                primary_path = ""
         needs_isolated_proc = bool(custom_path and custom_path.lower() != primary_path.lower())
         if account_id and broker == "mt5" and needs_isolated_proc:
             from core.process_supervisor import get_supervisor
