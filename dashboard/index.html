@@ -2634,21 +2634,28 @@ async function loadStrategies() {
   document.getElementById('strategy-cards-grid').innerHTML = strategies.length ? strategies.map(s => {
     const bt = s.static_backtest || {};
     const isEnabled = s.enabled !== false;
+    const pbsKeys = (s.params_by_symbol && typeof s.params_by_symbol === 'object') ? Object.keys(s.params_by_symbol) : [];
+    const pbsLiveCount = pbsKeys.filter(k => s.params_by_symbol[k]?.live_ready && s.params_by_symbol[k]?.enabled !== false).length;
+    const pbsTfs = [...new Set(pbsKeys.map(k => (s.params_by_symbol[k]?.timeframe || '').toLowerCase()).filter(Boolean))];
+    const metaTfLabel = pbsTfs.length > 1 ? `Multi-TF (${pbsTfs.join('/')})` : (pbsTfs[0] || s.timeframe || '—');
+    const metaInstLabel = pbsKeys.length ? `${pbsKeys.length} assets (${pbsKeys.slice(0,2).join(', ')}${pbsKeys.length > 2 ? '…' : ''})` : ((s.instruments || []).slice(0,2).join(', ') || '—');
     const isLive = s.live_ready && isEnabled;
     const isCandidate = s._candidate;
     const sid = s.id || s.name || '';
     const pnlClass = (s.overall_pnl || 0) >= 0 ? 'text-green' : 'text-red';
     const badgeHtml = !isEnabled
       ? '<span class="badge badge-muted">Disabled</span>'
-      : isCandidate
-        ? '<span class="badge badge-purple">🧪 Candidate</span>'
-        : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Backtest Only'}</span>`;
+      : pbsKeys.length
+        ? `<span class="badge ${pbsLiveCount > 0 ? 'badge-green' : 'badge-amber'}">${pbsLiveCount}/${pbsKeys.length} Live</span>`
+        : isCandidate
+          ? '<span class="badge badge-purple">🧪 Candidate</span>'
+          : `<span class="badge ${isLive ? 'badge-green' : 'badge-amber'}">${isLive ? 'Live Ready' : 'Backtest Only'}</span>`;
     return `
       <div class="strategy-card animate-fade-in${isCandidate ? ' strategy-card-candidate' : ''}${isEnabled ? '' : ' strategy-card-disabled'}" data-strategy="${_escHtml(sid)}">
         <div class="strategy-card-header">
           <div>
             <div class="strategy-card-name">${_escHtml(s.name)}</div>
-            <div class="strategy-card-meta">${_escHtml((s.instruments || []).slice(0,2).join(', ') || '—')} · ${_escHtml(s.timeframe || '—')}</div>
+            <div class="strategy-card-meta">${_escHtml(metaInstLabel)} · ${_escHtml(metaTfLabel)}</div>
           </div>
           ${badgeHtml}
         </div>
@@ -2712,18 +2719,28 @@ async function loadStrategies() {
   tbody.innerHTML = strategies.map(s => {
     const bt = s.static_backtest || {};
     const isEnabled = s.enabled !== false;
+    const pbsKeys = (s.params_by_symbol && typeof s.params_by_symbol === 'object') ? Object.keys(s.params_by_symbol) : [];
+    const pbsLiveCount = pbsKeys.filter(k => s.params_by_symbol[k]?.live_ready && s.params_by_symbol[k]?.enabled !== false).length;
+    const pbsTfs = [...new Set(pbsKeys.map(k => (s.params_by_symbol[k]?.timeframe || '').toLowerCase()).filter(Boolean))];
+    const rowInst = pbsKeys.length ? `${pbsKeys.length} assets` : ((s.instruments || []).slice(0,1).join(', ') || '—');
+    const rowTf = pbsTfs.length > 1 ? 'Multi-TF' : (pbsTfs[0] || s.timeframe || '—');
     const isLive = s.live_ready && isEnabled;
     const sid = s.id || s.name || '';
+    const rowBadge = !isEnabled
+      ? '<span class="badge badge-muted">Disabled</span>'
+      : pbsKeys.length
+        ? `<span class="badge ${pbsLiveCount > 0 ? 'badge-green' : 'badge-amber'}">${pbsLiveCount}/${pbsKeys.length} Live</span>`
+        : `<span class="badge ${s._candidate ? 'badge-purple' : isLive ? 'badge-green' : 'badge-amber'}">${s._candidate ? '🧪 Cand' : isLive ? '✓ Live' : '◌ Backtest'}</span>`;
     return `<tr style="${!isEnabled ? 'opacity:.55;' : s._candidate ? 'opacity:.85;' : ''}">
       <td class="td-primary">${_escHtml(s.name)}${s._candidate ? ' <span class="badge badge-purple" style="font-size:9px">CAND</span>' : ''}${!isEnabled ? ' <span class="badge badge-muted" style="font-size:9px">OFF</span>' : ''}</td>
-      <td>${_escHtml((s.instruments || []).slice(0,1).join(', ') || '—')}</td>
-      <td class="mono">${_escHtml(s.timeframe || '—')}</td>
+      <td>${_escHtml(rowInst)}</td>
+      <td class="mono">${_escHtml(rowTf)}</td>
       <td class="mono">${s.trades_db || 0}</td>
       <td class="mono">${bt.win_rate != null ? bt.win_rate + '%' : '—'}</td>
       <td class="mono ${(bt.expectancy_r||0) >= 0.2 ? 'td-positive' : 'td-negative'}">${bt.expectancy_r != null ? (bt.expectancy_r > 0 ? '+' : '') + bt.expectancy_r + 'R' : '—'}</td>
       <td class="mono ${(s.max_drawdown||0) < -15 ? 'td-negative' : ''}">${s.max_drawdown != null ? s.max_drawdown + '%' : '—'}</td>
       <td><span class="badge badge-muted">${_escHtml(!isEnabled ? 'Disabled' : (s.eligible || (s._candidate ? 'Pending' : 'Active')))}</span></td>
-      <td><span class="badge ${!isEnabled ? 'badge-muted' : s._candidate ? 'badge-purple' : isLive ? 'badge-green' : 'badge-amber'}">${!isEnabled ? 'Disabled' : s._candidate ? '🧪 Cand' : isLive ? '✓ Live' : '◌ Backtest'}</span></td>
+      <td>${rowBadge}</td>
       <td>
         <div style="display:flex;align-items:center;gap:8px">
           <span class="crave-switch-wrap" data-tip="${isEnabled ? 'Turn OFF strategy' : 'Turn ON strategy'}">
@@ -4854,8 +4871,45 @@ function renderStrategyDetail(s) {
     `<span class="badge ${s.live_ready ? 'badge-green' : 'badge-amber'}" style="margin-right:6px">${s.live_ready ? '✓ Live Ready' : '◌ Backtest Only'}</span>` +
     `<span style="color:var(--text-muted)">${_escHtml((s.instruments||[]).slice(0,3).join(', '))} · ${_escHtml(s.timeframe || '')}</span>`;
 
+  const pbsObj = (s.params_by_symbol && typeof s.params_by_symbol === 'object') ? s.params_by_symbol : {};
+  const pbsEntries = Object.entries(pbsObj);
+  const presetsHtml = `
+    <div style="margin-bottom:var(--space-4)">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-2);gap:8px;flex-wrap:wrap">
+        <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted)">Asset Presets (.set) &amp; Per-Asset Live</div>
+        <label class="btn btn-secondary btn-sm" style="font-size:11px;padding:4px 8px;cursor:pointer;display:inline-flex;align-items:center;gap:5px">
+          <i data-lucide="upload" width="12" height="12"></i> Import .set
+          <input type="file" accept=".set" style="display:none" onchange="importPresetIntoStrategy('${_escHtml(s.id)}', this)">
+        </label>
+      </div>
+      ${pbsEntries.length ? pbsEntries.map(([sym, p]) => {
+        const pEn = p.enabled !== false;
+        const pLive = !!(p.live_ready && pEn);
+        const pTf = p.timeframe || s.timeframe || '15m';
+        const unm = Array.isArray(p.unmatched_keys) ? p.unmatched_keys : [];
+        return `<div style="padding:8px 10px;margin-bottom:6px;background:var(--surface-2);border:1px solid var(--border-subtle);border-radius:var(--radius)">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+            <div style="min-width:0">
+              <span style="font-size:12px;font-weight:700">${_escHtml(sym)}</span>
+              <span class="badge badge-muted" style="font-size:10px;margin-left:5px">${_escHtml(pTf)}</span>
+              <span class="badge ${!pEn ? 'badge-muted' : pLive ? 'badge-green' : 'badge-amber'}" style="font-size:10px;margin-left:4px">${!pEn ? 'OFF' : pLive ? '✓ Live' : '◌ Backtest'}</span>
+              ${p.source_set ? `<div style="font-size:10px;color:var(--text-muted);margin-top:2px">${_escHtml(p.source_set)} · ${Object.keys(p.params || {}).length} params</div>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+              <button type="button" class="btn btn-ghost btn-sm" style="font-size:10px;padding:3px 6px" onclick="runPresetBacktest('${_escHtml(s.id)}','${_escHtml(sym)}','${_escHtml(pTf)}')">Backtest</button>
+              <button type="button" class="btn btn-ghost btn-sm" style="font-size:10px;padding:3px 6px;color:${p.live_ready ? '#fbbf24' : '#34d399'}" onclick="togglePresetPromote('${_escHtml(s.id)}','${_escHtml(sym)}',${p.live_ready ? 'false' : 'true'})">${p.live_ready ? 'Demote' : 'Promote'}</button>
+              <button type="button" class="btn btn-ghost btn-sm" style="font-size:10px;padding:3px 6px" onclick="togglePresetEnabled('${_escHtml(s.id)}','${_escHtml(sym)}',${pEn ? 'false' : 'true'})">${pEn ? 'Disable' : 'Enable'}</button>
+              <button type="button" class="btn btn-ghost btn-sm" style="font-size:10px;padding:3px 6px;color:#f87171" onclick="deleteStrategyPreset('${_escHtml(s.id)}','${_escHtml(sym)}')">✕</button>
+            </div>
+          </div>
+          ${unm.length ? `<div style="font-size:10px;color:#fbbf24;margin-top:4px">⚠ Ignored unmatched keys: ${_escHtml(unm.join(', '))}</div>` : ''}
+        </div>`;
+      }).join('') : `<div style="font-size:11.5px;color:var(--text-muted);padding:8px 10px;background:var(--surface-2);border-radius:var(--radius)">No per-asset .set presets attached. Import a .set file to configure asset-specific parameters &amp; timeframes.</div>`}
+    </div>`;
+
   document.getElementById('sd-body').innerHTML = `
     ${s.description ? `<div style="font-size:12px;color:var(--text-muted);line-height:1.5;margin-bottom:var(--space-4);padding:10px;background:var(--surface-2);border-radius:var(--radius)">${_escHtml(s.description)}</div>` : ''}
+    ${presetsHtml}
     <div style="margin-bottom:var(--space-4)">
       <div style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:var(--text-muted);margin-bottom:var(--space-2)">Backtest Performance</div>
       ${row('Win Rate',        bt.win_rate != null ? bt.win_rate + '%' : null)}
@@ -5182,16 +5236,24 @@ window.addEventListener('accountChanged', function(e) {
               <option value="auto" selected>Auto-Detect Input</option>
               <option value="english">Plain-English Rules</option>
               <option value="pinescript">TradingView PineScript</option>
+              <option value="mql5">MQL5 Expert Advisor (.mq5)</option>
               <option value="python">External Python Script(s)</option>
             </select>
             <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px"
-              data-tip="Select one or multiple external strategy files (.py, .pine, .txt)">
+              data-tip="Select one or multiple files (.mq5, .mqh, .set, .py, .pine, .txt)">
               <i data-lucide="files" width="13" height="13"></i> Load File(s)
-              <input type="file" id="sc-ai-files" multiple accept=".py,.pine,.txt,.md,.json" style="display:none" onchange="loadAiConverterFiles(this)">
+              <input type="file" id="sc-ai-files" multiple accept=".py,.pine,.mq5,.mqh,.set,.txt,.md,.json" style="display:none" onchange="loadAiConverterFiles(this)">
+            </label>
+            <label class="btn btn-secondary" style="font-size:11.5px;padding:5px 10px;cursor:pointer;display:inline-flex;align-items:center;gap:6px"
+              data-tip="Load an entire strategy folder (auto-groups multiple strategies &amp; .set presets)">
+              <i data-lucide="folder-open" width="13" height="13"></i> Add Folder
+              <input type="file" id="sc-ai-folder" webkitdirectory multiple style="display:none" onchange="loadAiConverterFiles(this)">
             </label>
           </div>
         </div>
         <div id="sc-ai-files-chip" style="display:none;font-size:11.5px;color:#93c5fd;padding:6px 10px;background:rgba(59,130,246,0.1);border:1px solid rgba(59,130,246,0.28);border-radius:8px"></div>
+        <!-- Multi-strategy Bundle & .set Preset Staging Panel -->
+        <div id="sc-staging-panel" style="display:none;flex-direction:column;gap:8px;padding:10px 12px;background:rgba(15,23,42,0.72);border:1px solid rgba(99,102,241,0.32);border-radius:10px"></div>
         <textarea id="sc-ai-source" rows="7" class="crave-textarea"
           style="font-family:var(--font-mono);font-size:12px;line-height:1.6;resize:vertical"
           placeholder="Describe your strategy rules in plain English, OR paste PineScript / external Python code, OR load multiple files above...&#10;&#10;4-Agent Forge Loop runs: 1. RequirementArchitect (clarifies &amp; fills gaps) → 2. ModelResearcher (market telemetry &amp; params) → 3. StrategyBuilder &amp; Parameter Nudger (IS test loop) → 4. SystemAuditor (overall algorithm check)."></textarea>
@@ -5585,35 +5647,341 @@ function loadStrategyPyFile(input) {
   input.value = '';
 }
 
+let _scStaged = { files: {}, bundles: [], presets: [], activeBundleId: null };
+
+function _readFileAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => {
+      const s = String(r.result || '');
+      const idx = s.indexOf(',');
+      resolve(idx >= 0 ? s.slice(idx + 1) : s);
+    };
+    r.onerror = () => reject(new Error(`Failed reading ${file.name}`));
+    r.readAsDataURL(file);
+  });
+}
+
+function _getActiveBundle() {
+  return (_scStaged.bundles || []).find(b => b.id === _scStaged.activeBundleId) || _scStaged.bundles[0] || null;
+}
+
+function _getActivePresetMap() {
+  const b = _getActiveBundle();
+  const map = {};
+  const list = (_scStaged.presets || []).filter(p => !b || p.bundleId === b.id);
+  for (const p of list) {
+    const sym = (p.symbol || '').trim();
+    if (!sym) continue;
+    map[sym] = {
+      timeframe: (p.timeframe || '1h').trim().toLowerCase(),
+      params: p.params || {},
+      ranges: p.ranges || {},
+      source_set: p.filename || '',
+    };
+  }
+  return map;
+}
+
+function _getActivePresetKeys() {
+  const b = _getActiveBundle();
+  const keys = new Set();
+  for (const p of (_scStaged.presets || [])) {
+    if (b && p.bundleId !== b.id) continue;
+    for (const k of Object.keys(p.params || {})) keys.add(k);
+  }
+  return Array.from(keys);
+}
+
+function _syncActiveBundleToEditor() {
+  const b = _getActiveBundle();
+  if (!b) return;
+  const parts = (b.logic_files || []).map(path => {
+    const f = _scStaged.files[path];
+    if (!f) return '';
+    return (b.logic_files.length === 1) ? f.text : `# === FILE: ${path} ===\n${f.text}`;
+  }).filter(Boolean);
+  const srcEl = document.getElementById('sc-ai-source');
+  if (srcEl) srcEl.value = parts.join('\n\n');
+  const nameEl = document.getElementById('sc-name');
+  if (nameEl && b.name) nameEl.value = b.name;
+  const kindEl = document.getElementById('sc-ai-kind');
+  if (kindEl && b.source_kind) kindEl.value = b.source_kind;
+  const pMap = _getActivePresetMap();
+  const pSyms = Object.keys(pMap);
+  const instEl = document.getElementById('sc-instruments');
+  if (instEl && pSyms.length) instEl.value = pSyms.join(', ');
+  const tfEl = document.getElementById('sc-timeframe');
+  if (tfEl && pSyms.length && pMap[pSyms[0]].timeframe) {
+    const m = { '5m':'M5', '15m':'M15', '30m':'M30', '1h':'H1', '4h':'H4', '1d':'D1' }[pMap[pSyms[0]].timeframe];
+    if (m) tfEl.value = m;
+  }
+}
+
+function _selectStagedBundle(bid) {
+  _scStaged.activeBundleId = bid;
+  _syncActiveBundleToEditor();
+  _renderStagingPanel();
+}
+
+function _updateStagedPreset(idx, field, value) {
+  const p = _scStaged.presets[idx];
+  if (!p) return;
+  p[field] = value;
+  if (field === 'symbol' || field === 'timeframe') {
+    const pMap = _getActivePresetMap();
+    const instEl = document.getElementById('sc-instruments');
+    if (instEl && Object.keys(pMap).length) instEl.value = Object.keys(pMap).join(', ');
+  }
+}
+
+function _clearStaging() {
+  _scStaged = { files: {}, bundles: [], presets: [], activeBundleId: null };
+  const panel = document.getElementById('sc-staging-panel');
+  if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
+  const chip = document.getElementById('sc-ai-files-chip');
+  if (chip) chip.style.display = 'none';
+}
+
+function _renderStagingPanel() {
+  const panel = document.getElementById('sc-staging-panel');
+  if (!panel) return;
+  if (!_scStaged.bundles.length && !_scStaged.presets.length) {
+    panel.style.display = 'none';
+    return;
+  }
+  panel.style.display = 'flex';
+  const bRows = _scStaged.bundles.map(b => {
+    const active = b.id === _scStaged.activeBundleId;
+    const pCnt = _scStaged.presets.filter(p => p.bundleId === b.id).length;
+    return `<button type="button" onclick="_selectStagedBundle('${_escHtml(b.id)}')"
+      style="text-align:left;padding:6px 10px;border-radius:7px;cursor:pointer;font-size:11.5px;background:${active ? 'rgba(99,102,241,0.22)' : 'rgba(255,255,255,0.03)'};border:1px solid ${active ? 'rgba(129,140,248,0.65)' : 'rgba(255,255,255,0.08)'};color:${active ? '#e0e7ff' : '#cbd5e1'}">
+      <b>${_escHtml(b.name)}</b> <span style="opacity:.75">(${_escHtml(b.source_kind)} · ${b.logic_files.length} logic · ${pCnt} .set)</span>
+      ${active ? ' <span style="color:#34d399;font-size:10px">● Active</span>' : ''}
+    </button>`;
+  }).join('');
+
+  const pRows = _scStaged.presets.map((p, idx) => `
+    <tr>
+      <td style="padding:4px 6px;font-size:11px;color:#e2e8f0">${_escHtml(p.filename)}</td>
+      <td style="padding:4px 6px"><input type="text" value="${_escHtml(p.symbol || '')}" placeholder="e.g. XAUUSD=X" class="crave-input" style="padding:3px 6px;font-size:11px;min-width:95px" onchange="_updateStagedPreset(${idx}, 'symbol', this.value)"></td>
+      <td style="padding:4px 6px"><select class="crave-select" style="padding:3px 5px;font-size:11px" onchange="_updateStagedPreset(${idx}, 'timeframe', this.value)">
+        ${['1m','5m','15m','30m','1h','4h','1d'].map(tf => `<option value="${tf}" ${(p.timeframe || '1h') === tf ? 'selected' : ''}>${tf}</option>`).join('')}
+      </select></td>
+      <td style="padding:4px 6px;font-size:11px;color:#94a3b8">${p.count || 0}</td>
+      <td style="padding:4px 6px"><select class="crave-select" style="padding:3px 5px;font-size:11px" onchange="_updateStagedPreset(${idx}, 'bundleId', this.value)">
+        ${_scStaged.bundles.map(b => `<option value="${_escHtml(b.id)}" ${p.bundleId === b.id ? 'selected' : ''}>${_escHtml(b.name)}</option>`).join('')}
+      </select></td>
+    </tr>`).join('');
+
+  panel.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <div style="font-size:11.5px;font-weight:600;color:#c7d2fe">Staged Strategy Bundles (${_scStaged.bundles.length}) &amp; Asset Presets (${_scStaged.presets.length})</div>
+      <button type="button" onclick="_clearStaging()" class="btn btn-ghost btn-sm" style="font-size:10.5px;padding:2px 7px;color:#94a3b8">Clear</button>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">${bRows}</div>
+    ${_scStaged.presets.length ? `
+      <div style="overflow-x:auto">
+        <table style="width:100%;border-collapse:collapse;margin-top:4px">
+          <thead><tr style="text-align:left;font-size:10px;color:#94a3b8;text-transform:uppercase;border-bottom:1px solid rgba(255,255,255,0.08)">
+            <th style="padding:3px 6px">.set File</th><th style="padding:3px 6px">Symbol</th><th style="padding:3px 6px">Timeframe</th><th style="padding:3px 6px">Params</th><th style="padding:3px 6px">Bundle</th>
+          </tr></thead>
+          <tbody>${pRows}</tbody>
+        </table>
+      </div>
+      <div style="font-size:10.5px;color:#94a3b8">Logic files go to AI Converter; .set files are parsed deterministically and saved as per-asset presets with their own timeframes &amp; live toggles.</div>` : ''}`;
+}
+
 async function loadAiConverterFiles(input) {
   const files = Array.from(input?.files || []);
   if (!files.length) return;
   try {
-    const parts = await Promise.all(files.map(f => new Promise((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve({ name: f.name, size: f.size, text: String(r.result || '') });
-      r.onerror = () => reject(new Error(`Failed reading ${f.name}`));
-      r.readAsText(f);
-    })));
-    const combined = (parts.length === 1)
-      ? parts[0].text
-      : parts.map(p => `# === FILE: ${p.name} (${p.size} bytes) ===\n${p.text}`).join('\n\n');
-    const srcEl = document.getElementById('sc-ai-source');
-    if (srcEl) srcEl.value = combined;
+    const allowedExt = /\.(py|pine|mq5|mqh|set|txt|md|json)$/i;
+    const filtered = files.filter(f => allowedExt.test(f.name));
+    if (!filtered.length) {
+      _showToast('No supported files (.mq5, .mqh, .set, .py, .pine, .txt, .md, .json) found.', 'warn', 4000);
+      return;
+    }
+
+    const filePayloads = [];
+    const setPayloads = [];
+    const stagedMap = {};
+    for (const f of filtered) {
+      const relPath = (f.webkitRelativePath || f.name).replace(/\\/g, '/');
+      if (/\.set$/i.test(f.name)) {
+        const b64 = await _readFileAsBase64(f);
+        setPayloads.push({ name: f.name, path: relPath, content: b64, is_base64: true });
+        filePayloads.push({ name: f.name, path: relPath, content: '', is_base64: false });
+      } else {
+        const b64 = await _readFileAsBase64(f);
+        const text = await f.text();
+        stagedMap[relPath] = { name: f.name, path: relPath, text };
+        filePayloads.push({ name: f.name, path: relPath, content: b64, is_base64: true });
+      }
+    }
+
+    // Group files into strategy bundles on the backend
+    const gResp = await fetch(_apiUrl('/api/strategies/group_files'), {
+      method: 'POST',
+      headers: _apiHeaders(),
+      body: JSON.stringify({ files: filePayloads }),
+    });
+    const gData = await gResp.json();
+    const bundles = (gResp.ok && Array.isArray(gData.bundles)) ? gData.bundles : [{
+      id: 'bundle_1',
+      name: filtered[0].name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' '),
+      source_kind: 'auto',
+      logic_files: Object.keys(stagedMap),
+      preset_files: setPayloads.map(s => s.path),
+    }];
+
+    // Deterministically parse any .set files (handles UTF-16LE/UTF-8 MT5 exports)
+    let parsedPresets = [];
+    if (setPayloads.length) {
+      const pResp = await fetch(_apiUrl('/api/strategies/parse_presets'), {
+        method: 'POST',
+        headers: _apiHeaders(),
+        body: JSON.stringify({ files: setPayloads }),
+      });
+      const pData = await pResp.json();
+      if (pResp.ok && Array.isArray(pData.presets)) {
+        parsedPresets = pData.presets.map((p, idx) => {
+          const path = setPayloads[idx]?.path || p.filename;
+          const owner = bundles.find(b => (b.preset_files || []).includes(path)) || bundles[0];
+          return {
+            filename: p.filename,
+            path,
+            symbol: p.symbol_guess || '',
+            timeframe: p.recommended_timeframe || p.timeframe_guess || '1h',
+            calcTimeframe: p.calc_timeframe_guess || '',
+            precisionTimeframe: p.precision_timeframe_guess || '',
+            tfWarning: p.timeframe_warning || '',
+            params: p.params || {},
+            ranges: p.ranges || {},
+            count: p.count || 0,
+            bundleId: owner ? owner.id : 'bundle_1',
+          };
+        });
+      }
+    }
+
+    _scStaged = {
+      files: stagedMap,
+      bundles,
+      presets: parsedPresets,
+      activeBundleId: bundles[0]?.id || null,
+    };
+    _syncActiveBundleToEditor();
+    _renderStagingPanel();
+
     const chip = document.getElementById('sc-ai-files-chip');
     if (chip) {
       chip.style.display = 'block';
-      chip.textContent = `Loaded ${parts.length} file(s): ${parts.map(p => p.name).join(', ')}`;
+      chip.textContent = `Loaded ${filtered.length} file(s) → ${bundles.length} strategy bundle(s), ${parsedPresets.length} .set preset(s).`;
     }
-    const nameEl = document.getElementById('sc-name');
-    if (nameEl && !nameEl.value.trim()) {
-      nameEl.value = parts[0].name.replace(/\.(py|pine|txt|md|json)$/i, '').replace(/[_-]+/g, ' ');
-    }
-    _scStatus('info', `Loaded ${parts.length} file(s) into AI Converter. Click Convert & Verify to generate CRAVE code.`);
+    _scStatus('info', `Grouped ${filtered.length} file(s) into ${bundles.length} bundle(s) and parsed ${parsedPresets.length} .set preset(s). Review below & click Convert & Verify.`);
   } catch (err) {
     _showToast(err.message, 'error', 4000);
   } finally {
     input.value = '';
+  }
+}
+
+async function importPresetIntoStrategy(sid, input) {
+  const f = input?.files?.[0];
+  if (!f) return;
+  try {
+    const b64 = await _readFileAsBase64(f);
+    const pResp = await fetch(_apiUrl('/api/strategies/parse_presets'), {
+      method: 'POST', headers: _apiHeaders(),
+      body: JSON.stringify({ files: [{ name: f.name, content: b64, is_base64: true }], strategy_id: sid }),
+    });
+    const pData = await pResp.json();
+    const p = pData.presets?.[0];
+    const sym = (prompt(`Symbol for ${f.name} (CRAVE format, e.g. XAUUSD=X, EURUSD=X, BTCUSDT):`, p?.symbol_guess || '') || '').trim();
+    if (!sym) return;
+    const suggestedTf = p?.recommended_timeframe || p?.timeframe_guess || '1h';
+    const tfNote = p?.timeframe_warning ? `\n(${p.timeframe_warning})` : '';
+    const tf = (prompt(`Timeframe for ${sym} (e.g. 5m, 15m, 30m, 1h, 4h):${tfNote}`, suggestedTf) || '').trim();
+    const resp = await fetch(_apiUrl(`/api/strategies/${encodeURIComponent(sid)}/presets`), {
+      method: 'POST', headers: _apiHeaders(),
+      body: JSON.stringify({ filename: f.name, set_content: b64, is_base64: true, symbol: sym, timeframe: tf, run_backtest: true, days: 180 }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || 'Import failed');
+    const warn = (d.unmatched_keys || []).length ? ` (ignored: ${d.unmatched_keys.join(', ')})` : '';
+    _showToast(`Imported ${d.symbol} (${d.timeframe}) preset${warn}`, 'success', 4500);
+    DS.invalidate('getStrategies');
+    if (d.strategy) renderStrategyDetail(d.strategy);
+    if (typeof loadStrategies === 'function') loadStrategies();
+  } catch (e) {
+    _showToast('Preset import error: ' + e.message, 'error', 5000);
+  } finally {
+    input.value = '';
+  }
+}
+
+async function runPresetBacktest(sid, sym, tf) {
+  try {
+    const resp = await fetch(_apiUrl('/api/backtests/run'), {
+      method: 'POST', headers: _apiHeaders(),
+      body: JSON.stringify({ strategy_ref: sid, symbol: sym, timeframe: tf, days: 180 }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || 'Failed to queue backtest');
+    _showToast(`Queued backtest for ${sym} (${tf}): ${d.job_id}`, 'success', 4000);
+  } catch (e) {
+    _showToast('Backtest error: ' + e.message, 'error', 5000);
+  }
+}
+
+async function togglePresetPromote(sid, sym, promote) {
+  try {
+    const resp = await fetch(_apiUrl(`/api/strategies/${encodeURIComponent(sid)}/promote_live`), {
+      method: 'POST', headers: _apiHeaders(),
+      body: JSON.stringify({ symbol: sym, live_ready: promote }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || 'Promotion failed');
+    _showToast(`${sym} ${promote ? 'promoted to LIVE' : 'demoted to Backtest Only'}`, promote ? 'success' : 'info', 4000);
+    DS.invalidate('getStrategies');
+    if (d.strategy) renderStrategyDetail(d.strategy);
+    if (typeof loadStrategies === 'function') loadStrategies();
+  } catch (e) {
+    _showToast(e.message, 'error', 5500);
+  }
+}
+
+async function togglePresetEnabled(sid, sym, enabled) {
+  try {
+    const resp = await fetch(_apiUrl(`/api/strategies/${encodeURIComponent(sid)}/presets/${encodeURIComponent(sym)}`), {
+      method: 'PATCH', headers: _apiHeaders(),
+      body: JSON.stringify({ enabled }),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || 'Update failed');
+    _showToast(`${sym} preset ${enabled ? 'enabled' : 'disabled'}`, 'info', 3000);
+    DS.invalidate('getStrategies');
+    if (d.strategy) renderStrategyDetail(d.strategy);
+    if (typeof loadStrategies === 'function') loadStrategies();
+  } catch (e) {
+    _showToast(e.message, 'error', 4500);
+  }
+}
+
+async function deleteStrategyPreset(sid, sym) {
+  try {
+    const resp = await fetch(_apiUrl(`/api/strategies/${encodeURIComponent(sid)}/presets/${encodeURIComponent(sym)}`), {
+      method: 'DELETE', headers: _apiHeaders(),
+    });
+    const d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || 'Delete failed');
+    _showToast(`Removed ${sym} preset`, 'info', 3000);
+    DS.invalidate('getStrategies');
+    if (d.strategy) renderStrategyDetail(d.strategy);
+    if (typeof loadStrategies === 'function') loadStrategies();
+  } catch (e) {
+    _showToast(e.message, 'error', 4500);
   }
 }
 
@@ -5825,7 +6193,7 @@ async function runAiStrategyConverter() {
       const resp = await fetch(_apiUrl('/api/strategies/generate_code'), {
         method: 'POST',
         headers: _apiHeaders(),
-        body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr }),
+        body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, preset_keys: _getActivePresetKeys() }),
       });
       const data = await resp.json();
       if (data.code) {
@@ -5916,7 +6284,7 @@ async function runAiStrategyConverter() {
     const startResp = await fetch(_apiUrl('/api/strategies/forge_async'), {
       method: 'POST',
       headers: _apiHeaders(),
-      body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, max_loops: maxLoops, online_research: onlineResearch }),
+      body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, max_loops: maxLoops, online_research: onlineResearch, preset_keys: _getActivePresetKeys() }),
     });
     if (startResp.ok) {
       const { run_id } = await startResp.json();
@@ -5983,7 +6351,7 @@ async function runAiStrategyConverter() {
     const resp = await fetch(_apiUrl('/api/strategies/forge'), {
       method: 'POST',
       headers: _apiHeaders(),
-      body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, max_loops: maxLoops, online_research: onlineResearch }),
+      body: JSON.stringify({ name, source, source_kind: sourceKind, timeframe, market, instruments: instArr, max_loops: maxLoops, online_research: onlineResearch, preset_keys: _getActivePresetKeys() }),
     });
     const data = await resp.json();
     _handleForgeDone(data);
@@ -6008,6 +6376,8 @@ async function saveAndBacktestForgedStrategy() {
   if (btn) { btn.disabled = true; btn.innerHTML = _aiDotsHtml('Saving & Queueing'); }
   try {
     const r = _forgeLastResult;
+    const presetMap = _getActivePresetMap();
+    const hasPresets = Object.keys(presetMap).length > 0;
     const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {
       method: 'POST',
       headers: _apiHeaders(),
@@ -6015,11 +6385,12 @@ async function saveAndBacktestForgedStrategy() {
         name: (document.getElementById('sc-name')?.value || '').trim() || r.name || r.class_name || 'Forged Strategy',
         code: r.code,
         market: r.market || 'auto',
-        instruments: r.instruments || [],
+        instruments: hasPresets ? Object.keys(presetMap) : (r.instruments || []),
         timeframe: r.timeframe || '1h',
         risk_per_trade: parseFloat(document.getElementById('sc-risk')?.value || '1.0') || 1.0,
         max_positions: parseInt(document.getElementById('sc-maxpos')?.value || '1', 10) || 1,
         lineage_id: r.lineage_id || null,
+        params_by_symbol: hasPresets ? presetMap : undefined,
         run_backtest: true,
         days: 180,
       }),
@@ -6081,17 +6452,20 @@ async function submitStrategyCreator() {
   _scStatus('info', 'Running AST safety gate & AI verification on your Python code', true);
 
   try {
+    const presetMap = _getActivePresetMap();
+    const hasPresets = Object.keys(presetMap).length > 0;
     const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {
       method: 'POST',
       headers: _apiHeaders(),
       body: JSON.stringify({
         name: name || 'Unnamed Strategy',
         code, market,
-        instruments: instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : [],
+        instruments: hasPresets ? Object.keys(presetMap) : (instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : []),
         timeframe,
         risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
         max_positions: maxpos || null,
         lineage_id: (_scOriginSource === 'ai' && _forgeLastResult?.lineage_id) ? _forgeLastResult.lineage_id : null,
+        params_by_symbol: hasPresets ? presetMap : undefined,
         run_backtest: autoBacktest,
         days: 180,
       })

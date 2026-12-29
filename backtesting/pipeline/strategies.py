@@ -49,6 +49,10 @@ class Signals:
     eod_flatten: Optional[np.ndarray] = None      # non-zero = flatten open trade at day/session boundary
     order_type: Optional[np.ndarray] = None       # 0=market(O[e]), 1=limit, 2=stop
     limit_price: Optional[np.ndarray] = None      # pending trigger price when order_type in (1, 2)
+    alt_order_type: Optional[np.ndarray] = None   # optional opposite-side OCO leg (0=none, 1=limit, 2=stop)
+    alt_limit_price: Optional[np.ndarray] = None  # trigger price for opposite-side OCO leg
+    alt_risk_dist: Optional[np.ndarray] = None    # SL distance for opposite-side OCO leg (falls back to risk_dist)
+    alt_tp_dist: Optional[np.ndarray] = None      # TP distance for opposite-side OCO leg (falls back to tp_dist)
     size_mult: Optional[np.ndarray] = None        # relative risk multiplier (NaN/None => 1.0)
     slippage_px: Optional[np.ndarray] = None      # dynamic per-bar slippage in price units (optional override)
 
@@ -58,7 +62,9 @@ class Signals:
 
 OPTIONAL_SIGNAL_FIELDS = (
     "risk_dist", "exit_signal", "exit_stop_px", "tp_dist", "trail_atr_mult",
-    "max_hold_bars", "eod_flatten", "order_type", "limit_price", "size_mult", "slippage_px",
+    "max_hold_bars", "eod_flatten", "order_type", "limit_price",
+    "alt_order_type", "alt_limit_price", "alt_risk_dist", "alt_tp_dist",
+    "size_mult", "slippage_px",
 )
 
 def has_custom_execution_fields(sig: "Signals") -> list[str]:
@@ -80,6 +86,8 @@ def has_custom_execution_fields(sig: "Signals") -> list[str]:
         used.append("pending_order_type")
     if sig.limit_price is not None and np.any(np.isfinite(sig.limit_price)):
         used.append("limit_price")
+    if sig.alt_order_type is not None and np.any(sig.alt_order_type != 0):
+        used.append("oco_bracket")
     if sig.size_mult is not None and np.any(np.isfinite(sig.size_mult) & (np.abs(sig.size_mult - 1.0) > 1e-6)):
         used.append("size_mult")
     return used
@@ -89,6 +97,9 @@ class StrategyNotBacktestable(ValueError): ...
 class Strategy:
     key = "base"; label = "base"; PARAMS: tuple = ()
     TIMEFRAME: Optional[str] = None
+    AUX_TIMEFRAMES: tuple = ()
+    MARKET: Optional[str] = None
+    INSTRUMENTS: tuple = ()
     AUX_SYMBOLS: tuple = ()
     # "legacy" keeps MTF/Bias/conf/grade gates; "agnostic" disables legacy gates unless opted in
     GATE_POLICY: str = "legacy"
@@ -132,6 +143,30 @@ def wilder_atr(high, low, close, period: int = 14) -> np.ndarray:
     prev_c = np.r_[cl[0], cl[:-1]]
     tr = np.maximum.reduce([hi - lo, np.abs(hi - prev_c), np.abs(lo - prev_c)])
     return pd.Series(tr).ewm(alpha=1.0 / max(1, int(period)), adjust=False).mean().to_numpy(dtype=float)
+
+
+def broker_server_time(times, offset_h: int = 2, dst_mode: int = 1) -> pd.Series:
+    """Convert UTC timestamps to timezone-naive broker server wall-clock time.
+
+    dst_mode:
+      0 = fixed UTC + offset_h hours
+      1 = EU/MT5 EET/EEST DST (adds +1h during Europe/Athens summer DST; standard for XM/IC/FTMO/Pepperstone)
+      2 = US EST/EDT DST (adds +1h during America/New_York summer DST)
+    """
+    utc = pd.DatetimeIndex(pd.to_datetime(times, utc=True))
+    base = pd.Timedelta(hours=int(offset_h))
+    dm = int(dst_mode or 0)
+    if dm == 1:
+        loc = utc.tz_convert("Europe/Athens")
+        is_dst = ((loc.tz_localize(None) - utc.tz_localize(None)).total_seconds() > 2 * 3600 + 60).astype(int)
+        wall = utc.tz_localize(None) + base + pd.to_timedelta(is_dst, unit="h")
+    elif dm == 2:
+        loc = utc.tz_convert("America/New_York")
+        is_dst = ((utc.tz_localize(None) - loc.tz_localize(None)).total_seconds() < 5 * 3600 - 60).astype(int)
+        wall = utc.tz_localize(None) + base + pd.to_timedelta(is_dst, unit="h")
+    else:
+        wall = utc.tz_localize(None) + base
+    return pd.Series(wall)
 
 # ── Built-in causal strategy (only LiquiditySweepStrategy is bundled; all others live in strategies_custom/ + State/strategies.json) ──
 try:
@@ -187,7 +222,7 @@ def _signals_from_sandbox_dict(d: dict) -> Signals:
     grade_arr = np.asarray([0 if v is None else int(v) for v in d["grade"]], dtype=np.int8)
     rd_arr = np.asarray([np.nan if v is None else float(v) for v in d["risk_dist"]], dtype=np.float64)
     sig = Signals(direction=dir_arr, conf=conf_arr, grade=grade_arr, risk_dist=rd_arr)
-    int_fields = {"exit_signal", "eod_flatten", "order_type"}
+    int_fields = {"exit_signal", "eod_flatten", "order_type", "alt_order_type"}
     for fn in OPTIONAL_SIGNAL_FIELDS:
         if fn == "risk_dist" or fn not in d or d[fn] is None:
             continue
@@ -270,6 +305,7 @@ def build_sandboxed_strategy_from_source(
         "MARKET": meta_info.get("market"),
         "INSTRUMENTS": tuple(meta_info.get("instruments") or ()),
         "AUX_SYMBOLS": tuple(meta_info.get("aux_symbols") or ()),
+        "AUX_TIMEFRAMES": tuple(meta_info.get("aux_timeframes") or ()),
         "GATE_POLICY": str(meta_info.get("gate_policy") or "legacy"),
         "ALLOW_REVERSAL": bool(meta_info.get("allow_reversal", False)),
         "EOD_FLATTEN": bool(meta_info.get("eod_flatten", False)),
@@ -306,14 +342,34 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
                 if str(cand.get("adapter") or "") == ref or str(cand.get("id") or "") == cid:
                     sdef = cand
                     break
-        eff_params = params if params is not None else (sdef or {}).get("params")
+        # Resolve per-symbol preset params & timeframe when sdef uses params_by_symbol
+        preset_tf = None
+        base_params = (sdef or {}).get("params")
+        if sdef and isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"]:
+            try:
+                from core.strategy_registry import get_symbol_preset
+                _preset = get_symbol_preset(sdef, sym)
+                if _preset:
+                    preset_tf = _preset.get("timeframe") or None
+                    if _preset.get("params"):
+                        base_params = {**(base_params or {}), **(_preset.get("params") or {})}
+            except Exception:
+                pass
+        eff_params = params if params is not None else base_params
         strat_inst, meta_info = build_sandboxed_strategy_from_source(
             src, symbol=sym, params=eff_params, filename=str(py_path), fallback_key=cid, persistent=True,
         )
         cls_name = str(meta_info.get("class_name") or cid)
         disp_name = (sdef or {}).get("name") or meta_info.get("label") or cls_name
         lineage = (sdef or {}).get("lineage_id") or (sdef or {}).get("parent_id") or cid
-        return strat_inst, {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
+        eff_info = {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
+        if preset_tf:
+            eff_info["timeframe"] = str(preset_tf).strip().lower()
+            try:
+                strat_inst.TIMEFRAME = eff_info["timeframe"]
+            except Exception:
+                pass
+        return strat_inst, eff_info
 
     if ref.startswith("adapter:"):
         key = ref.split(":", 1)[1]
@@ -338,10 +394,28 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
         ad = str(sdef.get("adapter") or "")
         sym = symbol or default_symbol(sdef)
         if ad.startswith("custom:"):
-            eff_params = params if params is not None else sdef.get("params")
+            eff_params = params
+            preset_tf = None
+            if eff_params is None and isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"]:
+                try:
+                    from core.strategy_registry import get_symbol_preset
+                    _preset = get_symbol_preset(sdef, sym)
+                    if _preset:
+                        preset_tf = _preset.get("timeframe") or None
+                        eff_params = {**(sdef.get("params") or {}), **(_preset.get("params") or {})}
+                except Exception:
+                    eff_params = sdef.get("params")
+            elif eff_params is None:
+                eff_params = sdef.get("params")
             strat, info = resolve(ad, sym, params=eff_params)
             info["name"] = sdef.get("name", info["name"])
             info["lineage_id"] = sdef.get("lineage_id") or sdef.get("parent_id") or cid
+            if preset_tf:
+                info["timeframe"] = str(preset_tf).strip().lower()
+                try:
+                    strat.TIMEFRAME = info["timeframe"]
+                except Exception:
+                    pass
             return strat, info
         if ad in CANDIDATE_ADAPTERS:
             return build(ad, sdef.get("params")), {
@@ -422,6 +496,30 @@ def _parse_item_ts(ev):
         return None
 
 
+def _tf_step_timedelta(tf_label: str) -> pd.Timedelta:
+    mins = S.BAR_MINUTES_MAP.get(str(tf_label or "").strip().lower(), 60)
+    return pd.Timedelta(minutes=int(mins))
+
+
+def split_aux_and_tf_data(aux_data: dict = None, htf: dict = None, close_cutoff=None) -> tuple[dict, dict]:
+    """Separate symbol aux_data vs '__tf__:<tf>' entries and filter sub-TFs causally by closed bar time."""
+    clean_aux = {}
+    tf_map = dict(htf or {})
+    for k, v in (aux_data or {}).items():
+        if isinstance(k, str) and k.startswith("__tf__:"):
+            tf_lbl = k.split(":", 1)[1].strip().lower()
+            if isinstance(v, pd.DataFrame):
+                df_tf = v
+                if close_cutoff is not None and "time" in df_tf.columns and len(df_tf):
+                    t_open = pd.to_datetime(df_tf["time"], utc=True)
+                    step = _tf_step_timedelta(tf_lbl)
+                    df_tf = df_tf[(t_open + step) <= close_cutoff].reset_index(drop=True)
+                tf_map[tf_lbl] = df_tf
+        else:
+            clean_aux[k] = v
+    return clean_aux, tf_map
+
+
 def _build_htf_ctx(df: pd.DataFrame) -> dict:
     """Build causal higher-timeframe bars matching BacktestContext._build_htf()."""
     if df is None or df.empty or "time" not in df.columns:
@@ -448,7 +546,7 @@ def _build_htf_ctx(df: pd.DataFrame) -> dict:
     return htf
 
 
-def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=None):
+def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=None, close_cutoff=None):
     """Copy of df where every bar AFTER j is randomly rescaled. A causal signal at j cannot notice."""
     p = df.copy()
     m = len(p) - (j + 1)
@@ -461,10 +559,16 @@ def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=
     aux_p = aux_data
     if aux_data and cutoff is not None:
         aux_p = {}
+        eff_close = close_cutoff if close_cutoff is not None else cutoff
         for k, v in aux_data.items():
             if isinstance(v, pd.DataFrame) and "time" in v.columns:
                 v2 = v.copy()
-                late = (pd.to_datetime(v2["time"], utc=True) > cutoff).to_numpy()
+                t_col = pd.to_datetime(v2["time"], utc=True)
+                if isinstance(k, str) and k.startswith("__tf__:"):
+                    tf_lbl = k.split(":", 1)[1].strip().lower()
+                    late = ((t_col + _tf_step_timedelta(tf_lbl)) > eff_close).to_numpy()
+                else:
+                    late = (t_col > cutoff).to_numpy()
                 for c in ("open", "high", "low", "close", "volume"):
                     if c in v2.columns and late.any():
                         a = v2[c].to_numpy(float).copy()
@@ -498,14 +602,21 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     hi = max(lo + 1, n - 2)
     uses_ctx = strategy.uses_context()
     sym = strategy.meta.get("symbol") or (getattr(strategy, "INSTRUMENTS", None) or [None])[0]
-    full_ctx = {"aux": aux_data or {}, "htf": _build_htf_ctx(df_in) if uses_ctx else {}, "symbol": sym}
+    times = pd.to_datetime(df_in["time"], utc=True) if "time" in df_in.columns else None
+    eff_bm = int(bar_minutes or S.BAR_MINUTES_MAP.get(str(getattr(strategy, "TIMEFRAME", "1h") or "1h").lower(), 60))
+    primary_lbl = next((k for k, v in S.BAR_MINUTES_MAP.items() if int(v) == eff_bm), None)
+    primary_step = pd.Timedelta(minutes=eff_bm)
+    full_close = (times.iloc[-1] + primary_step) if (times is not None and len(times)) else None
+    full_aux_clean, full_tf_map = split_aux_and_tf_data(aux_data, _build_htf_ctx(df_in) if uses_ctx else {}, close_cutoff=full_close)
+    if uses_ctx and primary_lbl:
+        full_tf_map.setdefault(primary_lbl, df_in)
+    full_ctx = {"aux": full_aux_clean, "htf": _build_htf_ctx(df_in) if uses_ctx else {}, "tf": full_tf_map, "symbol": sym}
     full = strategy.generate_with_context(df_in, full_ctx) if uses_ctx else strategy.generate(df_in)
     fired = np.flatnonzero(np.asarray(full.direction) != 0)
     fired = fired[(fired >= lo) & (fired < hi)]
     pick = rng.choice(fired, size=min(int(signal_samples), len(fired)), replace=False) if len(fired) else np.array([], dtype=int)
     idx = sorted(set(rng.integers(lo, hi, n_samples).tolist()) | set(int(x) for x in pick)
                  | set(int(x) - 1 for x in pick[: max(1, len(pick) // 3)] if int(x) - 1 >= lo))
-    times = pd.to_datetime(df_in["time"], utc=True) if "time" in df_in.columns else None
     bad = []
 
     def _cmp(j, part, kind):
@@ -517,12 +628,17 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     for j in idx:                                                     # (a) truncation
         df_slice = df_in.iloc[: j + 1].reset_index(drop=True)
         if uses_ctx:
+            part_htf = _build_htf_ctx(df_slice)
             if times is not None and aux_data:
                 cutoff = times.iloc[j]
+                close_cut = cutoff + primary_step
                 aux_slice = {}
                 for k, v in aux_data.items():
                     if isinstance(v, pd.DataFrame) and "time" in v.columns:
-                        aux_slice[k] = v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True)
+                        if isinstance(k, str) and k.startswith("__tf__:"):
+                            aux_slice[k] = v
+                        else:
+                            aux_slice[k] = v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True)
                     elif isinstance(v, list):
                         aux_slice[k] = [
                             ev for ev in v
@@ -530,10 +646,13 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
                         ]
                     else:
                         aux_slice[k] = v
+                clean_aux, part_tf = split_aux_and_tf_data(aux_slice, part_htf, close_cutoff=close_cut)
             else:
-                aux_slice = aux_data or {}
+                clean_aux, part_tf = {}, part_htf
+            if primary_lbl:
+                part_tf.setdefault(primary_lbl, df_slice)
             part = strategy.generate_with_context(
-                df_slice, {"aux": aux_slice, "htf": _build_htf_ctx(df_slice), "symbol": sym}
+                df_slice, {"aux": clean_aux, "htf": part_htf, "tf": part_tf, "symbol": sym}
             )
         else:
             part = strategy.generate(df_slice)
@@ -541,9 +660,14 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     poison_idx = sorted(set(int(x) for x in pick[:poison_samples]) | set(idx[: max(0, poison_samples - len(pick))]))[:poison_samples]
     for j in poison_idx:                                              # (b) poison the future
         cutoff = times.iloc[j] if times is not None else None
-        dfp, auxp = _poison_future(df_in, j, rng, aux_data, cutoff)
+        close_cut = (cutoff + primary_step) if cutoff is not None else None
+        dfp, auxp = _poison_future(df_in, j, rng, aux_data, cutoff, close_cutoff=close_cut)
+        p_htf = _build_htf_ctx(dfp) if uses_ctx else {}
+        clean_aux_p, p_tf = split_aux_and_tf_data(auxp, p_htf, close_cutoff=close_cut) if uses_ctx else ({}, {})
+        if uses_ctx and primary_lbl:
+            p_tf.setdefault(primary_lbl, dfp)
         part = (
-            strategy.generate_with_context(dfp, {"aux": auxp or {}, "htf": _build_htf_ctx(dfp), "symbol": sym})
+            strategy.generate_with_context(dfp, {"aux": clean_aux_p, "htf": p_htf, "tf": p_tf, "symbol": sym})
             if uses_ctx else strategy.generate(dfp)
         )
         _cmp(j, part, "poison")

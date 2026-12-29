@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from . import settings as S
 from .gates import get_struct_dir as _get_struct_dir, in_kill_zone as _in_kill_zone
-from .strategies import Strategy, Signals, has_custom_execution_fields
+from .strategies import Strategy, Signals, has_custom_execution_fields, split_aux_and_tf_data
 
 _APPROX_USD_PER_CCY = {
     "USD": 1.0,
@@ -158,9 +158,22 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_dat
         reasons.append("reverse_on_signal")
     if getattr(cfg, "sizing_mode", "additive_r") != "additive_r":
         reasons.append(f"sizing_mode:{cfg.sizing_mode}")
-    non_cal_aux = {k: v for k, v in (aux_data or {}).items() if k != "econ_events"}
-    if strategy.uses_context() or non_cal_aux:
-        declared_aux = tuple(getattr(strategy, "AUX_SYMBOLS", ()) or ())
+    if sig.alt_order_type is not None and np.any(sig.alt_order_type != 0):
+        reasons.append("oco_bracket")
+    non_cal_aux = {
+        k: v for k, v in (aux_data or {}).items()
+        if k != "econ_events" and not (isinstance(k, str) and k.startswith("__tf__:"))
+    }
+    declared_tfs = tuple(getattr(strategy, "AUX_TIMEFRAMES", ()) or ())
+    tf_keys = [
+        k.split(":", 1)[1].strip().lower()
+        for k in (aux_data or {})
+        if isinstance(k, str) and k.startswith("__tf__:")
+    ]
+    if any(tf not in S.BAR_MINUTES_MAP for tf in (*declared_tfs, *tf_keys)):
+        reasons.append("unsupported_aux_timeframe")
+    declared_aux = tuple(getattr(strategy, "AUX_SYMBOLS", ()) or ())
+    if declared_aux or non_cal_aux:
         aux_keys = tuple(non_cal_aux.keys())
         has_declared_live_aux = bool(declared_aux) and all(_is_live_resolvable_aux_symbol(s) for s in declared_aux)
         keys_match_live = (not aux_keys) or all(_is_live_resolvable_aux_symbol(k) for k in aux_keys)
@@ -407,7 +420,12 @@ class BacktestContext:
             if len(self._sig_cache) > 400: self._sig_cache.clear()
             st_inst = self.strategy.with_params(**dict(key))
             if st_inst.uses_context():
-                d_ctx = {"aux": self.aux_data or {}, "htf": self.htf, "symbol": self.symbol}
+                close_cut = pd.Timestamp(int(self.t[-1]) + int(self.bar_ns), tz="UTC") if len(self.t) else None
+                clean_aux, tf_map = split_aux_and_tf_data(self.aux_data, self.htf, close_cutoff=close_cut)
+                primary_lbl = next((k for k, v in S.BAR_MINUTES_MAP.items() if int(v) == int(self.bar_minutes)), None)
+                if primary_lbl:
+                    tf_map.setdefault(primary_lbl, self.df)
+                d_ctx = {"aux": clean_aux, "htf": self.htf, "tf": tf_map, "symbol": self.symbol}
                 self._sig_cache[key] = st_inst.generate_with_context(self.df, d_ctx)
             else:
                 self._sig_cache[key] = st_inst.generate(self.df)
@@ -571,8 +589,10 @@ class BacktestContext:
                 tr_row["quote_ccy_rate"] = round(float(q_rate), 8)
             trades.append(tr_row)
 
-        def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, lots):
-            tp_d = float(sig.tp_dist[j]) if (sig.tp_dist is not None and np.isfinite(sig.tp_dist[j]) and sig.tp_dist[j] > 0) else None
+        def _make_pos(j: int, e: int, d: int, entry_px: float, r: float, lots, tp_override: float = None):
+            tp_d = tp_override if (tp_override is not None and np.isfinite(tp_override) and tp_override > 0) else (
+                float(sig.tp_dist[j]) if (sig.tp_dist is not None and np.isfinite(sig.tp_dist[j]) and sig.tp_dist[j] > 0) else None
+            )
             tr_m = float(sig.trail_atr_mult[j]) if (sig.trail_atr_mult is not None and np.isfinite(sig.trail_atr_mult[j]) and sig.trail_atr_mult[j] > 0) else 0.0
             explicit_mh = (sig.max_hold_bars is not None and np.isfinite(sig.max_hold_bars[j]) and sig.max_hold_bars[j] > 0)
             has_strat_exit = (
@@ -605,17 +625,20 @@ class BacktestContext:
                 cancel()
             j = b - 1
 
-            # 1) Causal strategy exit_signal from completed bar j executed at bar b open
-            if sig.exit_signal is not None and sig.exit_signal[j] != 0 and open_pos:
+            # 1) Causal strategy exit_signal from completed bar j executed at bar b open (also cancels matching pending orders)
+            if sig.exit_signal is not None and sig.exit_signal[j] != 0:
                 es = int(sig.exit_signal[j])
-                stay = []
-                for pos in open_pos:
-                    if es == 2 or es == pos["d"]:
-                        ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
-                        _close_pos(pos, b, self.O[b] + ask_o, "signal_exit")
-                    else:
-                        stay.append(pos)
-                open_pos = stay
+                if pending:
+                    pending = [po for po in pending if not (es == 2 or es == po["d"])]
+                if open_pos:
+                    stay = []
+                    for pos in open_pos:
+                        if es == 2 or es == pos["d"]:
+                            ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
+                            _close_pos(pos, b, self.O[b] + ask_o, "signal_exit")
+                        else:
+                            stay.append(pos)
+                    open_pos = stay
 
             # 2) New signal generated on completed bar j (< end) -> market at O[b] or pending order
             if j < end and sig.direction[j] != 0:
@@ -643,7 +666,15 @@ class BacktestContext:
                             otype = int(sig.order_type[j]) if sig.order_type is not None else 0
                             lpx = float(sig.limit_price[j]) if (sig.limit_price is not None and np.isfinite(sig.limit_price[j])) else np.nan
                             if otype in (1, 2) and np.isfinite(lpx):
-                                pending.append({"j": j, "d": d_sig, "otype": otype, "px": lpx, "r": r, "exp": b + cfg.pending_ttl_bars - 1})
+                                a_otype = int(sig.alt_order_type[j]) if sig.alt_order_type is not None else 0
+                                a_lpx = float(sig.alt_limit_price[j]) if (sig.alt_limit_price is not None and np.isfinite(sig.alt_limit_price[j])) else np.nan
+                                has_alt = (a_otype in (1, 2) and np.isfinite(a_lpx))
+                                oco_id = (j + 1) if has_alt else None
+                                pending.append({"j": j, "d": d_sig, "otype": otype, "px": lpx, "r": r, "tp": None, "oco": oco_id, "exp": b + cfg.pending_ttl_bars - 1})
+                                if has_alt:
+                                    a_rd = float(sig.alt_risk_dist[j]) if (sig.alt_risk_dist is not None and np.isfinite(sig.alt_risk_dist[j]) and sig.alt_risk_dist[j] > 0) else r
+                                    a_tp = float(sig.alt_tp_dist[j]) if (sig.alt_tp_dist is not None and np.isfinite(sig.alt_tp_dist[j]) and sig.alt_tp_dist[j] > 0) else None
+                                    pending.append({"j": j, "d": -d_sig, "otype": a_otype, "px": a_lpx, "r": a_rd, "tp": a_tp, "oco": oco_id, "exp": b + cfg.pending_ttl_bars - 1})
                             else:
                                 if len(open_pos) >= cfg.max_open:
                                     skipped["position_open"] += 1
@@ -658,8 +689,11 @@ class BacktestContext:
 
             # 3) Check pending limit / stop orders on bar b
             next_pending = []
+            filled_oco = set()
             for po in pending:
                 if b > po["exp"]:
+                    continue
+                if po.get("oco") is not None and po["oco"] in filled_oco:
                     continue
                 pd_, ot, px = po["d"], po["otype"], po["px"]
                 filled_px = None
@@ -683,12 +717,14 @@ class BacktestContext:
                         if not ok_margin:
                             skipped["margin"] = skipped.get("margin", 0) + 1
                         else:
-                            pos_new = _make_pos(po["j"], b, pd_, filled_px, po["r"], lots)
+                            pos_new = _make_pos(po["j"], b, pd_, filled_px, po["r"], lots, tp_override=po.get("tp"))
                             pos_new["just_filled"] = True
                             open_pos.append(pos_new)
+                            if po.get("oco") is not None:
+                                filled_oco.add(po["oco"])
                 else:
                     next_pending.append(po)
-            pending = next_pending
+            pending = [po for po in next_pending if not (po.get("oco") is not None and po["oco"] in filled_oco)]
 
             # 4) Manage open positions across bar b (CONSERVATIVE: STOP BEFORE TARGET)
             still_open = []

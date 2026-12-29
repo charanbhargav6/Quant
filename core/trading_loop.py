@@ -377,7 +377,35 @@ class TradingLoop:
             htf["1h"] = df_1h
         if df_4h is not None:
             htf["4h"] = df_4h
-        data_ctx = {"aux": aux_dict, "htf": htf, "symbol": symbol}
+
+        tf_dict = dict(htf)
+        aux_tfs = tuple(getattr(strat_obj, "AUX_TIMEFRAMES", ()) or ())
+        if aux_tfs:
+            from backtesting.pipeline import settings as _ps
+            primary_m = int(_ps.BAR_MINUTES_MAP.get(str(strat_tf or "15m").lower(), 15))
+            primary_close = (cutoff_ts + pd.Timedelta(minutes=primary_m)) if cutoff_ts is not None else None
+            for raw_tf in aux_tfs:
+                atf = str(raw_tf or "").strip().lower()
+                abm = _ps.BAR_MINUTES_MAP.get(atf)
+                if not abm:
+                    continue
+                if atf == str(strat_tf or "").lower():
+                    tf_dict[atf] = df_primary
+                    continue
+                sub_limit = max(len(df_primary), min(5000, int(len(df_primary) * max(1.0, primary_m / float(abm)))))
+                df_sub = _get_ohlcv_with_ws_fallback(symbol, atf, sub_limit)
+                if df_sub is not None and not df_sub.empty:
+                    if primary_close is not None and "time" in df_sub.columns:
+                        try:
+                            t_sub = pd.to_datetime(df_sub["time"], utc=True)
+                            df_sub = df_sub[(t_sub + pd.Timedelta(minutes=int(abm))) <= primary_close].reset_index(drop=True)
+                        except Exception:
+                            pass
+                    tf_dict[atf] = df_sub
+                    if atf in ("1h", "4h", "1d"):
+                        htf[atf] = df_sub
+
+        data_ctx = {"aux": aux_dict, "htf": htf, "tf": tf_dict, "symbol": symbol}
         return strat_obj.generate_with_context(df_primary, data_ctx)
 
     def _process_strategy_open_exit(self, pos: dict, high: float, low: float, current_price: float) -> Optional[tuple[float, str]]:
@@ -723,9 +751,20 @@ class TradingLoop:
         scan_symbols: List[tuple[str, dict]] = []
         seen_syms = set()
         try:
-            from core.strategy_registry import list_strategies
+            from core.strategy_registry import list_strategies, get_symbol_preset
             for st in list_strategies():
-                if not st.get("enabled") or not st.get("live_ready"):
+                if not st.get("enabled"):
+                    continue
+                pbs = st.get("params_by_symbol")
+                if isinstance(pbs, dict) and pbs:
+                    for sym, pcfg in pbs.items():
+                        if not pcfg.get("enabled", True) or not pcfg.get("live_ready", False):
+                            continue
+                        if sym not in seen_syms:
+                            seen_syms.add(sym)
+                            scan_symbols.append((sym, {"symbol": sym, "score": 100}))
+                    continue
+                if not st.get("live_ready"):
                     continue
                 for sym in (st.get("instruments") or []):
                     if sym not in seen_syms:
@@ -1064,10 +1103,14 @@ class TradingLoop:
                                  prop_risk_multiplier: float = 1.0,
                                  regime: str = "UNKNOWN",
                                  scanner_score: float = 50.0) -> Optional[dict]:
-        from core.strategy_registry import is_live_ready
+        from core.strategy_registry import is_live_ready, get_symbol_preset, get_symbol_timeframe
         strategy_id_for_signal = active_strat["id"]
-        if not is_live_ready(strategy_id_for_signal):
-            logger.info(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' disabled or not live-ready — skipping")
+        try:
+            _live_ok = is_live_ready(strategy_id_for_signal, symbol=symbol)
+        except TypeError:
+            _live_ok = is_live_ready(strategy_id_for_signal)
+        if not _live_ok:
+            logger.info(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' disabled or not live-ready for {symbol} — skipping")
             return None
 
         # Per-(strategy, symbol) uniqueness + per-strategy max_positions check
@@ -1092,7 +1135,7 @@ class TradingLoop:
             logger.warning(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' resolve failed: {_re}")
             return None
 
-        raw_tf = active_strat.get("timeframe") or getattr(strat_obj, "TIMEFRAME", "15m")
+        raw_tf = get_symbol_timeframe(active_strat, symbol, getattr(strat_obj, "TIMEFRAME", "15m"))
         strat_tf = self._norm_timeframe(raw_tf)
         df_primary = _get_ohlcv_with_ws_fallback(symbol, strat_tf, 500)
         if df_primary is None or len(df_primary) < 60:
@@ -1319,7 +1362,10 @@ class TradingLoop:
         from core.risk_agent import RiskAgent
         from core.streak_state import streak
 
-        if active_strat.get("risk_per_trade") is not None:
+        _sym_preset = get_symbol_preset(active_strat, symbol)
+        if _sym_preset and _sym_preset.get("risk_per_trade") is not None:
+            risk_pct = float(_sym_preset["risk_per_trade"]) * float(sig_size_mult)
+        elif active_strat.get("risk_per_trade") is not None:
             risk_pct = float(active_strat["risk_per_trade"]) * float(sig_size_mult)
         elif exec_rules.get("risk_per_trade") is not None:
             risk_pct = float(exec_rules["risk_per_trade"]) * 100.0 * float(sig_size_mult)

@@ -215,6 +215,17 @@ def _prepare_legs_and_trades(
                     aux_map[asym] = abars
             except Exception:
                 pass
+        for raw_tf in (getattr(strat, "AUX_TIMEFRAMES", ()) or ()):
+            atf = str(raw_tf or "").strip().lower()
+            abm = S.BAR_MINUTES_MAP.get(atf)
+            if not abm or abm == int(bar_minutes):
+                continue
+            try:
+                atf_bars, _, _ = _load_leg_data(sym, days, abm, start_date, end_date, cache_only)
+                if atf_bars is not None and not atf_bars.empty:
+                    aux_map[f"__tf__:{atf}"] = atf_bars
+            except Exception:
+                pass
         if sym not in econ_ns_by_sym:
             try:
                 ev = ds.load_econ_events(sym, start=start_date, end=end_date)

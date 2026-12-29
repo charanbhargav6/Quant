@@ -412,17 +412,59 @@ def _run_requirement_architect(
     }
     """).strip()
 
+    try:
+        from core.set_parser import compact_strategy_source
+        arch_src = compact_strategy_source(source_text, source_kind=str(meta.get("source_kind") or "auto"), max_chars=24000)
+    except Exception:
+        arch_src = source_text[:24000]
+
+    is_exact_port = str(meta.get("source_kind") or "").lower() in ("mql5", "mq5", "mt5", "pinescript", "pine", "python") or bool(
+        re.search(r"\b(OnTick|OnInit|strategy\s*\(|class\s+\w+\s*\(\s*Strategy\s*\))\b", source_text)
+    )
+    if is_exact_port:
+        sys_prompt = textwrap.dedent("""
+        You are the RequirementArchitect (Agent 1) in CRAVE's Strategy Forge performing a FAITHFUL CODE PORT.
+        The user supplied concrete executable source code (.mq5 / .pine / .py).
+        STRICT RULES:
+        1. Document the source's EXACT entry trigger, stop-loss calc mode/value, take-profit calc mode/value (or NONE), time-close exit, daily limits (MaxBuy/MaxSell/MaxTrades), timezone basis, and ALL trading input parameters.
+        2. Do NOT invent or add ANY unrequested filter (NO ADX filter, NO EMA filter, NO RSI filter, NO min-range % floor like 0.35%, NO cooldown, NO ATR stop replacement, NO max_hold_bars cap if the source uses time-close).
+        3. Put `added_safeguards: []` unless a safeguard literally exists in the source code.
+
+        Reply ONLY with valid JSON:
+        {
+          "strategy_name": "...",
+          "archetype": "trend_following|mean_reversion|breakout|liquidity_sweep|volatility_squeeze|hybrid",
+          "timeframe": "5m|15m|30m|1h|4h|1d",
+          "market": "auto|forex|gold|crypto|india|us_stocks",
+          "instruments": ["..."],
+          "missing_detected": [],
+          "added_safeguards": [],
+          "clarification_notes": ["..."],
+          "plan": {
+            "entry_long": "...",
+            "entry_short": "...",
+            "regime_filter": "None (exact source rules only)",
+            "exit_and_risk": "...",
+            "cooldown_and_frequency": "..."
+          }
+        }
+        """).strip()
+    port_note = (
+        "\nIMPORTANT (FAITHFUL PORT): Do NOT add ADX/EMA/min-range%/cooldown/ATR-stop rules not present in the source code."
+        if is_exact_port else ""
+    )
+
     user_prompt = textwrap.dedent(f"""
     UI Metadata Hints:
     - Name: {meta.get('name') or 'Auto'}
     - Source Kind: {meta.get('source_kind') or 'auto'}
     - Timeframe: {meta.get('timeframe') or '1h'}
     - Market: {meta.get('market') or 'auto'}
-    - Instruments: {meta.get('instruments') or 'auto'}
+    - Instruments: {meta.get('instruments') or 'auto'}{port_note}
 
     USER INPUT:
     ---
-    {source_text[:8000]}
+    {arch_src}
     ---
     """).strip()
 
@@ -504,6 +546,11 @@ def _run_model_researcher(
         if (online_findings or {}).get("sources")
         else ""
     )
+    try:
+        from core.set_parser import compact_strategy_source
+        res_src = compact_strategy_source(source_text, source_kind="auto", max_chars=12000)
+    except Exception:
+        res_src = source_text[:12000]
     user_prompt = textwrap.dedent(f"""
     ARCHITECT PLAN:
     {json.dumps(arch_plan, indent=2)[:2800]}
@@ -514,8 +561,8 @@ def _run_model_researcher(
     WORKSPACE & HISTORICAL RUNS:
     {json.dumps(workspace_ctx, indent=2)[:2200]}
     {online_block}
-    ORIGINAL IDEA SNIPPET:
-    {source_text[:2000]}
+    ORIGINAL IDEA SNIPPET (compacted):
+    {res_src}
     """).strip()
 
     if llm_call is not None:
@@ -644,11 +691,42 @@ def _evaluate_and_nudge_on_is(
         else:
             csz = 1.0
 
-    # 1. Non-vacuous causality check on trailing IS slice (capped at 4500 bars for speed)
-    causality_df = is_df.tail(min(len(is_df), 4500)).reset_index(drop=True)
-    cz = strat_mod.causality_check(strat, causality_df, n_samples=6, bar_minutes=bar_min)
+    # 1. Load declared AUX_SYMBOLS & AUX_TIMEFRAMES strictly up to IS cutoff (no holdout leakage)
+    aux_data = {}
+    is_end_ts = pd.to_datetime(is_df["time"], utc=True).iloc[-1] if ("time" in is_df.columns and len(is_df)) else None
+    primary_close_cut = (is_end_ts + pd.Timedelta(minutes=bar_min)) if is_end_ts is not None else None
+    for asym in (getattr(strat, "AUX_SYMBOLS", ()) or ()):
+        if not asym or asym == symbol:
+            continue
+        try:
+            abars, _, _ = _ds.load_bars(asym, days=165, bar_minutes=bar_min)
+            if abars is not None and not abars.empty:
+                if is_end_ts is not None and "time" in abars.columns:
+                    abars = abars[pd.to_datetime(abars["time"], utc=True) <= is_end_ts].reset_index(drop=True)
+                aux_data[asym] = abars
+        except Exception:
+            pass
+    for raw_tf in (getattr(strat, "AUX_TIMEFRAMES", ()) or ()):
+        atf = str(raw_tf or "").strip().lower()
+        abm = S.BAR_MINUTES_MAP.get(atf)
+        if not abm or abm == bar_min:
+            continue
+        try:
+            atf_bars, _, _ = _ds.load_bars(symbol, days=165, bar_minutes=abm)
+            if atf_bars is not None and not atf_bars.empty:
+                if primary_close_cut is not None and "time" in atf_bars.columns:
+                    t_sub = pd.to_datetime(atf_bars["time"], utc=True)
+                    atf_bars = atf_bars[(t_sub + pd.Timedelta(minutes=int(abm))) <= primary_close_cut].reset_index(drop=True)
+                aux_data[f"__tf__:{atf}"] = atf_bars
+        except Exception:
+            pass
+    eff_aux = aux_data or None
 
-    # 2. Baseline IS Backtest under ECN friction (with positive-as-cost swap sign)
+    # 2. Non-vacuous causality check on trailing IS slice (capped at 4500 bars for speed)
+    causality_df = is_df.tail(min(len(is_df), 4500)).reset_index(drop=True)
+    cz = strat_mod.causality_check(strat, causality_df, n_samples=6, bar_minutes=bar_min, aux_data=eff_aux)
+
+    # 3. Baseline IS Backtest under ECN friction (with positive-as-cost swap sign)
     t0 = time.time()
     ctx = engine.BacktestContext(
         is_df,
@@ -658,6 +736,7 @@ def _evaluate_and_nudge_on_is(
         commission_per_lot=prof.get("commission_per_lot", 0.0),
         slippage_frac=prof.get("slippage_frac", 0.25),
         bar_minutes=bar_min,
+        aux_data=eff_aux,
     )
     res_base = ctx.run(**swap_kw)
     sm_base = engine.summarize(res_base["trades"], ctx=ctx)
@@ -936,6 +1015,7 @@ class StrategyForgeEngine:
         max_loops: int = 2,
         online_research: bool = False,
         lineage_id: str = "",
+        preset_keys: Optional[list] = None,
         on_event: Optional[Callable[[str, dict], None]] = None,
         llm_fn: Optional[Callable[[str, str], str]] = None,
     ) -> dict:
@@ -973,18 +1053,38 @@ class StrategyForgeEngine:
         resolved_name = name or arch_plan.get("strategy_name") or "CRAVE Forged Strategy"
         _emit("architect_done", {"plan": arch_plan, "symbol": primary_sym, "timeframe": resolved_tf})
 
-        # ── Agent 2: ModelResearcher (+ real telemetry, workspace & optional Tavily/arXiv) ──
-        _emit("research_start", {"agent": "ModelResearcher", "symbol": primary_sym, "timeframe": resolved_tf, "online_research": bool(online_research)})
-        telemetry = _gather_symbol_telemetry(primary_sym, resolved_tf, days=165)
-        workspace_ctx = _gather_workspace_context(primary_sym, resolved_market)
-        online_findings = (
-            _fetch_online_quant_research(src, str(arch_plan.get("archetype") or ""), primary_sym)
-            if (online_research and llm_fn is None)
-            else None
+        # ── Detect exact code port (MQL5 / PineScript / Python) ───────────────
+        is_exact_port = str(source_kind or "").lower() in ("mql5", "mq5", "mt5", "pinescript", "pine", "python") or bool(
+            re.search(r"\b(OnTick|OnInit|#property\s+copyright|CopyRates|CTrade)\b", src)
         )
-        research = _run_model_researcher(
-            src, arch_plan, telemetry, workspace_ctx, online_findings=online_findings, llm_call=llm_fn
-        )
+
+        # ── Agent 2: ModelResearcher (skipped as creative optimizer for exact ports!) ──
+        if is_exact_port:
+            _emit("research_start", {"agent": "ModelResearcher", "symbol": primary_sym, "timeframe": resolved_tf, "online_research": False})
+            telemetry = _gather_symbol_telemetry(primary_sym, resolved_tf, days=165)
+            research = {
+                "selected_model": "Exact Source Code Port (no synthetic filters or ATR overrides)",
+                "reusable_crave_components": ["ParamSpec", "Signals.exit_signal"],
+                "regime_coherence_rule": "NONE — strictly mirror the source code's own filters only",
+                "cost_and_spacing_rule": "NONE — strictly mirror the source code's own stop/target/limit/range formulas (do NOT add 0.0035*close, ATR floors, or cooldowns)",
+                "recommended_params": [],
+                "research_notes": ["Exact port mode: bypassed ModelResearcher filter/SL injection so source logic is preserved verbatim."],
+                "online_sources": [],
+                "online_research_ran": False,
+                "provider": "deterministic",
+            }
+        else:
+            _emit("research_start", {"agent": "ModelResearcher", "symbol": primary_sym, "timeframe": resolved_tf, "online_research": bool(online_research)})
+            telemetry = _gather_symbol_telemetry(primary_sym, resolved_tf, days=165)
+            workspace_ctx = _gather_workspace_context(primary_sym, resolved_market)
+            online_findings = (
+                _fetch_online_quant_research(src, str(arch_plan.get("archetype") or ""), primary_sym)
+                if (online_research and llm_fn is None)
+                else None
+            )
+            research = _run_model_researcher(
+                src, arch_plan, telemetry, workspace_ctx, online_findings=online_findings, llm_call=llm_fn
+            )
         compact_tel = {k: v for k, v in telemetry.items() if k != "is_df"}
         _emit("research_done", {"research": research, "telemetry": compact_tel})
 
@@ -995,6 +1095,12 @@ class StrategyForgeEngine:
         best_candidate: Optional[dict] = None
         critique_feedback = ""
         regressions = 0
+
+        try:
+            from core.set_parser import compact_strategy_source
+            src_for_build = compact_strategy_source(src, source_kind=source_kind, max_chars=28000)
+        except Exception:
+            src_for_build = src[:28000]
 
         for loop_idx in range(1, eff_loops + 1):
             _emit("loop_start", {"iteration": loop_idx, "max_loops": eff_loops})
@@ -1019,34 +1125,58 @@ class StrategyForgeEngine:
                         + (f"\n\nPREVIOUS BEST PYTHON CODE TO PATCH (keep working parts, fix flagged bugs only):\n```python\n{anchor_code}\n```" if anchor_code else "")
                     )
 
-            build_prompt = textwrap.dedent(f"""
-            REQUIREMENTS & ARCHITECT PLAN:
-            {json.dumps(arch_plan.get('plan') or {}, indent=2)}
-            Safeguards to include: {json.dumps(arch_plan.get('added_safeguards') or [])}
+            if is_exact_port:
+                build_prompt = textwrap.dedent(f"""
+                FAITHFUL PORT TASK — convert the EXACT source code below without adding unrequested filters,
+                min-range percentage floors (like `0.0035 * close`), ADX/EMA filters, ATR stop replacements, or cooldowns.
+                Preserve EVERY mode enum (e.g. `StopCalcMode`, `TargetCalcMode`), value, session/close hour-minute,
+                daily trade limit (`MaxBuy`, `MaxSell`, `MaxTrades`), broker server-time offset + DST (`broker_server_time` with `server_utc_offset_h`, `server_dst_mode=1`),
+                and multi-timeframe logic (`AUX_TIMEFRAMES` + `generate_with_context` when computation/range TF differs from chart TF or uses sub-hour `:05/:55` times).
 
-            MODEL RESEARCH & PARAMETER PRIORS:
-            Model: {research.get('selected_model')}
-            Regime Rule: {research.get('regime_coherence_rule')}
-            Cost/Spacing Rule: {research.get('cost_and_spacing_rule')}
-            Suggested PARAMS: {json.dumps(research.get('recommended_params') or [])}
-            IS Market Telemetry: {json.dumps(compact_tel)}
+                ARCHITECT SUMMARY:
+                {json.dumps(arch_plan.get('plan') or {}, indent=2)}
 
-            {feedback_block}
+                {feedback_block}
 
-            ORIGINAL USER INPUT (preserve core intent & execution rules; chart drawing overlays are ignored by Signals):
-            ---
-            {src[:8000]}
-            ---
-            """).strip()
+                SOURCE CODE TO PORT VERBATIM:
+                ---
+                {src_for_build}
+                ---
+                """).strip()
+            else:
+                build_prompt = textwrap.dedent(f"""
+                REQUIREMENTS & ARCHITECT PLAN:
+                {json.dumps(arch_plan.get('plan') or {}, indent=2)}
+                Safeguards to include: {json.dumps(arch_plan.get('added_safeguards') or [])}
+
+                MODEL RESEARCH & PARAMETER PRIORS:
+                Model: {research.get('selected_model')}
+                Regime Rule: {research.get('regime_coherence_rule')}
+                Cost/Spacing Rule: {research.get('cost_and_spacing_rule')}
+                Suggested PARAMS: {json.dumps(research.get('recommended_params') or [])}
+                IS Market Telemetry: {json.dumps(compact_tel)}
+
+                {feedback_block}
+
+                ORIGINAL USER INPUT (preserve exact trading rules, inputs, SL/TP modes, daily limits, and time exits; chart drawing overlays are ignored by Signals):
+                ---
+                {src_for_build}
+                ---
+                """).strip()
 
             _emit("build_start", {"iteration": loop_idx, "agent": "StrategyBuilder"})
+            _eff_build_kind = (
+                "mql5" if (is_exact_port and str(source_kind or "auto").lower() == "auto" and re.search(r"\b(OnTick|OnInit|#property\s+copyright|CopyRates|CTrade)\b", src))
+                else source_kind
+            )
             conv = convert_strategy_to_crave(
                 build_prompt,
                 name=resolved_name,
-                source_kind="plain_english" if source_kind == "auto" else source_kind,
+                source_kind=_eff_build_kind,
                 timeframe=resolved_tf,
                 market=resolved_market,
                 instruments=resolved_inst,
+                preset_keys=preset_keys,
                 llm_fn=llm_fn,
                 max_repairs=2,
             )
@@ -1064,8 +1194,8 @@ class StrategyForgeEngine:
                     is_eval = {"ran": False, "reason": f"IS evaluation error: {exc}"}
                 _emit("test_done", {"iteration": loop_idx, "is_eval": is_eval})
 
-                # Apply nudged parameter defaults cleanly if nudging improved IS score
-                if is_eval.get("improved_by_nudge") and is_eval.get("best_params"):
+                # Apply nudged parameter defaults ONLY for creative ideas (never overwrite exact code-port defaults!)
+                if (not is_exact_port) and is_eval.get("improved_by_nudge") and is_eval.get("best_params"):
                     nudged_code = _apply_nudged_defaults_to_code(final_code, is_eval["best_params"])
                     recheck = verify_generated_strategy(nudged_code, timeframe=resolved_tf)
                     if recheck.get("ok"):

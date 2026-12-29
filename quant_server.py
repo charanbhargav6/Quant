@@ -971,31 +971,64 @@ def api_strategy_update(sid: str):
 
 @app.route("/api/strategies/<sid>/promote_live", methods=["POST"])
 def api_strategy_promote_live(sid: str):
-    """Approve a validated strategy for live execution (requires ROBUST live_parity backtest)."""
+    """Approve a validated strategy (or a single per-asset preset) for live execution.
+    Requires a ROBUST live_parity=True backtest matching the target asset when symbol is provided.
+    """
     from core.backtest_endpoints import _guard
+    from core.strategy_registry import (
+        get_symbol_preset_key,
+        upsert_symbol_preset,
+        _symbol_equiv_set,
+    )
     _guard()
     s = _get_strategy(sid)
     if not s:
         return jsonify({"ok": False, "error": f"Strategy '{sid}' not found"}), 404
 
     body = request.get_json(silent=True) or {}
-    if body.get("live_ready") is False:
-        updated = _update_strategy(sid, live_ready=False, status="backtest_only")
+    target_sym = str(body.get("symbol") or "").strip() or None
+    pbs = s.get("params_by_symbol") if isinstance(s.get("params_by_symbol"), dict) else None
+
+    if target_sym:
+        pkey = get_symbol_preset_key(s, target_sym) if pbs else None
+        if not pkey:
+            return jsonify({"ok": False, "error": f"No preset found for symbol '{target_sym}' on strategy '{sid}'"}), 404
+        if body.get("live_ready") is False:
+            updated = upsert_symbol_preset(sid, pkey, {"live_ready": False, "status": "backtest_only"})
+            return jsonify({"ok": True, "symbol": pkey, "live_ready": False, "strategy": updated})
+    elif body.get("live_ready") is False:
+        if pbs:
+            new_pbs = {k: {**v, "live_ready": False, "status": "backtest_only"} for k, v in pbs.items()}
+            updated = _update_strategy(sid, params_by_symbol=new_pbs, live_ready=False, status="backtest_only")
+        else:
+            updated = _update_strategy(sid, live_ready=False, status="backtest_only")
         return jsonify({"ok": True, "live_ready": False, "strategy": updated})
 
-    # Verify passing ROBUST + live_parity backtest exists for this strategy
+    # Verify passing ROBUST + live_parity backtest exists for this strategy (and target symbol if given)
     adapter = str(s.get("adapter") or "")
     match_refs = {sid, f"custom:{sid}", f"candidate:{sid}"}
     if adapter:
         match_refs.add(adapter)
+    sym_equiv = _symbol_equiv_set(target_sym) if target_sym else None
+    preset_tf = str((pbs.get(get_symbol_preset_key(s, target_sym)) or {}).get("timeframe") or "").strip().lower() if (target_sym and pbs) else ""
 
     robust_jobs = []
     parity_blocked = []
     try:
         from backtesting.pipeline import store as _bt_store
-        for j in _bt_store.list_jobs(150):
+        for j in _bt_store.list_jobs(200):
             if str(j.get("strategy_ref") or "") not in match_refs:
                 continue
+            if target_sym:
+                j_sym = str(j.get("symbol") or "").strip()
+                j_syms = [x.strip() for x in j_sym.split(",") if x.strip()]
+                if not any((x in sym_equiv or (_symbol_equiv_set(x) & sym_equiv)) for x in j_syms):
+                    continue
+                if preset_tf:
+                    j_opts = j.get("params") or {}
+                    j_tf = str(j_opts.get("timeframe") or "").strip().lower()
+                    if j_tf and j_tf != "auto" and j_tf != preset_tf:
+                        continue
             if j.get("verdict") == "ROBUST":
                 summ = j.get("summary") or {}
                 prov = j.get("provenance") or {}
@@ -1008,15 +1041,34 @@ def api_strategy_promote_live(sid: str):
         return jsonify({"ok": False, "error": f"Backtest store lookup failed: {exc}"}), 500
 
     if not robust_jobs:
+        scope = f" for {target_sym}" + (f" ({preset_tf})" if preset_tf else "") if target_sym else ""
         if parity_blocked:
             return jsonify({
                 "ok": False,
-                "error": f"Found ROBUST job(s) {'; '.join(parity_blocked)}, but live_parity is False.",
+                "error": f"Found ROBUST job(s){scope} {'; '.join(parity_blocked)}, but live_parity is False.",
             }), 422
         return jsonify({
             "ok": False,
-            "error": "Strategy must pass a full ROBUST backtest with live_parity=True before live promotion.",
+            "error": f"Strategy must pass a full ROBUST backtest{scope} with live_parity=True before live promotion.",
         }), 422
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if target_sym:
+        pkey = get_symbol_preset_key(s, target_sym)
+        updated = upsert_symbol_preset(sid, pkey, {
+            "live_ready": True,
+            "enabled": True,
+            "status": "live_ready",
+            "promoted_job_id": robust_jobs[0].get("id"),
+            "promoted_at": now_iso,
+        })
+        return jsonify({
+            "ok": True,
+            "symbol": pkey,
+            "live_ready": True,
+            "job_id": robust_jobs[0].get("id"),
+            "strategy": updated,
+        })
 
     updated = _update_strategy(
         sid,
@@ -1024,9 +1076,206 @@ def api_strategy_promote_live(sid: str):
         enabled=True,
         status="live_ready",
         promoted_job_id=robust_jobs[0].get("id"),
-        promoted_at=datetime.now(timezone.utc).isoformat(),
+        promoted_at=now_iso,
     )
     return jsonify({"ok": True, "live_ready": True, "job_id": robust_jobs[0].get("id"), "strategy": updated})
+
+
+def _get_strategy_param_names(strategy_entry: dict) -> list[str]:
+    """Safely AST-extract ParamSpec names from a strategy's .py file (no execution)."""
+    src = ""
+    py_file = strategy_entry.get("py_file")
+    if py_file:
+        try:
+            p = Path(py_file)
+            if p.exists():
+                src = p.read_text(encoding="utf-8")
+        except Exception:
+            src = ""
+    if not src:
+        return list((strategy_entry.get("params") or {}).keys())
+    schema = _extract_strategy_schema_from_code(src, strategy_entry)
+    return [p["name"] for p in (schema.get("tunable_params") or []) if p.get("name")]
+
+
+@app.route("/api/strategies/parse_presets", methods=["POST"])
+def api_strategies_parse_presets():
+    """Deterministically parse 1+ MT5 .set files and optionally match keys against a strategy."""
+    from core.set_parser import parse_set_text, diff_preset_keys
+    data = request.get_json(force=True, silent=True) or {}
+    raw_files = data.get("files") or []
+    if not isinstance(raw_files, list) or not raw_files:
+        return jsonify({"ok": False, "error": "Field 'files' (non-empty list) is required"}), 400
+
+    valid_params = list(data.get("valid_params") or [])
+    if not valid_params and data.get("code"):
+        schema = _extract_strategy_schema_from_code(str(data.get("code")), {})
+        valid_params = [p["name"] for p in (schema.get("tunable_params") or []) if p.get("name")]
+    if not valid_params and data.get("strategy_id"):
+        st_obj = _get_strategy(str(data["strategy_id"]))
+        if st_obj:
+            valid_params = _get_strategy_param_names(st_obj)
+
+    parsed = []
+    for f in raw_files[:30]:
+        fname = str(f.get("name") or f.get("filename") or "preset.set")
+        content = f.get("content") if "content" in f else f.get("text", "")
+        is_b64 = bool(f.get("is_base64", False))
+        p = parse_set_text(content, filename=fname, is_base64=is_b64)
+        if valid_params:
+            diff = diff_preset_keys(p["params"], valid_params)
+            p["matched_params"] = diff["matched"]
+            p["unmatched_keys"] = diff["unmatched"]
+        else:
+            p["matched_params"] = dict(p["params"])
+            p["unmatched_keys"] = []
+        parsed.append(p)
+
+    return jsonify({"ok": True, "presets": parsed, "valid_params": valid_params})
+
+
+@app.route("/api/strategies/group_files", methods=["POST"])
+def api_strategies_group_files():
+    """Classify uploaded multi-file / folder contents into independent strategy bundles."""
+    from core.set_parser import group_uploaded_files, decode_uploaded_text
+    data = request.get_json(force=True, silent=True) or {}
+    raw_files = data.get("files") or []
+    if not isinstance(raw_files, list) or not raw_files:
+        return jsonify({"ok": False, "error": "Field 'files' (non-empty list) is required"}), 400
+    norm = []
+    for f in raw_files[:100]:
+        text = decode_uploaded_text(
+            f.get("content") if "content" in f else f.get("text", ""),
+            is_base64=bool(f.get("is_base64", False)),
+        )
+        norm.append({
+            "name": str(f.get("name") or "file"),
+            "path": str(f.get("path") or f.get("name") or "file"),
+            "text": text,
+        })
+    return jsonify({"ok": True, **group_uploaded_files(norm)})
+
+
+@app.route("/api/strategies/<sid>/presets", methods=["POST"])
+def api_strategy_preset_add(sid: str):
+    """Add or replace a per-asset preset (from a .set file or JSON params) on an existing strategy."""
+    from core.backtest_endpoints import _guard
+    from core.set_parser import parse_set_text, diff_preset_keys, normalize_symbol_key, normalize_timeframe_label
+    from core.strategy_registry import upsert_symbol_preset
+    _guard()
+    s = _get_strategy(sid)
+    if not s:
+        return jsonify({"ok": False, "error": f"Strategy '{sid}' not found"}), 404
+
+    body = request.get_json(force=True, silent=True) or {}
+    parsed_ranges = {}
+    source_set = str(body.get("source_set") or "")
+    raw_params = dict(body.get("params") or {})
+    sym_in = str(body.get("symbol") or "").strip()
+    tf_in = str(body.get("timeframe") or "").strip()
+
+    if body.get("set_content") is not None:
+        fname = str(body.get("filename") or source_set or "preset.set")
+        parsed = parse_set_text(body["set_content"], filename=fname, is_base64=bool(body.get("is_base64", False)))
+        raw_params = {**parsed["params"], **raw_params}
+        parsed_ranges = parsed.get("ranges") or {}
+        source_set = source_set or fname
+        if not sym_in:
+            sym_in = parsed.get("symbol_guess") or ""
+        if not tf_in:
+            tf_in = parsed.get("recommended_timeframe") or parsed.get("timeframe_guess") or ""
+
+    canon_sym = normalize_symbol_key(sym_in)
+    if not canon_sym:
+        return jsonify({"ok": False, "error": "Symbol is required (could not auto-detect from .set filename)"}), 400
+
+    eff_tf = normalize_timeframe_label(tf_in, str(s.get("timeframe") or "15m").lower())
+    valid_params = _get_strategy_param_names(s)
+    diff = diff_preset_keys(raw_params, valid_params) if valid_params else {"matched": raw_params, "unmatched": [], "normalized_params": raw_params}
+    eff_params = diff["normalized_params"] if valid_params else raw_params
+
+    preset_entry = {
+        "timeframe": eff_tf,
+        "params": eff_params,
+        "source_set": source_set,
+        "ranges": parsed_ranges,
+        "unmatched_keys": diff["unmatched"],
+        "enabled": bool(body.get("enabled", True)),
+        "live_ready": False,
+        "status": "pending_backtest",
+    }
+    if body.get("risk_per_trade") not in (None, ""):
+        try:
+            preset_entry["risk_per_trade"] = round(max(0.05, min(5.0, float(body["risk_per_trade"]))), 4)
+        except (TypeError, ValueError):
+            pass
+
+    updated = upsert_symbol_preset(sid, canon_sym, preset_entry)
+    job_id = None
+    if body.get("run_backtest"):
+        try:
+            from core.backtest_endpoints import submit_backtest
+            days = max(30, min(365, int(body.get("days") or 180)))
+            job_id = submit_backtest(sid, symbol=canon_sym, days=days, timeframe=eff_tf, deposit=10000, leverage=100)
+        except Exception as exc:
+            log.warning("Preset auto-backtest submit failed (%s %s): %s", sid, canon_sym, exc)
+
+    return jsonify({
+        "ok": True,
+        "symbol": canon_sym,
+        "timeframe": eff_tf,
+        "matched_count": len(eff_params),
+        "unmatched_keys": diff["unmatched"],
+        "job_id": job_id,
+        "strategy": updated,
+    }), 201
+
+
+@app.route("/api/strategies/<sid>/presets/<path:sym>", methods=["PATCH", "DELETE"])
+def api_strategy_preset_modify(sid: str, sym: str):
+    """Update or delete a single asset preset without affecting other assets."""
+    from core.backtest_endpoints import _guard
+    from core.set_parser import normalize_timeframe_label
+    from core.strategy_registry import get_symbol_preset_key, upsert_symbol_preset, delete_symbol_preset
+    _guard()
+    s = _get_strategy(sid)
+    if not s:
+        return jsonify({"ok": False, "error": f"Strategy '{sid}' not found"}), 404
+
+    if request.method == "DELETE":
+        updated = delete_symbol_preset(sid, sym)
+        if updated is None:
+            return jsonify({"ok": False, "error": f"Preset '{sym}' not found"}), 404
+        return jsonify({"ok": True, "deleted_symbol": sym, "strategy": updated})
+
+    pkey = get_symbol_preset_key(s, sym)
+    if not pkey:
+        return jsonify({"ok": False, "error": f"Preset '{sym}' not found"}), 404
+    cur_p = dict((s.get("params_by_symbol") or {}).get(pkey) or {})
+    body = request.get_json(force=True, silent=True) or {}
+    updates = {}
+    reset_live = False
+
+    if "enabled" in body:
+        updates["enabled"] = bool(body["enabled"])
+    if "timeframe" in body and str(body["timeframe"]).strip():
+        new_tf = normalize_timeframe_label(str(body["timeframe"]), str(body["timeframe"]).strip().lower())
+        if new_tf != str(cur_p.get("timeframe") or "").strip().lower():
+            reset_live = True
+        updates["timeframe"] = new_tf
+    if "params" in body and isinstance(body["params"], dict):
+        if body["params"] != (cur_p.get("params") or {}):
+            reset_live = True
+        updates["params"] = dict(body["params"])
+    if "risk_per_trade" in body:
+        v = body["risk_per_trade"]
+        updates["risk_per_trade"] = None if v in (None, "") else round(max(0.05, min(5.0, float(v))), 4)
+    if reset_live and cur_p.get("live_ready"):
+        updates["live_ready"] = False
+        updates["status"] = "needs_retest"
+
+    updated = upsert_symbol_preset(sid, pkey, updates)
+    return jsonify({"ok": True, "symbol": pkey, "reset_live_ready": reset_live, "strategy": updated})
 
 @app.route("/api/strategies/<sid>", methods=["DELETE"])
 def api_strategy_delete(sid: str):
@@ -1430,6 +1679,9 @@ def api_strategies_generate_code():
         max_repairs = 2
 
     from intelligence.strategy_converter import convert_strategy_to_crave
+    preset_keys = data.get("preset_keys") or None
+    if isinstance(preset_keys, list):
+        preset_keys = [str(k).strip() for k in preset_keys if str(k).strip()]
     res = convert_strategy_to_crave(
         source,
         name=str(data.get("name") or "").strip(),
@@ -1437,6 +1689,7 @@ def api_strategies_generate_code():
         timeframe=str(data.get("timeframe") or "1h").strip(),
         market=str(data.get("market") or "auto").strip(),
         instruments=instruments,
+        preset_keys=preset_keys,
         max_repairs=max_repairs,
     )
     return jsonify(res), (200 if res.get("ok") else 422)
@@ -1461,6 +1714,9 @@ def _parse_forge_request(data: dict) -> tuple[str, dict]:
         max_loops = max(1, min(int(data.get("max_loops", 2)), 3))
     except (TypeError, ValueError):
         max_loops = 2
+    preset_keys = data.get("preset_keys") or None
+    if isinstance(preset_keys, list):
+        preset_keys = [str(k).strip() for k in preset_keys if str(k).strip()]
     opts = {
         "name": str(data.get("name") or "").strip(),
         "source_kind": str(data.get("source_kind") or "auto").strip(),
@@ -1469,6 +1725,7 @@ def _parse_forge_request(data: dict) -> tuple[str, dict]:
         "instruments": instruments,
         "max_loops": max_loops,
         "online_research": bool(data.get("online_research", False)),
+        "preset_keys": preset_keys,
     }
     return source, opts
 
@@ -1742,6 +1999,34 @@ def api_strategies_upload_code():
 
     raw_lin = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("lineage_id") or "").strip())[:64]
 
+    # Optional per-asset presets (e.g. from 4 uploaded .set files)
+    valid_param_names = [
+        p["name"] for p in (_extract_strategy_schema_from_code(code, {}).get("tunable_params") or []) if p.get("name")
+    ]
+    norm_params_by_symbol = {}
+    if isinstance(data.get("params_by_symbol"), dict) and data["params_by_symbol"]:
+        from core.set_parser import normalize_symbol_key, normalize_timeframe_label, diff_preset_keys
+        for raw_sym, pcfg in data["params_by_symbol"].items():
+            if not isinstance(pcfg, dict):
+                continue
+            csym = normalize_symbol_key(raw_sym) or str(raw_sym).strip()
+            if not csym:
+                continue
+            ptf = normalize_timeframe_label(pcfg.get("timeframe"), bt_tf)
+            raw_p = dict(pcfg.get("params") or {})
+            diff = diff_preset_keys(raw_p, valid_param_names) if valid_param_names else {"normalized_params": raw_p, "unmatched": []}
+            norm_params_by_symbol[csym] = {
+                "timeframe": ptf,
+                "params": diff["normalized_params"] if valid_param_names else raw_p,
+                "source_set": str(pcfg.get("source_set") or ""),
+                "ranges": dict(pcfg.get("ranges") or {}) if isinstance(pcfg.get("ranges"), dict) else {},
+                "unmatched_keys": diff["unmatched"],
+                "enabled": True,
+                "live_ready": False,
+                "status": "pending_backtest",
+            }
+        instruments = list(dict.fromkeys([*instruments, *norm_params_by_symbol.keys()]))
+
     # ── Record in unified State/strategies.json ──────────────────────────────
     saved_entry = {
         "id":              cid,
@@ -1768,6 +2053,10 @@ def api_strategies_upload_code():
         "ast_warnings":    vr.warnings,
         "ai_review":       ai_review,
     }
+    if isinstance(data.get("params"), dict) and data["params"]:
+        saved_entry["params"] = dict(data["params"])
+    if norm_params_by_symbol:
+        saved_entry["params_by_symbol"] = norm_params_by_symbol
     try:
         _add_strategy(saved_entry)
     except Exception as exc:
@@ -1775,25 +2064,30 @@ def api_strategies_upload_code():
 
     _trigger_new_strategy_council_and_telegram(saved_entry, code_snippet=code)
 
-    # ── Auto-submit backtest (opt-in) ─────────────────────────────────────────
+    # ── Auto-submit backtest (opt-in; 1 job per preset with its own timeframe!) ──
     job_ids = []
     if data.get("run_backtest"):
         days = max(30, min(365, int(data.get("days") or 180)))
         mt5_trig = bool(data.get("mt5_trigger", False))
         try:
             from core.backtest_endpoints import submit_backtest
-            for sym in instruments[:3]:   # max 3 symbols for auto-backtest
+            bt_targets = (
+                [(sym, pcfg["timeframe"]) for sym, pcfg in list(norm_params_by_symbol.items())[:10]]
+                if norm_params_by_symbol
+                else [(sym, bt_tf) for sym in instruments[:3]]
+            )
+            for sym, sym_tf in bt_targets:
                 jid = submit_backtest(
                     f"custom:{cid}",
                     symbol=sym,
                     days=days,
-                    timeframe=bt_tf,
+                    timeframe=sym_tf,
                     deposit=10000,
                     leverage=100,
                     mt5_trigger=mt5_trig,
                 )
                 if jid:
-                    job_ids.append({"symbol": sym, "job_id": jid})
+                    job_ids.append({"symbol": sym, "timeframe": sym_tf, "job_id": jid})
         except Exception as exc:
             log.warning("Auto-backtest submit failed: %s", exc)
 
@@ -1806,6 +2100,7 @@ def api_strategies_upload_code():
         "market":      market_raw,
         "risk_per_trade": req_risk,
         "max_positions":  req_max_pos,
+        "params_by_symbol": norm_params_by_symbol or None,
         "warnings":    vr.warnings,
         "ai_review":   ai_review,
         "status":      "saved",

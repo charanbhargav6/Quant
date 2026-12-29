@@ -51,6 +51,7 @@ ALLOWED_FROM_STRATEGIES: set[str] = {
     "GRADE_RANK",
     "OPTIONAL_SIGNAL_FIELDS",
     "wilder_atr",
+    "broker_server_time",
 }
 
 _BLOCKED_IO_ATTRS: set[str] = {
@@ -410,6 +411,7 @@ def _handle(req):
             "timeframe": getattr(inst, "TIMEFRAME", None),
             "market": getattr(inst, "MARKET", None),
             "aux_symbols": list(getattr(inst, "AUX_SYMBOLS", ()) or ()),
+            "aux_timeframes": list(getattr(inst, "AUX_TIMEFRAMES", ()) or ()),
             "gate_policy": getattr(inst, "GATE_POLICY", "legacy"),
             "allow_reversal": bool(getattr(inst, "ALLOW_REVERSAL", False)),
             "eod_flatten": bool(getattr(inst, "EOD_FLATTEN", False)),
@@ -445,6 +447,7 @@ def _handle(req):
             "symbol": ctx_in.get("symbol"),
             "aux": {k: (_df_from_json(v) if isinstance(v, dict) else v) for k, v in (ctx_in.get("aux") or {}).items()},
             "htf": {k: _df_from_json(v) for k, v in (ctx_in.get("htf") or {}).items()},
+            "tf": {k: _df_from_json(v) for k, v in (ctx_in.get("tf") or {}).items()},
         }
         sig = inst.generate_with_context(df, d_ctx)
     else:
@@ -457,7 +460,9 @@ def _handle(req):
         "risk_dist": _ser(sig.risk_dist),
     }
     for fn in ("exit_signal", "exit_stop_px", "tp_dist", "trail_atr_mult",
-               "max_hold_bars", "eod_flatten", "order_type", "limit_price", "size_mult", "slippage_px"):
+               "max_hold_bars", "eod_flatten", "order_type", "limit_price",
+               "alt_order_type", "alt_limit_price", "alt_risk_dist", "alt_tp_dist",
+               "size_mult", "slippage_px"):
         val = getattr(sig, fn, None)
         if val is not None:
             out[fn] = _ser(val)
@@ -691,6 +696,7 @@ def run_strategy_in_sandbox(
             "symbol": data_ctx.get("symbol"),
             "aux": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("aux") or {}).items()},
             "htf": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("htf") or {}).items()},
+            "tf": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("tf") or {}).items()},
         }
 
     if persistent:

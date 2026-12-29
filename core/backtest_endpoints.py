@@ -118,7 +118,8 @@ def submit_backtest(strategy_ref, symbol=None, days=None, **opts):
         if not opts.get("timeframe"):
             opts["timeframe"] = "auto"
     if not opts.get("timeframe"):
-        decl_tf = str(getattr(strat, "TIMEFRAME", None) or info.get("timeframe") or "15m").strip().lower()
+        # Prefer per-symbol preset timeframe (info["timeframe"]) before strategy class default
+        decl_tf = str(info.get("timeframe") or getattr(strat, "TIMEFRAME", None) or "15m").strip().lower()
         opts["timeframe"] = decl_tf if decl_tf in S.BAR_MINUTES_MAP else "15m"
     days = int(days or S.DEFAULT_DAYS)
     if not (S.MIN_DAYS <= days <= S.MAX_DAYS): raise ValueError(f"days must be {S.MIN_DAYS}-{S.MAX_DAYS}")

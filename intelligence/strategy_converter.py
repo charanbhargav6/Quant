@@ -87,7 +87,7 @@ def build_live_contract_snapshot() -> str:
     - Imports to use:
       import numpy as np
       import pandas as pd
-      from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
+      from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy, broker_server_time
     - ParamSpec signature: ParamSpec{param_sig} (access tunable values via `self.params.get("name", default)`)
     - Signals fields: {signal_fields}
       Always initialize with `out = Signals.empty(len(df))` and keep all arrays exact length `len(df)`.
@@ -95,7 +95,7 @@ def build_live_contract_snapshot() -> str:
       * `conf`: float in [0.0, 100.0] (use >= 65.0 on entry signals; SimConfig min_confidence default={sim_defaults['min_confidence']}) [preallocated numpy array]
       * `grade`: int in 1..3 (1=B+, 2=A, 3=A+; must be >= 1 when direction != 0) [preallocated numpy array]
       * `risk_dist`: float array (> 0 in price units, e.g. 1.5 * ATR) [preallocated numpy array]
-      * OPTIONAL fields (`tp_dist`, `exit_signal`, `exit_stop_px`, `trail_atr_mult`, `max_hold_bars`, `eod_flatten`, `order_type`, `limit_price`, `size_mult`):
+      * OPTIONAL fields (`tp_dist`, `exit_signal`, `exit_stop_px`, `trail_atr_mult`, `max_hold_bars`, `eod_flatten`, `order_type`, `limit_price`, `alt_order_type`, `alt_limit_price`, `alt_risk_dist`, `alt_tp_dist`, `size_mult`):
         In `Signals.empty(n)`, ALL optional fields are `None` (leave unused optional fields as `None`!).
         WRONG (crashes with TypeError): `out.tp_dist[:] = ...` or `out.trail_atr_mult[i] = ...`
         WRONG (corrupts short stops): `out.exit_stop_px = np.zeros(len(df))` (MUST be `None` or `np.full(len(df), np.nan)`)!
@@ -103,14 +103,21 @@ def build_live_contract_snapshot() -> str:
           out.tp_dist = np.full(len(df), 0.0, dtype=float)
           out.max_hold_bars = np.zeros(len(df), dtype=int)
           out.tp_dist[mask] = ...
+    - MULTI-TIMEFRAME & BROKER TIME CONTRACT:
+      * Use `broker_server_time(df["time"], offset_h=int(self.params.get("server_utc_offset_h", 2)), dst_mode=int(self.params.get("server_dst_mode", 1)))` whenever session/range/close hours depend on broker server clock (`dst_mode=1` handles EU/MT5 EET/EEST DST automatically: UTC+3 summer, UTC+2 winter).
+      * When a strategy evaluates ranges or indicators on a DIFFERENT timeframe from `TIMEFRAME` (lower OR higher, e.g. `1m`/`5m`/`15m` range on a `1h` chart, or `4h`/`1d` filter on `15m`):
+        Declare `AUX_TIMEFRAMES = ("5m",)` (or `("1m",)`, `("15m",)`, `("4h",)` etc.) and implement `def generate_with_context(self, df: pd.DataFrame, ctx: dict) -> Signals:`.
+        Read `sub_df = (ctx.get("tf") or {{}}).get("<sub_tf>")` (falling back safely to `df` if `sub_df is None or sub_df.empty`).
+        CRITICAL CAUSALITY FOR `ctx["tf"]`: Advance a monotonic cursor across `sub_df` so on primary bar `i` (closing at `t_open[i] + primary_step`), ONLY sub-bars already closed (`sub_open[k] + sub_step <= t_open[i] + primary_step`) update state for bar `i`! NEVER peek beyond primary bar `i`'s close!
     - Set class attributes:
-      TIMEFRAME = "1h" (str), MARKET = "forex" (str), INSTRUMENTS = ("EURUSD=X",), RISK_PER_TRADE = 1.0,
-      MAX_POSITIONS = 2, GATE_POLICY = "agnostic", ALLOW_REVERSAL = False, EOD_FLATTEN = False,
+      TIMEFRAME = "1h" (str), AUX_TIMEFRAMES = () (tuple of aux TF strings if multi-TF, else ()), MARKET = "forex" (str), INSTRUMENTS = ("EURUSD=X",), RISK_PER_TRADE = 1.0,
+      MAX_POSITIONS = 2, GATE_POLICY = "agnostic", ALLOW_REVERSAL = False, EOD_FLATTEN = False, PENDING_TTL_BARS = 10,
       PARTIAL_STAGES = [],
       EXECUTION_RULES = {{"use_bias": False, "use_mtf": False, "use_legacy_gates": False, "enforce_kill_zones": False, "min_rr": 1.5, "max_open": 2}}  # MUST be a dict; keep use_bias/use_mtf/use_legacy_gates/enforce_kill_zones = False when strategy handles its own filters!
       PARAMS = (ParamSpec(...),).
     - Keep live parity clean (`detect_live_parity`): do NOT set custom `PARTIAL_STAGES` tuples outside list rules,
-      and if overriding `generate_with_context`, declare live resolvable symbols in `AUX_SYMBOLS`.
+      keep `AUX_TIMEFRAMES` entries in valid `("1m","5m","15m","30m","1h","4h","1d")`,
+      and if using `AUX_SYMBOLS`, declare live resolvable symbols in `AUX_SYMBOLS`.
 
     CAUSALITY & PANDAS SAFETY RULES (CRITICAL — ZERO LOOK-AHEAD):
     - STRICTLY CAUSAL: Signal on bar i must depend ONLY on bars 0..i. NEVER use `.shift(-k)`, `center=True`,
@@ -154,7 +161,7 @@ def _extract_python_code(raw: str) -> str:
 def _synthetic_ohlcv(bars: int = 320, timeframe: str = "1h", seed: int = 42) -> pd.DataFrame:
     """Build deterministic trending/oscillating OHLCV data for verification."""
     rng = np.random.default_rng(seed)
-    freq_map = {"5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1d"}
+    freq_map = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1d"}
     freq = freq_map.get(_normalize_timeframe(timeframe), "1h")
     times = pd.date_range("2025-06-01", periods=bars, freq=freq, tz="UTC")
     drift = 0.0008 * np.sin(np.linspace(0, 10 * np.pi, bars))
@@ -176,6 +183,41 @@ def _synthetic_ohlcv(bars: int = 320, timeframe: str = "1h", seed: int = 42) -> 
     })
 
 
+def _build_synthetic_bundle(bars: int, eff_tf: str, aux_syms: tuple, aux_tfs: tuple, seed: int = 42) -> tuple[pd.DataFrame, Optional[dict]]:
+    """Build primary synthetic OHLCV plus aligned synthetic AUX_SYMBOLS and AUX_TIMEFRAMES."""
+    primary_bm = _timeframe_to_minutes(eff_tf)
+    tf_norms = [_normalize_timeframe(t) for t in (aux_tfs or ()) if t]
+    all_bms = [primary_bm] + [_timeframe_to_minutes(t) for t in tf_norms]
+    finest_bm = min(all_bms)
+    freq_pd = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1h": "1h", "4h": "4h", "1d": "1D"}
+    agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum", "spread": "mean"}
+
+    if finest_bm < primary_bm:
+        finest_tf = {v: k for k, v in pipeline_settings.BAR_MINUTES_MAP.items()}.get(finest_bm, "5m")
+        sub_count = min(60000, max(bars, int(bars * (primary_bm / finest_bm))))
+        base_df = _synthetic_ohlcv(bars=sub_count, timeframe=finest_tf, seed=seed)
+        b_idx = base_df.set_index("time")
+        synth_df = b_idx.resample(freq_pd.get(eff_tf, "1h")).agg(agg).dropna().reset_index()
+    else:
+        synth_df = _synthetic_ohlcv(bars=bars, timeframe=eff_tf, seed=seed)
+        base_df = synth_df
+
+    aux_data = {
+        asym: _synthetic_ohlcv(bars=len(synth_df), timeframe=eff_tf, seed=seed + 58 + idx)
+        for idx, asym in enumerate(aux_syms or ()) if asym
+    }
+    b_idx = base_df.set_index("time")
+    for atf in tf_norms:
+        abm = _timeframe_to_minutes(atf)
+        if abm == primary_bm:
+            aux_data[f"__tf__:{atf}"] = synth_df
+        elif abm == finest_bm:
+            aux_data[f"__tf__:{atf}"] = base_df
+        else:
+            aux_data[f"__tf__:{atf}"] = b_idx.resample(freq_pd.get(atf, "1h")).agg(agg).dropna().reset_index()
+    return synth_df, (aux_data or None)
+
+
 def _extract_ast_metadata(code: str, fallback_tf: str = "1h") -> dict:
     meta = {"timeframe": _normalize_timeframe(fallback_tf), "market": "auto", "instruments": []}
     try:
@@ -193,7 +235,7 @@ def _extract_ast_metadata(code: str, fallback_tf: str = "1h") -> dict:
                             meta["timeframe"] = _normalize_timeframe(str(val))
                         elif k == "MARKET":
                             meta["market"] = str(val)
-                        elif k in ("INSTRUMENTS", "AUX_SYMBOLS", "RISK_PER_TRADE", "MAX_POSITIONS", "GATE_POLICY"):
+                        elif k in ("INSTRUMENTS", "AUX_SYMBOLS", "AUX_TIMEFRAMES", "RISK_PER_TRADE", "MAX_POSITIONS", "GATE_POLICY"):
                             meta[k.lower()] = list(val) if isinstance(val, (tuple, list)) else val
     except Exception:
         pass
@@ -245,10 +287,9 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
 
     eff_tf = _normalize_timeframe(getattr(strat, "TIMEFRAME", timeframe) or timeframe)
     bar_minutes = _timeframe_to_minutes(eff_tf)
-    synth_df = _synthetic_ohlcv(bars=300, timeframe=eff_tf, seed=42)
     aux_syms = tuple(getattr(strat, "AUX_SYMBOLS", ()) or ())
-    aux_data = {asym: _synthetic_ohlcv(bars=300, timeframe=eff_tf, seed=100 + idx)
-                for idx, asym in enumerate(aux_syms) if asym} or None
+    aux_tfs = tuple(getattr(strat, "AUX_TIMEFRAMES", ()) or ())
+    synth_df, aux_data = _build_synthetic_bundle(300, eff_tf, aux_syms, aux_tfs, seed=42)
 
     exec_rules = getattr(strat, "EXECUTION_RULES", {})
     if exec_rules is not None and not isinstance(exec_rules, dict):
@@ -261,7 +302,9 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
             bar_minutes=bar_minutes, aux_data=aux_data,
         )
         if strat.uses_context():
-            sig = strat.generate_with_context(synth_df, {"aux": aux_data or {}, "htf": ctx.htf, "symbol": "EURUSD=X"})
+            clean_aux, tf_map = strat_mod.split_aux_and_tf_data(aux_data, ctx.htf)
+            tf_map.setdefault(eff_tf, synth_df)
+            sig = strat.generate_with_context(synth_df, {"aux": clean_aux, "htf": ctx.htf, "tf": tf_map, "symbol": "EURUSD=X"})
         else:
             sig = strat.generate(synth_df)
     except Exception as exc:
@@ -284,6 +327,14 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         if exec_rules.get("use_legacy_gates") or exec_rules.get("use_bias") or exec_rules.get("use_mtf"):
             out["error"] = "When GATE_POLICY='agnostic' and strategy implements its own bias/filters, set EXECUTION_RULES use_bias=False, use_mtf=False, use_legacy_gates=False."
             return out
+    if re.search(r'(?:XAU|GOLD|JPY|EUR|GBP|USD)[^\n]{0,60}self\.INSTRUMENTS|self\.INSTRUMENTS[^\n]{0,60}(?:XAU|GOLD|JPY|EUR|GBP|USD)', code):
+        out["error"] = (
+            "Multi-asset point-size bug: NEVER infer point size or pip value from self.INSTRUMENTS "
+            "(multi-asset strategies contain FX, JPY, and XAU together, breaking FX risk_dist). "
+            "Infer point from price magnitude instead: "
+            "ref_px = float(np.nanmedian(closes)); point = 0.01 if ref_px >= 500 else (0.001 if ref_px >= 20 else 0.00001)."
+        )
+        return out
 
     sig_count = int(np.count_nonzero(sig.direction))
     if sig_count == 0:
@@ -296,16 +347,17 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         used_bars = probe_sizes[0]
         for long_bars in probe_sizes:
             used_bars = long_bars
-            long_df = _synthetic_ohlcv(bars=long_bars, timeframe=eff_tf, seed=42)
-            long_aux = {asym: _synthetic_ohlcv(bars=long_bars, timeframe=eff_tf, seed=100 + idx)
-                        for idx, asym in enumerate(aux_syms) if asym} or None
+            long_df, long_aux = _build_synthetic_bundle(long_bars, eff_tf, aux_syms, aux_tfs, seed=42)
             try:
                 if strat.uses_context():
                     long_ctx = engine.BacktestContext(
                         long_df, "EURUSD=X", strat, contract_size=100_000.0,
                         bar_minutes=bar_minutes, aux_data=long_aux,
                     )
-                    long_sig = strat.generate_with_context(long_df, {"aux": long_aux or {}, "htf": long_ctx.htf, "symbol": "EURUSD=X"})
+                    clean_long_aux, long_tf_map = strat_mod.split_aux_and_tf_data(long_aux, long_ctx.htf)
+                    long_sig = strat.generate_with_context(
+                        long_df, {"aux": clean_long_aux, "htf": long_ctx.htf, "tf": long_tf_map, "symbol": "EURUSD=X"}
+                    )
                 else:
                     long_sig = strat.generate(long_df)
                 long_count = int(np.count_nonzero(long_sig.direction))
@@ -327,11 +379,22 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
             df_slice = long_df.iloc[: act_j + 1].reset_index(drop=True)
             if strat.uses_context():
                 cutoff = pd.to_datetime(long_df["time"], utc=True).iloc[act_j]
-                aux_slice = {
-                    ak: av[pd.to_datetime(av["time"], utc=True) <= cutoff].reset_index(drop=True)
-                    for ak, av in (long_aux or {}).items()
-                }
-                part_sig = strat.generate_with_context(df_slice, {"aux": aux_slice, "symbol": "EURUSD=X"})
+                close_cut = cutoff + pd.Timedelta(minutes=bar_minutes)
+                part_htf = strat_mod._build_htf_ctx(df_slice)
+                clean_part_aux, part_tf_map = strat_mod.split_aux_and_tf_data(
+                    {
+                        ak: (
+                            av if (isinstance(ak, str) and ak.startswith("__tf__:"))
+                            else av[pd.to_datetime(av["time"], utc=True) <= cutoff].reset_index(drop=True)
+                        )
+                        for ak, av in (long_aux or {}).items()
+                    },
+                    part_htf,
+                    close_cutoff=close_cut,
+                )
+                part_sig = strat.generate_with_context(
+                    df_slice, {"aux": clean_part_aux, "htf": part_htf, "tf": part_tf_map, "symbol": "EURUSD=X"}
+                )
             else:
                 part_sig = strat.generate(df_slice)
             if strat_mod._sig_tuple(long_sig, act_j) != strat_mod._sig_tuple(part_sig, act_j):
@@ -373,6 +436,49 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         out["error"] = f"Live parity check failed (unsupported features: {', '.join(out['unsupported_live_features'])})."
         return out
 
+    # Scale sanity check on realistic FX price (~1.30) to catch hardcoded/point_val SL inflation (e.g. 0.10 SL = 7.5% on GBPUSD)
+    try:
+        fx_df, fx_aux = _build_synthetic_bundle(400, eff_tf, aux_syms, aux_tfs, seed=17)
+        for col in ("open", "high", "low", "close", "spread"):
+            if col in fx_df.columns:
+                fx_df[col] = fx_df[col] * 0.013
+        if fx_aux:
+            scaled_aux = {}
+            for ak, av in fx_aux.items():
+                if isinstance(av, pd.DataFrame):
+                    av2 = av.copy()
+                    for col in ("open", "high", "low", "close", "spread"):
+                        if col in av2.columns:
+                            av2[col] = av2[col] * 0.013
+                    scaled_aux[ak] = av2
+                else:
+                    scaled_aux[ak] = av
+            fx_aux = scaled_aux
+        if strat.uses_context():
+            fx_ctx = engine.BacktestContext(
+                fx_df, "EURUSD=X", strat, contract_size=100_000.0,
+                bar_minutes=bar_minutes, aux_data=fx_aux,
+            )
+            fx_clean_aux, fx_tf_map = strat_mod.split_aux_and_tf_data(fx_aux, fx_ctx.htf)
+            fx_tf_map.setdefault(eff_tf, fx_df)
+            fx_sig = strat.generate_with_context(fx_df, {"aux": fx_clean_aux, "htf": fx_ctx.htf, "tf": fx_tf_map, "symbol": "EURUSD=X"})
+        else:
+            fx_sig = strat.generate(fx_df)
+        fx_nz = np.flatnonzero(fx_sig.direction != 0)
+        if len(fx_nz) > 0:
+            fx_rd = fx_sig.risk_dist[fx_nz]
+            fx_cl = fx_df["close"].to_numpy(float)[fx_nz]
+            med_sl_pct = float(np.nanmedian(fx_rd / np.maximum(fx_cl, 1e-9)))
+            if med_sl_pct > 0.08:
+                out["error"] = (
+                    f"Scale-invariance error: median stop-loss distance at FX price ~1.30 is {med_sl_pct * 100:.1f}% (>8%). "
+                    "Likely caused by a hardcoded point/pip floor (e.g. 0.01 * 10). Derive point from median(df['close']): "
+                    "0.01 if ref_px >= 500 else (0.001 if ref_px >= 20 else 0.00001)."
+                )
+                return out
+    except Exception:
+        pass
+
     out["ok"] = True
     return out
 
@@ -390,6 +496,62 @@ def _default_llm_call(system_prompt: str, user_prompt: str) -> str:
     return text
 
 
+def _detect_source_kind(src: str, hint: str = "auto") -> str:
+    k = str(hint or "auto").strip().lower()
+    if k in ("mql5", "mq5", "mt5"):
+        return "mql5"
+    if k in ("pinescript", "pine", "python", "english", "plain_english"):
+        return k
+    if re.search(r"\b(OnTick|OnInit|iATR|iMA|iBands|iRSI|iCustom|CTrade|#property\s+copyright)\b", src):
+        return "mql5"
+    if re.search(r"\b(indicator|strategy)\s*\(|ta\.(ema|sma|rsi|atr)", src):
+        return "pinescript"
+    if re.search(r"\bdef\s+\w+\s*\(|\bclass\s+\w+\s*[\(:]|\bimport\s+(?:numpy|pandas)", src):
+        return "python"
+    return "plain_english"
+
+
+def _mql5_guidance(src: str, preset_keys: Optional[list] = None) -> str:
+    hints = []
+    if re.search(r"\biCustom\b", src):
+        hints.append("iCustom() detected: external compiled indicators cannot run in CRAVE — add a comment flagging the approximation.")
+    if re.search(r"#import\b|\.dll\b", src, re.I):
+        hints.append("DLL import detected: forbidden in CRAVE sandbox — omit DLL calls and document.")
+    if re.search(r"martingale|lot_mult|multiplier|grid", src, re.I):
+        hints.append("Possible grid/martingale logic detected: CRAVE enforces single-leg causal signal entries — map core entry/exit signal and document sizing limitations.")
+    mql_inputs = []
+    try:
+        from core.set_parser import extract_mql5_inputs
+        mql_inputs = [x["name"] for x in extract_mql5_inputs(src)]
+    except Exception:
+        pass
+    all_keys = list(dict.fromkeys([*(preset_keys or []), *mql_inputs]))
+    parts = [
+        "MQL5 FAITHFUL-PORT CONTRACT (CRITICAL):",
+        "- Convert OnTick()/OnBar() logic to causal closed-bar generate(df) -> Signals.",
+        "- STRICT FIDELITY: Do NOT invent ANY unrequested filter or threshold that is NOT in the MQL5 source! Specifically NEVER add ADX, EMA, RSI, ATR min-range floors (like `0.0035 * close` or `1.5 * atr`), spread/ATR filters, cooldowns, or `sl_atr_mult * atr` stops unless the MQL5 source explicitly uses them.",
+        "- TIMEZONE & DST: `df['time']` is UTC, whereas MT5 EAs use broker server time (mostly EU EET/EEST DST: UTC+2 winter, UTC+3 summer). Import `broker_server_time` from `backtesting.pipeline.strategies`, expose `ParamSpec('server_utc_offset_h', 2, -12, 14, 1, 'int')` AND `ParamSpec('server_dst_mode', 1, 0, 2, 1, 'int')` (`0=fixed, 1=EU/MT5 DST, 2=US DST`), and compute `ts_srv = broker_server_time(df['time'], offset_h=int(self.params.get('server_utc_offset_h', 2)), dst_mode=int(self.params.get('server_dst_mode', 1)))` before reading `.dt.hour`, `.dt.minute`, or `.dt.floor('D')`.",
+        "- MULTI-TIMEFRAME & SUB-BAR PRECISION (`TimeframeRangeCalculation`, `iMA/CopyRates(..., PERIOD_*)`, or `:05/:55` minutes on coarse charts): Whenever the EA computes a range, box, or indicator on a DIFFERENT timeframe (lower OR higher than chart TF, e.g. M1/M5 range on an H1 chart, or H4 trend on M15), OR uses non-zero schedule minutes (`TimeStartMin`/`TimeEndMin`/`TimeCloseMin != 0`) while running on 15m/30m/1h: declare `AUX_TIMEFRAMES = ('5m',)` (or `('1m',)` when exact 1m precision is required, or `('4h',)` for HTF) and implement `def generate_with_context(self, df, ctx) -> Signals:`. Read `sub_df = (ctx.get('tf') or {}).get(<sub_tf>)` (falling back safely to `df` if missing). Use a monotonic cursor `sub_k` so on primary bar `i` (closing at `t_open[i] + primary_step`), ONLY closed sub-bars (`sub_open[sub_k] + sub_step <= t_open[i] + primary_step`) update the range/indicators for bar `i`.",
+        "- STOP LOSS / TAKE PROFIT MODES: If the source has enum/int calc modes (e.g. `StopCalcMode`, `TargetCalcMode`: 0=off, 1=factor*range_size, 2=percent*price/100, 3=points), expose BOTH the mode (`kind='int'`) AND value (`kind='float'`) as ParamSpecs and implement the exact branch math in `generate()`/`generate_with_context()`. When TargetCalcMode==0 (TP off), leave `out.tp_dist` as `np.nan`.",
+        "- TIME-BASED CLOSE: If the source has `IsClose` / `TimeCloseHour` / `TimeCloseMin` (or session close), allocate `out.exit_signal = np.zeros(n, dtype=int)` and set `out.exit_signal[i] = 2` once server time >= close time (instead of inventing a `max_hold_bars` cap).",
+        "- DAILY TRADE LIMITS: Enforce `MaxBuy`, `MaxSell`, and `MaxTrades` strictly per server-time day (once `total_today >= MaxTrades`, disarm BOTH long and short sides for the rest of the day!).",
+        "- PENDING STOP ORDERS: For intrabar breakout triggers on closed bars, set `out.direction[i]` to 1 (long) or -1 (short) when the bar breaks the range (or use `order_type=2`, `limit_price=entry_level` when arming a resting stop order cleanly), keeping entry levels accurate without extra close/trend filters.",
+        "- Map MQL5 indicators (iMA, iEMA, iATR, iRSI, iBands, iADX, iStochastic, CopyBuffer) to causal numpy/pandas equivalents.",
+        "- Expose EVERY numeric/enum/bool strategy `input` variable (and every attached .set preset key) as a ParamSpec in PARAMS using the source EA's EXACT default values (NEVER replace them with 0 or 23:59!), read via self.params.get('name', default).",
+        "- TIME BOUNDARIES & RANGE ACCUMULATION ON BARS: Accumulate a session range strictly across bars inside `start_val <= time_val < end_val` (updating `r_high = max(r_high, highs[i])`, `r_low = min(r_low, lows[i])` and `in_range = True` — NEVER set `range_ready = True` inside accumulation and NEVER slice from midnight `00:00` before `start_val`!). If a bar interval `[bar_start, bar_end)` overlaps `[start_val, end_val)` on coarse primary bars (e.g. `1h` bar `03:00–04:00` vs `03:05–06:05`) and no sub-TF is available, check overlap (`bar_start < end_val and bar_end > start_val and (min(bar_end, end_val) - max(bar_start, start_val)) >= (bar_end - bar_start) * 0.5`) so the `03:00` bar is NOT silently dropped! Only lock `range_ready = True` ONCE `time_val >= end_val` (and `in_range` was seen). Always use `>=` / `<` on time comparisons, NEVER `==` on minutes.",
+        "- PENDING STOP BREAKOUTS (`BuyStop` / `SellStop` at `range_high` / `range_low`): Check trigger against intrabar `highs[i] >= buy_entry` and `lows[i] <= sell_entry` (not bar `closes[i]`), because pending stop orders fill as soon as price reaches the level. If `StopCalcMode=2`, use `r_high` / `buy_entry` for longs and `r_low` / `sell_entry` symmetrically for shorts.",
+        "- PER-ASSET POINT SIZE: NEVER infer `point` from `self.INSTRUMENTS`! Derive `point` dynamically from the price magnitude of `df['close']`: `ref_px = float(np.nanmedian(closes)); point = 0.01 if ref_px >= 500 else (0.001 if ref_px >= 20 else 0.00001)`.",
+        "- STATIC STOP vs EXIT_STOP_PX: Put static initial stop-loss distance ONLY in `out.risk_dist[i]` (leave `out.exit_stop_px` as `None` unless the EA has a dynamic channel/trailing exit).",
+        "- Do NOT hardcode asset-specific `if symbol == ...` parameter branches inside Python; per-asset .set overrides are injected via self.params automatically.",
+        "- Ignore purely cosmetic/MT5-only inputs (Magic, MagicNumber, Commentary, RangeColor, ShowNewsDashboard, DashboardX/Y/Rows, ApplyChartTheme, IsChartComment, IsDebug).",
+    ]
+    if all_keys:
+        parts.append(f"- Parameter keys to preserve in PARAMS (where relevant to signals/SL/TP/exits): {all_keys[:30]}")
+    if hints:
+        parts.append("- CAVEATS: " + " | ".join(hints))
+    return "\n".join(parts)
+
+
 def convert_strategy_to_crave(
     source_text: str,
     *,
@@ -398,17 +560,19 @@ def convert_strategy_to_crave(
     timeframe: str = "1h",
     market: str = "auto",
     instruments: Optional[list] = None,
+    preset_keys: Optional[list] = None,
     llm_fn: Optional[Callable[[str, str], str]] = None,
     max_repairs: int = 2,
 ) -> dict:
     """
-    Convert PineScript, Python, or Plain English trading rules into a verified
+    Convert PineScript, MQL5, Python, or Plain English trading rules into a verified
     CRAVE Strategy subclass with automated repair retries.
     """
     src = str(source_text or "").strip()
     if not src:
         return {"ok": False, "code": "", "error": "Source specification or code is empty.", "repair_attempts": 0}
 
+    eff_kind = _detect_source_kind(src, source_kind)
     eff_tf = _normalize_timeframe(timeframe or "1h")
     inst_list = list(instruments or [])
     if not inst_list:
@@ -421,11 +585,26 @@ def convert_strategy_to_crave(
     system_prompt = build_live_contract_snapshot()
     caller = llm_fn or _default_llm_call
 
+    extra_blocks = []
+    if eff_kind == "mql5":
+        extra_blocks.append(_mql5_guidance(src, preset_keys=preset_keys))
+    elif preset_keys:
+        extra_blocks.append(
+            f"PRESET PARAMETERS: Expose these tunable keys as ParamSpec entries in PARAMS (read via self.params.get(...)) instead of hardcoding values or symbol branches: {list(preset_keys)[:30]}"
+        )
+    extra_txt = ("\n\n" + "\n\n".join(extra_blocks)) if extra_blocks else ""
+
+    try:
+        from core.set_parser import compact_strategy_source
+        src_for_prompt = compact_strategy_source(src, source_kind=eff_kind, max_chars=28000)
+    except Exception:
+        src_for_prompt = src[:28000]
+
     user_prompt = textwrap.dedent(f"""
-    Convert the following {source_kind} trading strategy into a single self-contained CRAVE Python Strategy module.
+    Convert the following {eff_kind} trading strategy into a single self-contained CRAVE Python Strategy module.
     Keep docstrings/comments brief so the entire class and generate() method remain compact and syntactically complete.
     If the SOURCE INPUT explicitly specifies a bar timeframe (e.g. 5-minute / M5) or instrument/market (e.g. XAUUSD / gold),
-    prefer the SOURCE INPUT's exact TIMEFRAME, MARKET, and INSTRUMENTS over the generic UI defaults below.
+    prefer the SOURCE INPUT's exact TIMEFRAME, MARKET, and INSTRUMENTS over the generic UI defaults below.{extra_txt}
 
     UI Defaults (override if SOURCE INPUT specifies otherwise):
     - Strategy Name: {name or 'AI Converted Strategy'}
@@ -435,7 +614,7 @@ def convert_strategy_to_crave(
 
     SOURCE INPUT:
     ---
-    {src[:12000]}
+    {src_for_prompt}
     ---
     """).strip()
 
@@ -505,7 +684,7 @@ def convert_strategy_to_crave(
             {extra_hint}
             ORIGINAL SOURCE INPUT (preserve all rules & parameters):
             ---
-            {src[:6000]}
+            {src_for_prompt[:14000]}
             ---
 
             PREVIOUS BROKEN CODE:

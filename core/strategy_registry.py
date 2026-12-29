@@ -52,6 +52,44 @@ _SYMBOL_EQUIV = {
 STRATEGY_DEFS: List[dict] = []
 
 
+def _symbol_equiv_set(symbol: str) -> set:
+    sym_u = str(symbol or "").upper()
+    if sym_u in _SYMBOL_EQUIV:
+        return set(_SYMBOL_EQUIV[sym_u])
+    s = {symbol, sym_u, _CRYPTO_ALIASES.get(sym_u, symbol)}
+    try:
+        from core.set_parser import normalize_symbol_key
+        canon = normalize_symbol_key(symbol)
+        if canon:
+            s.add(canon)
+    except Exception:
+        pass
+    return s
+
+
+def _normalize_preset(sym: str, raw: dict, default_tf: str = "") -> dict:
+    p = dict(raw or {})
+    tf = str(p.get("timeframe") or default_tf or "").strip()
+    try:
+        from core.set_parser import normalize_timeframe_label
+        norm_tf = normalize_timeframe_label(tf, tf.lower())
+    except Exception:
+        norm_tf = tf.lower()
+    return {
+        "timeframe": norm_tf or str(default_tf or "15m").strip().lower(),
+        "params": dict(p.get("params") or {}),
+        "source_set": str(p.get("source_set") or ""),
+        "ranges": dict(p.get("ranges") or {}) if isinstance(p.get("ranges"), dict) else {},
+        "unmatched_keys": list(p.get("unmatched_keys") or []),
+        "enabled": bool(p.get("enabled", True)),
+        "live_ready": bool(p.get("live_ready", False)),
+        "status": str(p.get("status") or ("live_ready" if p.get("live_ready") else "pending_backtest")),
+        **({"promoted_job_id": p["promoted_job_id"]} if p.get("promoted_job_id") else {}),
+        **({"promoted_at": p["promoted_at"]} if p.get("promoted_at") else {}),
+        **({"risk_per_trade": p["risk_per_trade"]} if p.get("risk_per_trade") is not None else {}),
+    }
+
+
 def _normalize_entry(raw: dict) -> dict:
     item = dict(raw)
     item.setdefault("enabled", True)
@@ -60,6 +98,21 @@ def _normalize_entry(raw: dict) -> dict:
     item.setdefault("timeframe", "M15")
     item.setdefault("style", "Intraday")
     item.setdefault("static_backtest", {})
+    pbs = item.get("params_by_symbol")
+    if isinstance(pbs, dict) and pbs:
+        norm_pbs: Dict[str, dict] = {}
+        for k, v in pbs.items():
+            try:
+                from core.set_parser import normalize_symbol_key
+                ck = normalize_symbol_key(k) or str(k).strip()
+            except Exception:
+                ck = str(k).strip()
+            if ck and isinstance(v, dict):
+                norm_pbs[ck] = _normalize_preset(ck, v, default_tf=str(item.get("timeframe") or "15m"))
+        item["params_by_symbol"] = norm_pbs
+        # Ensure instruments list includes every preset symbol
+        merged_ins = list(dict.fromkeys([*(item.get("instruments") or []), *norm_pbs.keys()]))
+        item["instruments"] = merged_ins
     return item
 
 
@@ -119,15 +172,69 @@ def save_strategies(items: List[dict]):
         STRATEGY_DEFS[:] = norm
 
 
-def is_live_ready(strategy_id: str) -> bool:
-    """Return True only when strategy_id is BOTH enabled AND approved for live trading."""
+def get_symbol_preset(strategy: Optional[dict], symbol: Optional[str]) -> Optional[dict]:
+    """Return the per-symbol preset dict (params, timeframe, enabled, live_ready) if configured."""
+    if not strategy or not symbol:
+        return None
+    pbs = strategy.get("params_by_symbol")
+    if not isinstance(pbs, dict) or not pbs:
+        return None
+    if symbol in pbs:
+        return dict(pbs[symbol])
+    equiv = _symbol_equiv_set(symbol)
+    for k, v in pbs.items():
+        if k in equiv or (_symbol_equiv_set(k) & equiv):
+            return dict(v)
+    return None
+
+
+def get_symbol_preset_key(strategy: Optional[dict], symbol: Optional[str]) -> Optional[str]:
+    """Return the exact key in params_by_symbol matching symbol (handling aliases)."""
+    if not strategy or not symbol:
+        return None
+    pbs = strategy.get("params_by_symbol")
+    if not isinstance(pbs, dict) or not pbs:
+        return None
+    if symbol in pbs:
+        return symbol
+    equiv = _symbol_equiv_set(symbol)
+    for k in pbs.keys():
+        if k in equiv or (_symbol_equiv_set(k) & equiv):
+            return k
+    return None
+
+
+def get_symbol_timeframe(strategy: Optional[dict], symbol: Optional[str], fallback: str = "15m") -> str:
+    """Resolve effective timeframe for (strategy, symbol) — per-asset preset wins over strategy default."""
+    preset = get_symbol_preset(strategy, symbol)
+    if preset and preset.get("timeframe"):
+        return str(preset["timeframe"]).strip().lower()
+    if strategy and strategy.get("timeframe"):
+        return str(strategy["timeframe"]).strip().lower()
+    return str(fallback or "15m").strip().lower()
+
+
+def is_live_ready(strategy_id: str, symbol: Optional[str] = None) -> bool:
+    """Return True only when strategy (and the specific symbol preset, if configured) is enabled AND live_ready."""
     s = get_strategy(strategy_id)
     if not s:
         return not ENFORCE_LIVE_READY_GATE
     if not bool(s.get("enabled", True)):
         return False
+    pbs = s.get("params_by_symbol")
+    if symbol and isinstance(pbs, dict) and pbs:
+        preset = get_symbol_preset(s, symbol)
+        if preset is None:
+            return False
+        if not bool(preset.get("enabled", True)):
+            return False
+        if not ENFORCE_LIVE_READY_GATE:
+            return True
+        return bool(preset.get("live_ready", False))
     if not ENFORCE_LIVE_READY_GATE:
         return True
+    if isinstance(pbs, dict) and pbs:
+        return any(bool(p.get("enabled", True)) and bool(p.get("live_ready", False)) for p in pbs.values())
     return bool(s.get("live_ready", False))
 
 
@@ -142,18 +249,29 @@ def get_strategy(strategy_id: str) -> dict:
 def get_strategies_for_symbol(symbol: str, only_active: bool = False) -> List[dict]:
     """Return ALL strategies matching a symbol (or broker alias).
 
-    When only_active=True, filters to strategies that are enabled AND live_ready.
-    Supports running 2+ independent strategies on the same symbol or account.
+    When only_active=True, filters to strategies (and per-symbol presets, if configured)
+    that are BOTH enabled AND live_ready. Supports running 2+ independent strategies on
+    the same symbol or account.
     """
-    sym_u = str(symbol or "").upper()
-    equiv = _SYMBOL_EQUIV.get(sym_u, {symbol, _CRYPTO_ALIASES.get(sym_u, symbol)})
+    equiv = _symbol_equiv_set(symbol)
     matched: List[dict] = []
     for s in _ensure_store():
-        if only_active:
-            if not s.get("enabled", True):
+        if only_active and not s.get("enabled", True):
+            continue
+        pbs = s.get("params_by_symbol")
+        if isinstance(pbs, dict) and pbs:
+            preset = get_symbol_preset(s, symbol)
+            if preset is None:
                 continue
-            if ENFORCE_LIVE_READY_GATE and not s.get("live_ready", False):
-                continue
+            if only_active:
+                if not bool(preset.get("enabled", True)):
+                    continue
+                if ENFORCE_LIVE_READY_GATE and not bool(preset.get("live_ready", False)):
+                    continue
+            matched.append(dict(s))
+            continue
+        if only_active and ENFORCE_LIVE_READY_GATE and not s.get("live_ready", False):
+            continue
         ins = set(s.get("instruments") or [])
         if ins & equiv:
             matched.append(dict(s))
@@ -195,6 +313,66 @@ def update_strategy(strategy_id: str, **fields) -> Optional[dict]:
 def set_strategy_enabled(strategy_id: str, enabled: bool) -> Optional[dict]:
     """Enable or disable a strategy (disabled strategies never execute trades)."""
     return update_strategy(strategy_id, enabled=bool(enabled))
+
+
+def upsert_symbol_preset(strategy_id: str, symbol: str, preset: dict) -> Optional[dict]:
+    """Insert or update a per-symbol preset inside strategy.params_by_symbol."""
+    try:
+        from core.set_parser import normalize_symbol_key
+        canon_sym = normalize_symbol_key(symbol) or str(symbol).strip()
+    except Exception:
+        canon_sym = str(symbol).strip()
+    if not canon_sym:
+        return None
+    with _LOCK:
+        items = _ensure_store()
+        for i, s in enumerate(items):
+            if s.get("id") != strategy_id:
+                continue
+            pbs = dict(s.get("params_by_symbol") or {})
+            existing_key = get_symbol_preset_key(s, canon_sym) or canon_sym
+            merged_raw = {**(pbs.get(existing_key) or {}), **(preset or {})}
+            pbs[existing_key] = _normalize_preset(existing_key, merged_raw, default_tf=str(s.get("timeframe") or "15m"))
+            any_live = any(bool(p.get("live_ready", False)) for p in pbs.values())
+            merged_ins = list(dict.fromkeys([*(s.get("instruments") or []), existing_key]))
+            updated = _normalize_entry({
+                **s,
+                "params_by_symbol": pbs,
+                "instruments": merged_ins,
+                "live_ready": any_live,
+                "status": "live_ready" if any_live else str(s.get("status") or "pending_backtest"),
+            })
+            items[i] = updated
+            save_strategies(items)
+            return dict(updated)
+    return None
+
+
+def delete_symbol_preset(strategy_id: str, symbol: str) -> Optional[dict]:
+    """Remove a per-symbol preset from strategy.params_by_symbol."""
+    with _LOCK:
+        items = _ensure_store()
+        for i, s in enumerate(items):
+            if s.get("id") != strategy_id:
+                continue
+            pbs = dict(s.get("params_by_symbol") or {})
+            key = get_symbol_preset_key(s, symbol)
+            if not key or key not in pbs:
+                return None
+            pbs.pop(key, None)
+            ins = [x for x in (s.get("instruments") or []) if x != key]
+            any_live = any(bool(p.get("live_ready", False)) for p in pbs.values()) if pbs else bool(s.get("live_ready", False))
+            updated = dict(s)
+            if pbs:
+                updated["params_by_symbol"] = pbs
+            else:
+                updated.pop("params_by_symbol", None)
+            updated["instruments"] = ins
+            updated["live_ready"] = any_live
+            items[i] = _normalize_entry(updated)
+            save_strategies(items)
+            return dict(items[i])
+    return None
 
 
 def delete_strategy(strategy_id: str) -> dict:

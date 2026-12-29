@@ -312,6 +312,21 @@ def _load_aux_data_for_strategy(
         except Exception as _ax:
             if st is not None:
                 st.log(f"aux symbol {asym} load failed: {_ax}", "warn")
+    aux_tfs = list(opts.get("aux_timeframes") or getattr(strat, "AUX_TIMEFRAMES", ()) or ())
+    for raw_tf in aux_tfs:
+        atf = str(raw_tf or "").strip().lower()
+        abm = S.BAR_MINUTES_MAP.get(atf)
+        if not abm or abm == int(bar_minutes):
+            continue
+        try:
+            a_tf_bars, _, _, _ = _load_symbol_data(
+                symbol, days, opts, None, abm, d1_mode, contract_override, start_date, end_date, cancel
+            )
+            if a_tf_bars is not None and not a_tf_bars.empty:
+                aux_data[f"__tf__:{atf}"] = a_tf_bars
+        except Exception as _atx:
+            if st is not None:
+                st.log(f"aux timeframe {atf} load failed: {_atx}", "warn")
     if opts.get("econ_events"):
         aux_data["econ_events"] = list(opts["econ_events"])
     elif opts.get("use_econ_events") or opts.get("enforce_econ_blackout") or (getattr(strat, "EXECUTION_RULES", {}) or {}).get("enforce_econ_blackout"):
