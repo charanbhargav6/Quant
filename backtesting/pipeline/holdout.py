@@ -53,8 +53,8 @@ def plan_split(symbol, timeframe, bars: pd.DataFrame, is_pct: float, embargo_bar
         return {"available": False, "reason": "frozen holdout slice has < 20 bars in the loaded data"}
     fr_span_s = max(1.0, (he - hs).total_seconds())
     cov_s = max(0.0, (min(he, t.iloc[-1]) - max(hs, t.iloc[0])).total_seconds())
-    if cov_s < 0.5 * fr_span_s:
-        return {"available": False, "reason": f"loaded window covers only {cov_s / fr_span_s * 100:.0f}% of frozen holdout ({hs.date()}..{he.date()}); load more days"}
+    if cov_s < 0.95 * fr_span_s:
+        return {"available": False, "reason": f"loaded window covers only {cov_s / fr_span_s * 100:.0f}% of frozen holdout ({hs.date()}..{he.date()}); load full holdout range"}
     return {"available": True, "is_end_idx": is_end, "ho_start_idx": ho_start, "ho_end_idx": ho_end,
             "holdout_start": fr["holdout_start"], "holdout_end": fr["holdout_end"], "frozen_now": frozen_now,
             "key": holdout_key(symbol, timeframe, fr["holdout_start"], fr["holdout_end"])}
@@ -99,8 +99,29 @@ def run_holdout(ctx_full, plan: dict, *, job: dict, code_hash: str, symbol: str,
                     "audit": {"isolated": True, "holdout_hash": plan["key"], "eval_index": prior_evals, "max_evals": max_evals,
                               "tainted": True, "peek_recorded": False, "global_peeks": peeks, "required_t": round(req, 3),
                               "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]}}
-        # Too few holdout trades to judge: do NOT spend the single look and do NOT expose performance numbers
-        # (only the trade count). Without this, an INCONCLUSIVE run burned the holdout and still revealed expectancy/t-stat.
+        prior_probes = store.count_holdout_probes(job["lineage_id"], plan["key"])
+        if prior_probes >= 1:
+            # Repeated sub-threshold probing consumes a formal holdout look so it cannot be abused to tune trade count
+            idx = store.record_holdout_eval(
+                job_id=job["id"], lineage_id=job["lineage_id"], strategy_ref=job["strategy_ref"],
+                code_hash=code_hash, holdout_hash=plan["key"], symbol=symbol, timeframe=timeframe,
+                start_ts=str(plan["holdout_start"]), end_ts=str(plan["holdout_end"]),
+                metrics={"trades": n, "inconclusive_probe": True},
+            )
+            peeks = store.count_holdout_peeks_global(symbol, timeframe, plan["key"])
+            tainted = idx > max_evals
+            req = required_t(peeks)
+            return {"status": "FAIL", "checks": [], "reason": f"repeated holdout probing ({n} < {min_tr} trades) consumed holdout allowance",
+                    "metrics": {"trades": n},
+                    "audit": {"isolated": True, "holdout_hash": plan["key"], "eval_index": idx, "max_evals": max_evals,
+                              "tainted": tainted, "peek_recorded": True, "global_peeks": peeks, "required_t": round(req, 3),
+                              "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]}}
+        store.record_holdout_probe(
+            job_id=job["id"], lineage_id=job["lineage_id"], holdout_hash=plan["key"],
+            symbol=symbol, timeframe=timeframe, trades=n,
+        )
+        # First sub-threshold check: do NOT spend the single look and do NOT expose performance numbers
+        # (only the trade count). Repeated probes are blocked above.
         return {"status": "INCONCLUSIVE", "checks": [], "reason": f"only {n} holdout trades (< {min_tr}); holdout NOT consumed",
                 "metrics": {"trades": n},
                 "audit": {"isolated": True, "holdout_hash": plan["key"], "eval_index": None, "tainted": False, "peek_recorded": False,

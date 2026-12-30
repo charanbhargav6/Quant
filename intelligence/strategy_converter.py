@@ -194,7 +194,7 @@ def _build_synthetic_bundle(bars: int, eff_tf: str, aux_syms: tuple, aux_tfs: tu
 
     if finest_bm < primary_bm:
         finest_tf = {v: k for k, v in pipeline_settings.BAR_MINUTES_MAP.items()}.get(finest_bm, "5m")
-        sub_count = min(60000, max(bars, int(bars * (primary_bm / finest_bm))))
+        sub_count = min(150000, max(bars, int(bars * (primary_bm / finest_bm))))
         base_df = _synthetic_ohlcv(bars=sub_count, timeframe=finest_tf, seed=seed)
         b_idx = base_df.set_index("time")
         synth_df = b_idx.resample(freq_pd.get(eff_tf, "1h")).agg(agg).dropna().reset_index()
@@ -337,6 +337,7 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         return out
 
     sig_count = int(np.count_nonzero(sig.direction))
+    cz_df, cz_aux = synth_df, aux_data
     if sig_count == 0:
         # Sparse MTF / kill-zone / level-age strategies may fire 0 times in 300 bars; check longer deterministic samples
         probe_sizes = (3000, 12000) if bar_minutes <= 15 else (1200, 2400)
@@ -354,9 +355,15 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
                         long_df, "EURUSD=X", strat, contract_size=100_000.0,
                         bar_minutes=bar_minutes, aux_data=long_aux,
                     )
-                    clean_long_aux, long_tf_map = strat_mod.split_aux_and_tf_data(long_aux, long_ctx.htf)
+                    long_sym_cut = pd.to_datetime(long_df["time"], utc=True).iloc[-1]
+                    long_close_cut = long_sym_cut + pd.Timedelta(minutes=bar_minutes)
+                    long_htf = strat_mod._filter_htf_by_cutoff(long_ctx.htf, long_close_cut)
+                    clean_long_aux, long_tf_map = strat_mod.split_aux_and_tf_data(
+                        long_aux, long_htf, close_cutoff=long_close_cut, symbol_cutoff=long_sym_cut
+                    )
+                    long_tf_map.setdefault(eff_tf, long_df)
                     long_sig = strat.generate_with_context(
-                        long_df, {"aux": clean_long_aux, "htf": long_ctx.htf, "tf": long_tf_map, "symbol": "EURUSD=X"}
+                        long_df, {"aux": clean_long_aux, "htf": long_htf, "tf": long_tf_map, "symbol": "EURUSD=X"}
                     )
                 else:
                     long_sig = strat.generate(long_df)
@@ -380,18 +387,11 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
             if strat.uses_context():
                 cutoff = pd.to_datetime(long_df["time"], utc=True).iloc[act_j]
                 close_cut = cutoff + pd.Timedelta(minutes=bar_minutes)
-                part_htf = strat_mod._build_htf_ctx(df_slice)
+                part_htf = strat_mod._filter_htf_by_cutoff(strat_mod._build_htf_ctx(df_slice), close_cut)
                 clean_part_aux, part_tf_map = strat_mod.split_aux_and_tf_data(
-                    {
-                        ak: (
-                            av if (isinstance(ak, str) and ak.startswith("__tf__:"))
-                            else av[pd.to_datetime(av["time"], utc=True) <= cutoff].reset_index(drop=True)
-                        )
-                        for ak, av in (long_aux or {}).items()
-                    },
-                    part_htf,
-                    close_cutoff=close_cut,
+                    long_aux, part_htf, close_cutoff=close_cut, symbol_cutoff=cutoff,
                 )
+                part_tf_map.setdefault(eff_tf, df_slice)
                 part_sig = strat.generate_with_context(
                     df_slice, {"aux": clean_part_aux, "htf": part_htf, "tf": part_tf_map, "symbol": "EURUSD=X"}
                 )
@@ -404,10 +404,13 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
                 )
                 return out
         sig_count = long_count
+        cz_tail = min(len(long_df), max(2500, act_j + 120))
+        cz_df = long_df.iloc[:cz_tail].reset_index(drop=True)
+        cz_aux = long_aux
 
     try:
         cz = strat_mod.causality_check(
-            strat, synth_df, n_samples=4, bar_minutes=bar_minutes, aux_data=aux_data
+            strat, cz_df, n_samples=4, bar_minutes=bar_minutes, aux_data=cz_aux
         )
     except Exception as exc:
         out["error"] = f"Causality check failed to execute: {type(exc).__name__}: {exc}"

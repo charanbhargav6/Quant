@@ -56,20 +56,22 @@ _TF_PATTERNS: List[Tuple[str, str]] = [
     (r"(?:^|[_\-\s\.])(1h|h1|60m|1hr|60min)(?:$|[_\-\s\.])", "1h"),
     (r"(?:^|[_\-\s\.])(4h|h4|240m|4hr)(?:$|[_\-\s\.])", "4h"),
     (r"(?:^|[_\-\s\.])(1d|d1|daily)(?:$|[_\-\s\.])", "1d"),
+    (r"(?:^|[_\-\s\.])(1w|w1|weekly)(?:$|[_\-\s\.])", "1w"),
 ]
 
 _TF_VALUE_MAP: Dict[str, str] = {
-    "1": "1m", "m1": "1m", "1m": "1m", "period_m1": "1m",
-    "5": "5m", "m5": "5m", "5m": "5m", "period_m5": "5m",
-    "15": "15m", "m15": "15m", "15m": "15m", "period_m15": "15m",
-    "30": "30m", "m30": "30m", "30m": "30m", "period_m30": "30m",
-    "60": "1h", "h1": "1h", "1h": "1h", "period_h1": "1h", "16385": "1h",
-    "240": "4h", "h4": "4h", "4h": "4h", "period_h4": "4h", "16388": "4h",
-    "1440": "1d", "d1": "1d", "1d": "1d", "period_d1": "1d", "16408": "1d",
+    "1": "1m", "m1": "1m", "1m": "1m", "1min": "1m", "period_m1": "1m",
+    "5": "5m", "m5": "5m", "5m": "5m", "5min": "5m", "period_m5": "5m",
+    "15": "15m", "m15": "15m", "15m": "15m", "15min": "15m", "period_m15": "15m",
+    "30": "30m", "m30": "30m", "30m": "30m", "30min": "30m", "period_m30": "30m",
+    "60": "1h", "h1": "1h", "1h": "1h", "60m": "1h", "60min": "1h", "1hr": "1h", "period_h1": "1h", "16385": "1h",
+    "240": "4h", "h4": "4h", "4h": "4h", "240m": "4h", "4hr": "4h", "period_h4": "4h", "16388": "4h",
+    "1440": "1d", "d1": "1d", "1d": "1d", "1440m": "1d", "daily": "1d", "period_d1": "1d", "16408": "1d",
+    "10080": "1w", "w1": "1w", "1w": "1w", "weekly": "1w", "period_w1": "1w", "32769": "1w",
 }
 
 _TF_MINUTES_ORDER: Dict[str, int] = {
-    "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440,
+    "1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "4h": 240, "1d": 1440, "1w": 10080,
 }
 
 LOGIC_EXTS = {".py", ".pine", ".mq5", ".mqh", ".txt", ".md"}
@@ -78,11 +80,11 @@ PRIMARY_STRATEGY_EXTS = {".mq5", ".pine"}
 
 
 def normalize_timeframe_label(tf: Optional[str], fallback: str = "") -> str:
-    """Normalize timeframe strings like 'M15', 'PERIOD_H1', '60m', '1h' -> '15m', '1h'."""
+    """Normalize timeframe strings like 'M15', 'PERIOD_H1', '60m', '1h', 'W1' -> '15m', '1h', '1w'."""
     raw = str(tf or "").strip().lower()
     if not raw:
         return fallback
-    return _TF_VALUE_MAP.get(raw, raw if raw in {"1m", "5m", "15m", "30m", "1h", "4h", "1d"} else fallback)
+    return _TF_VALUE_MAP.get(raw, raw if raw in {"1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"} else fallback)
 
 
 def normalize_symbol_key(sym: Optional[str]) -> str:

@@ -366,7 +366,7 @@ def run_wfo(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=lambda: 
     wn = sum(n for _, n in is_w); is_exp = sum(e * n for e, n in is_w) / wn if wn else 0.0
     wfe = (O["expectancy_r"] / is_exp) if is_exp > 0 else 0.0
     evald = [r for r in rows if r["oos_trades"] > 0]
-    pos = (sum(1 for r in evald if r["oos_exp"] > 0) / len(evald)) if evald else 0.0
+    pos = (sum(1 for r in rows if r["oos_trades"] > 0 and r["oos_exp"] > 0) / len(rows)) if rows else 0.0
     checks = [
         check("OOS expectancy (R, net of costs)", O["expectancy_r"], ">", 0.0),
         check("OOS profit factor", O["profit_factor"], ">", 1.0),
@@ -413,6 +413,14 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
     br = ctx.run(base); e0, n0 = _exp(br, 1); regs = len(ctx.regime_names)
     if n0 < S.MIN_TRADES:
         return {"status": "INCONCLUSIVE", "checks": [], "params": [], "reason": f"baseline has only {n0} trades"}
+    base_sig = ctx.signals(base)
+    has_custom_rd = (base_sig.risk_dist is not None and np.any(np.isfinite(base_sig.risk_dist)))
+    has_custom_exit = (
+        (base_sig.tp_dist is not None and np.any(np.isfinite(base_sig.tp_dist) & (base_sig.tp_dist > 0)))
+        or (base_sig.exit_stop_px is not None and np.any(np.isfinite(base_sig.exit_stop_px)))
+        or (base_sig.exit_signal is not None and np.any(base_sig.exit_signal != 0))
+        or (base_sig.trail_atr_mult is not None and np.any(np.isfinite(base_sig.trail_atr_mult) & (base_sig.trail_atr_mult > 0)))
+    )
     def by_regime(trades):
         out = {}
         for r in range(regs):
@@ -423,17 +431,31 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
     rows = []; steps = tuple(G.get("STEPS", (-2, -1, 1, 2)))
     for si, sp in enumerate(specs):
         cancel(); progress(si / (len(specs) + 1), f"nudging {sp.name}")
-        vals = {}; shown = []
+        vals = {}; shown = []; changed_any = False
         for k in steps:
             v = sp.at(base[sp.name], k)
             if v == base[sp.name]: vals[k] = None; continue
             res = ctx.run({**base, sp.name: v}); ex, nn = _exp(res); vals[k] = 0.0 if ex is None else ex
+            if ex is None or nn != n0 or abs(ex - e0) > 1e-9:
+                changed_any = True
             shown.append({"step": k, "value": v, "expectancy_r": None if ex is None else round(ex, 4), "trades": nn})
             if abs(k) == 1:
                 for r_, (er, nr) in by_regime(res["trades"]).items():
                     if er is not None and nr >= 5: nb_reg[r_].append(er)
-        cls = classify(e0, vals.get(-2), vals.get(-1), vals.get(1), vals.get(2))
-        rows.append({"param": sp.name, "internal": sp in internal, "base": base[sp.name], "class": cls, "neighbours": shown})
+        is_internal = sp in internal
+        bypassed_uni = (
+            (not is_internal)
+            and (not changed_any)
+            and bool(shown)
+            and (
+                (not internal)
+                or (sp.name == "sl_mult" and has_custom_rd)
+                or (sp.name == "tp_scale" and has_custom_exit)
+            )
+        )
+        cls = "UNTESTED" if bypassed_uni else classify(e0, vals.get(-2), vals.get(-1), vals.get(1), vals.get(2))
+        rows.append({"param": sp.name, "internal": is_internal, "base": base[sp.name], "class": cls, "neighbours": shown,
+                     **({"note": "universal parameter bypassed by strategy custom risk_dist/exits"} if bypassed_uni else {})})
     # joint nudge
     rng = np.random.default_rng(G["SEED"]); joint = []; joint_dead = 0
     for di in range(G["JOINT_DRAWS"]):
@@ -455,8 +477,9 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
         regime_rows.append({"regime": ctx.regime_names[r], "trades": nr, "expectancy_r": None if er is None else round(er, 4),
                             "neighbour_median_r": None if nm is None else round(nm, 4), "evaluated": bool(ev), "survives": bool(sv)})
     cls_n = {c: sum(1 for r in rows if r["class"] == c) for c in ("PLATEAU", "DECAYING", "CLIFF", "SPIKE", "NO_EDGE", "UNTESTED")}
-    testable = max(1, len(rows) - cls_n["UNTESTED"])
-    plateau_frac = cls_n["PLATEAU"] / testable
+    active_testable = len(rows) - cls_n["UNTESTED"]
+    testable = max(1, active_testable)
+    plateau_frac = (cls_n["PLATEAU"] / testable) if active_testable > 0 else 0.0
     checks = [
         check("baseline expectancy (R)", e0, ">", 0.0),
         check("SPIKE parameters (isolated optimum)", cls_n["SPIKE"], "==", 0, "a spike dies: neighbours collapse"),
@@ -466,11 +489,16 @@ def run_sensitivity(ctx: BacktestContext, progress=lambda *a, **k: None, cancel=
         check("regimes where plateau survives (share)", (surv / evaluable) if evaluable else 0.0, ">=", G["REGIME_PASS_FRAC"]),
         check(f"worst-regime expectancy ≥ {G['REGIME_BLOWUP']}R (no blow-up)", 0.0 if not blow else -1.0, ">=", 0.0),
     ]
-    inc = evaluable < 2
-    coverage = "full" if internal else "universal_only"
+    no_active_params = (active_testable == 0)
+    inc = (evaluable < 2) or no_active_params
+    coverage = "none_inert" if no_active_params else ("full" if internal else "universal_only")
+    reason = (
+        "no active tunable parameters altered trades (custom exits/stops bypass universal parameters)"
+        if no_active_params else ("fewer than 2 regimes had enough trades" if evaluable < 2 else None)
+    )
     progress(1.0, "done")
     return {"status": _status(checks, inc), "checks": checks, "params": rows, "regimes": regime_rows,
-            "reason": "fewer than 2 regimes had enough trades" if inc else None,
+            "reason": reason,
             "metrics": {"baseline_expectancy_r": round(e0, 4), "class_counts": cls_n, "joint_positive_share": round(jpos, 3), "joint_inactive_draws": joint_dead,
                         "joint_median_retention": round(jmed, 3), "coverage": coverage, "internal_params": len(internal),
                         "universal_params": len(uni),
@@ -684,7 +712,7 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
     base_rets = [float(t["r"]) for t in base_trades]
     best_rec = {}
     for r in lineage_trials:
-        k = (r.get("code_hash") or "", r.get("params_hash") or "")
+        k = (r.get("code_hash") or "", r.get("params_hash") or "", r.get("symbol") or "", r.get("timeframe") or "")
         if k not in best_rec or (r.get("trades") or 0) > (best_rec[k].get("trades") or 0):
             best_rec[k] = r
     reg_sharpes = []
@@ -736,14 +764,95 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
     purge = int(min(purge, max(1, ctx.n // 16)))    # MTM returns are serially correlated across the holding period
     pbo = compute_pbo_cscv(mat, purge_bars=purge)
     checks = []
+    mt_status = "INFO"
     if S.ENABLE_DSR_PBO_GATES:
-        checks.append(check("Deflated Sharpe Ratio (DSR)", dsr["dsr"], ">=", S.DSR_MIN))
+        dsr_chk = check("Deflated Sharpe Ratio (DSR)", dsr["dsr"], ">=", S.DSR_MIN)
+        checks.append(dsr_chk)
         if pbo.get("pbo") is not None:
             checks.append(check("Probability of Backtest Overfitting (PBO)", pbo["pbo"], "<=", S.PBO_MAX))
+            mt_status = _status(checks)
+        else:
+            checks.append({
+                "name": "Probability of Backtest Overfitting (PBO)",
+                "value": None, "op": "<=", "threshold": S.PBO_MAX,
+                "ok": False, "note": pbo.get("reason") or "PBO unavailable",
+            })
+            mt_status = "FAIL" if not dsr_chk["ok"] else "INCONCLUSIVE"
     dsr.update(registry_trials=len(best_rec), candidate_trials=len(cand_keys - set(best_rec)),
                sharpe_obs=len(reg_sharpes), var_source="registry" if var_sr else "default 1/(T-1)")
     pbo["purge_bars"] = purge
-    return {"dsr": dsr, "pbo": pbo, "checks": checks, "status": _status(checks) if checks else "INFO"}
+    return {"dsr": dsr, "pbo": pbo, "checks": checks, "status": mt_status}
+
+
+def _synthesize_aux_tf_for_price_path(
+    ctx: BacktestContext, sdf: pd.DataFrame, idx: np.ndarray, ts: pd.Series, tf_items: dict, sub_groups: dict
+) -> dict:
+    """Build causal synthetic __tf__:<tf> DataFrames aligned with block-resampled `sdf`."""
+    from .strategies import _norm_tf
+    s_aux = {}
+    if getattr(ctx, "aux_data", None) and "econ_events" in ctx.aux_data:
+        s_aux["econ_events"] = ctx.aux_data["econ_events"]
+    primary_bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES)
+    s_open = sdf["open"].to_numpy(float)
+    s_close = sdf["close"].to_numpy(float)
+    s_hi = sdf["high"].to_numpy(float)
+    s_lo = sdf["low"].to_numpy(float)
+    s_vol = sdf["volume"].to_numpy(float)
+    s_sp = sdf["spread"].to_numpy(float)
+    ts_ns = pd.to_datetime(ts, utc=True).dt.as_unit("ns").astype("int64").to_numpy()
+    p_step_ns = primary_bm * 60 * 10**9
+
+    for key, (atf, abm) in tf_items.items():
+        if abm > primary_bm:
+            try:
+                from .data_store import _resample_ohlcv
+                s_aux[key] = _resample_ohlcv(sdf, abm, d1_mode=ctx.d1_mode)
+            except Exception:
+                x = sdf.set_index("time")
+                freq_map = {1: "1min", 5: "5min", 15: "15min", 30: "30min", 60: "1h", 240: "4h", 1440: "1D", 10080: "1W"}
+                per = freq_map.get(abm, f"{abm}min")
+                agg = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum", "spread": "mean"}
+                s_aux[key] = x.resample(per).agg(agg).dropna().reset_index()
+        elif abm < primary_bm and key in sub_groups:
+            grp_times, grp_ohlc, orig_p_o, orig_p_c = sub_groups[key]
+            sub_chunks_t, sub_chunks_o, sub_chunks_h, sub_chunks_l, sub_chunks_c, sub_chunks_v, sub_chunks_s = [], [], [], [], [], [], []
+            for i, k_src in enumerate(idx):
+                orig_b = int(k_src) + 1
+                rel_offsets = grp_times.get(orig_b)
+                if rel_offsets is None or len(rel_offsets) == 0:
+                    # Synthesize uniform sub-bars covering primary bar i
+                    n_sub = max(1, primary_bm // abm)
+                    sub_step_ns = abm * 60 * 10**9
+                    sub_chunks_t.append(ts_ns[i] + np.arange(n_sub, dtype="int64") * sub_step_ns)
+                    vals = np.linspace(s_open[i], s_close[i], n_sub + 1)
+                    sub_chunks_o.append(vals[:-1]); sub_chunks_c.append(vals[1:])
+                    sub_chunks_h.append(np.maximum(vals[:-1], vals[1:]) + max(0.0, (s_hi[i] - max(s_open[i], s_close[i])) * 0.5))
+                    sub_chunks_l.append(np.minimum(vals[:-1], vals[1:]) - max(0.0, (min(s_open[i], s_close[i]) - s_lo[i]) * 0.5))
+                    sub_chunks_v.append(np.full(n_sub, s_vol[i] / n_sub))
+                    sub_chunks_s.append(np.full(n_sub, s_sp[i]))
+                else:
+                    arr = grp_ohlc[orig_b]
+                    po0 = max(1e-12, orig_p_o[orig_b])
+                    scale = s_open[i] / po0
+                    sub_chunks_t.append(ts_ns[i] + rel_offsets)
+                    sub_chunks_o.append(arr[:, 0] * scale)
+                    sub_chunks_h.append(arr[:, 1] * scale)
+                    sub_chunks_l.append(arr[:, 2] * scale)
+                    sub_chunks_c.append(arr[:, 3] * scale)
+                    sub_chunks_v.append(arr[:, 4])
+                    sub_chunks_s.append(arr[:, 5])
+            if sub_chunks_t:
+                all_t = pd.to_datetime(np.concatenate(sub_chunks_t), unit="ns", utc=True)
+                s_aux[key] = pd.DataFrame({
+                    "time": all_t,
+                    "open": np.concatenate(sub_chunks_o),
+                    "high": np.concatenate(sub_chunks_h),
+                    "low": np.concatenate(sub_chunks_l),
+                    "close": np.concatenate(sub_chunks_c),
+                    "volume": np.concatenate(sub_chunks_v),
+                    "spread": np.concatenate(sub_chunks_s),
+                })
+    return s_aux
 
 
 def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int = 20, seed: int = 101,
@@ -752,7 +861,12 @@ def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int =
     Re-run strategy on block-resampled synthetic bar returns preserving volatility clustering & spreads
     while destroying long-range serial structure ('no-edge synthetic world' benchmark).
     """
-    non_cal_aux = {k: v for k, v in (getattr(ctx, "aux_data", None) or {}).items() if k != "econ_events"}
+    from .strategies import _norm_tf
+    aux_raw = getattr(ctx, "aux_data", None) or {}
+    non_cal_aux = {
+        k: v for k, v in aux_raw.items()
+        if k != "econ_events" and not (isinstance(k, str) and k.startswith("__tf__:"))
+    }
     if ctx.n < 80 or non_cal_aux:
         reason = "cross-asset aux_data strategy" if non_cal_aux else f"insufficient bars ({ctx.n})"
         return {"skipped": True, "reason": reason, "n_paths": 0}
@@ -769,6 +883,40 @@ def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int =
     s0 = float(df["close"].iloc[0])
     ts = df["time"].iloc[:L].reset_index(drop=True)
     rng = np.random.default_rng(seed)
+
+    # Pre-index finer __tf__:* sub-bars per primary bar when present
+    primary_bm = int(getattr(ctx, "bar_minutes", S.BAR_MINUTES) or S.BAR_MINUTES)
+    tf_items = {}
+    sub_groups = {}
+    p_step_ns = primary_bm * 60 * 10**9
+    for k, v in aux_raw.items():
+        if isinstance(k, str) and k.startswith("__tf__:") and isinstance(v, pd.DataFrame) and not v.empty:
+            atf = _norm_tf(k.split(":", 1)[1], k.split(":", 1)[1].strip().lower())
+            abm = S.BAR_MINUTES_MAP.get(atf)
+            if not abm or abm == primary_bm:
+                continue
+            tf_items[k] = (atf, int(abm))
+            if int(abm) < primary_bm and "time" in v.columns:
+                sub_t_ns = pd.to_datetime(v["time"], utc=True).dt.as_unit("ns").astype("int64").to_numpy()
+                p_idx = np.searchsorted(ctx.t, sub_t_ns, side="right") - 1
+                valid = (p_idx >= 0) & (p_idx < ctx.n) & ((sub_t_ns - ctx.t[np.clip(p_idx, 0, ctx.n - 1)]) < p_step_ns)
+                sv_o = v["open"].to_numpy(float)
+                sv_h = v["high"].to_numpy(float)
+                sv_l = v["low"].to_numpy(float)
+                sv_c = v["close"].to_numpy(float)
+                sv_v = v["volume"].to_numpy(float) if "volume" in v.columns else np.zeros(len(v))
+                sv_s = v["spread"].to_numpy(float) if "spread" in v.columns else np.zeros(len(v))
+                grp_t, grp_ohlc = {}, {}
+                for pos_i in np.flatnonzero(valid):
+                    b_idx = int(p_idx[pos_i])
+                    grp_t.setdefault(b_idx, []).append(int(sub_t_ns[pos_i] - ctx.t[b_idx]))
+                    grp_ohlc.setdefault(b_idx, []).append([sv_o[pos_i], sv_h[pos_i], sv_l[pos_i], sv_c[pos_i], sv_v[pos_i], sv_s[pos_i]])
+                sub_groups[k] = (
+                    {b: np.asarray(arr, dtype="int64") for b, arr in grp_t.items()},
+                    {b: np.asarray(arr, dtype=float) for b, arr in grp_ohlc.items()},
+                    ctx.O,
+                    ctx.C,
+                )
 
     base_res = baseline_res or ctx.run()
     base_m = summarize(base_res["trades"], curve_points=2)
@@ -791,12 +939,14 @@ def run_price_path_mc(ctx: BacktestContext, n_paths: int = 25, block_bars: int =
             "time": ts, "open": o_, "high": h_, "low": l_, "close": close,
             "volume": vol[idx], "spread": sp[idx],
         })
+        s_aux = _synthesize_aux_tf_for_price_path(ctx, sdf, idx, ts, tf_items, sub_groups) if (tf_items or "econ_events" in aux_raw) else None
         eff_comm = float(ctx.base_cfg.commission_px * ctx.contract_size) if (ctx.contract_size and ctx.base_cfg.commission_px) else 0.0
         sctx = BacktestContext(
             sdf, ctx.symbol, ctx.strategy, contract_size=ctx.contract_size,
             deposit=ctx.deposit, leverage=ctx.leverage,
             commission_per_lot=eff_comm, slippage_frac=ctx.base_cfg.slippage_frac,
             bar_minutes=ctx.bar_minutes, d1_mode=ctx.d1_mode,
+            aux_data=s_aux or None,
         )
         sctx.base_cfg = ctx.base_cfg
         sm = summarize(sctx.run()["trades"], curve_points=2)

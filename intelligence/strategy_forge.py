@@ -692,6 +692,23 @@ def _evaluate_and_nudge_on_is(
             csz = 1.0
 
     # 1. Load declared AUX_SYMBOLS & AUX_TIMEFRAMES strictly up to IS cutoff (no holdout leakage)
+    def _load_parquet_fallback(sym_name: str, target_bm: int):
+        pair = re.sub(r"[^A-Z0-9]", "", str(sym_name or "").replace("=X", "").upper())
+        data_root = Path(__file__).resolve().parent.parent / "data"
+        suf_map = {60: (f"{pair}_H1.parquet",), 15: (f"{pair}_M15.parquet",)}
+        for suffix in suf_map.get(int(target_bm), (f"{pair}_H1.parquet", f"{pair}_M15.parquet")):
+            p = data_root / suffix
+            if p.exists():
+                try:
+                    pdf = pd.read_parquet(p)
+                    if len(pdf) >= 20:
+                        if "time" not in pdf.columns:
+                            pdf = pdf.reset_index().rename(columns={"index": "time", "Date": "time", "Datetime": "time"})
+                        return pdf
+                except Exception:
+                    pass
+        return None
+
     aux_data = {}
     is_end_ts = pd.to_datetime(is_df["time"], utc=True).iloc[-1] if ("time" in is_df.columns and len(is_df)) else None
     primary_close_cut = (is_end_ts + pd.Timedelta(minutes=bar_min)) if is_end_ts is not None else None
@@ -700,6 +717,8 @@ def _evaluate_and_nudge_on_is(
             continue
         try:
             abars, _, _ = _ds.load_bars(asym, days=165, bar_minutes=bar_min)
+            if abars is None or abars.empty:
+                abars = _load_parquet_fallback(asym, bar_min)
             if abars is not None and not abars.empty:
                 if is_end_ts is not None and "time" in abars.columns:
                     abars = abars[pd.to_datetime(abars["time"], utc=True) <= is_end_ts].reset_index(drop=True)
@@ -707,12 +726,16 @@ def _evaluate_and_nudge_on_is(
         except Exception:
             pass
     for raw_tf in (getattr(strat, "AUX_TIMEFRAMES", ()) or ()):
-        atf = str(raw_tf or "").strip().lower()
+        atf = strat_mod._norm_tf(raw_tf, str(raw_tf or "").strip().lower())
         abm = S.BAR_MINUTES_MAP.get(atf)
         if not abm or abm == bar_min:
             continue
         try:
             atf_bars, _, _ = _ds.load_bars(symbol, days=165, bar_minutes=abm)
+            if (atf_bars is None or atf_bars.empty) and abm > bar_min:
+                atf_bars = _ds._resample_ohlcv(is_df, abm, d1_mode=S.D1_ROLLOVER_MODE)
+            elif atf_bars is None or atf_bars.empty:
+                atf_bars = _load_parquet_fallback(symbol, abm)
             if atf_bars is not None and not atf_bars.empty:
                 if primary_close_cut is not None and "time" in atf_bars.columns:
                     t_sub = pd.to_datetime(atf_bars["time"], utc=True)

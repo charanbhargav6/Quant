@@ -402,6 +402,13 @@ def _handle(req):
     params = req.get("params") or {}
     meta = req.get("meta") or {}
     inst = cls(params=params, **meta) if meta else cls(params=params)
+    if isinstance(meta, dict):
+        if meta.get("timeframe"):
+            inst.TIMEFRAME = meta["timeframe"]
+        if meta.get("instruments"):
+            inst.INSTRUMENTS = tuple(meta["instruments"])
+        if meta.get("aux_timeframes"):
+            inst.AUX_TIMEFRAMES = tuple(meta["aux_timeframes"])
 
     if mode == "meta":
         return {
@@ -683,7 +690,10 @@ def run_strategy_in_sandbox(
                 import pandas as _pd
                 t0 = str(df["time"].iloc[0]) if ("time" in df.columns and len(df)) else ""
                 t1 = str(df["time"].iloc[-1]) if ("time" in df.columns and len(df)) else ""
-                h_cols = [c for c in ("open", "high", "low", "close") if c in df.columns]
+                h_cols = [
+                    c for c in ("open", "high", "low", "close", "volume", "tick_count", "spread", "spread_max", "slippage")
+                    if c in df.columns
+                ]
                 h_val = int(_pd.util.hash_pandas_object(df[h_cols], index=False).sum()) if h_cols else 0
                 df_id = f"{len(df)}:{t0}:{t1}:{h_val}"
             except Exception:
@@ -754,18 +764,18 @@ def ai_review_strategy_code(source: str, class_name: str = "") -> dict:
         prompt = f"Strategy class: {class_name or 'Unknown'}\n\n```python\n{source[:12000]}\n```"
         raw = agent._call_llm(prompt, sys_prompt, max_tokens=700)
         if not raw:
-            return {"reviewed": False, "safe": True, "summary": "AI Council offline — passed Layer 1 AST gate.", "concerns": []}
+            return {"reviewed": False, "safe": False, "summary": "AI Council offline — failed closed on safety review.", "concerns": ["AI Council unavailable"]}
         import json as _json, re as _re
         m = _re.search(r"\{.*\}", raw, _re.S)
         if m:
             parsed = _json.loads(m.group(0))
             return {
                 "reviewed": True,
-                "safe": bool(parsed.get("safe", True)),
+                "safe": bool(parsed.get("safe", False)),
                 "lookahead_risk": bool(parsed.get("lookahead_risk", False)),
                 "summary": str(parsed.get("summary") or raw[:240]),
                 "concerns": list(parsed.get("concerns") or []),
             }
-        return {"reviewed": True, "safe": True, "summary": raw[:240], "concerns": []}
+        return {"reviewed": True, "safe": False, "summary": raw[:240], "concerns": ["AI review returned non-JSON response"]}
     except Exception as exc:
-        return {"reviewed": False, "safe": True, "summary": f"AI review skipped ({exc}) — AST gate passed.", "concerns": []}
+        return {"reviewed": False, "safe": False, "summary": f"AI review error ({exc}) — failed closed.", "concerns": [str(exc)]}

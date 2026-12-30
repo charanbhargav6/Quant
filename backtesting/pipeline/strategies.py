@@ -115,7 +115,11 @@ class Strategy:
         self.params.update(params or {})
         self.meta = meta
     def with_params(self, **kw):
-        return type(self)(params={**self.params, **kw}, **self.meta)
+        inst = type(self)(params={**self.params, **kw}, **self.meta)
+        for attr in ("TIMEFRAME", "AUX_TIMEFRAMES", "INSTRUMENTS", "AUX_SYMBOLS", "MARKET"):
+            if attr in self.__dict__:
+                setattr(inst, attr, getattr(self, attr))
+        return inst
     def spec(self, name):
         return next(p for p in self.PARAMS if p.name == name)
     def generate(self, df) -> Signals:
@@ -132,6 +136,19 @@ def register_strategy(cls):
     return cls
 
 def _arr(s): return np.asarray(s, dtype="float64")
+
+
+def _norm_tf(tf, fallback: str = "") -> str:
+    raw = str(tf or "").strip()
+    if not raw:
+        return fallback
+    try:
+        from core.set_parser import normalize_timeframe_label
+        return normalize_timeframe_label(raw, fallback)
+    except Exception:
+        low = raw.lower()
+        aliases = {"m1": "1m", "m5": "5m", "m15": "15m", "m30": "30m", "h1": "1h", "h4": "4h", "d1": "1d", "w1": "1w"}
+        return aliases.get(low, low if low in S.BAR_MINUTES_MAP else fallback)
 
 def wilder_atr(high, low, close, period: int = 14) -> np.ndarray:
     """Compute Wilder-smoothed ATR (alpha=1/period) causally from OHLC arrays."""
@@ -301,11 +318,15 @@ def build_sandboxed_strategy_from_source(
         "key": meta_info.get("key") or fallback_key,
         "label": meta_info.get("label") or cls_name,
         "PARAMS": param_specs,
-        "TIMEFRAME": meta_info.get("timeframe"),
+        "TIMEFRAME": _norm_tf(meta_info.get("timeframe"), "") or meta_info.get("timeframe"),
         "MARKET": meta_info.get("market"),
         "INSTRUMENTS": tuple(meta_info.get("instruments") or ()),
         "AUX_SYMBOLS": tuple(meta_info.get("aux_symbols") or ()),
-        "AUX_TIMEFRAMES": tuple(meta_info.get("aux_timeframes") or ()),
+        "AUX_TIMEFRAMES": tuple(
+            _norm_tf(t, str(t or "").strip().lower())
+            for t in (meta_info.get("aux_timeframes") or ())
+            if str(t or "").strip()
+        ),
         "GATE_POLICY": str(meta_info.get("gate_policy") or "legacy"),
         "ALLOW_REVERSAL": bool(meta_info.get("allow_reversal", False)),
         "EOD_FLATTEN": bool(meta_info.get("eod_flatten", False)),
@@ -345,7 +366,8 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
         # Resolve per-symbol preset params & timeframe when sdef uses params_by_symbol
         preset_tf = None
         base_params = (sdef or {}).get("params")
-        if sdef and isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"]:
+        has_pbs = bool(sdef and isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"])
+        if has_pbs:
             try:
                 from core.strategy_registry import get_symbol_preset
                 _preset = get_symbol_preset(sdef, sym)
@@ -363,10 +385,22 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
         disp_name = (sdef or {}).get("name") or meta_info.get("label") or cls_name
         lineage = (sdef or {}).get("lineage_id") or (sdef or {}).get("parent_id") or cid
         eff_info = {"name": disp_name, "symbol": sym, "kind": "custom", "lineage_id": lineage}
-        if preset_tf:
-            eff_info["timeframe"] = str(preset_tf).strip().lower()
+        eff_tf_raw = preset_tf or ((sdef or {}).get("timeframe") if (sdef and not has_pbs) else None)
+        eff_tf = _norm_tf(eff_tf_raw, "")
+        if eff_tf:
+            eff_info["timeframe"] = eff_tf
             try:
-                strat_inst.TIMEFRAME = eff_info["timeframe"]
+                strat_inst.TIMEFRAME = eff_tf
+                if isinstance(getattr(strat_inst, "meta", None), dict):
+                    strat_inst.meta["timeframe"] = eff_tf
+            except Exception:
+                pass
+        if sdef and sdef.get("instruments"):
+            try:
+                inst_tup = tuple(sdef["instruments"])
+                strat_inst.INSTRUMENTS = inst_tup
+                if isinstance(getattr(strat_inst, "meta", None), dict):
+                    strat_inst.meta["instruments"] = inst_tup
             except Exception:
                 pass
         return strat_inst, eff_info
@@ -396,29 +430,75 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
         if ad.startswith("custom:"):
             eff_params = params
             preset_tf = None
-            if eff_params is None and isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"]:
+            has_pbs = bool(isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"])
+            if has_pbs:
                 try:
                     from core.strategy_registry import get_symbol_preset
                     _preset = get_symbol_preset(sdef, sym)
                     if _preset:
                         preset_tf = _preset.get("timeframe") or None
-                        eff_params = {**(sdef.get("params") or {}), **(_preset.get("params") or {})}
+                        if eff_params is None:
+                            eff_params = {**(sdef.get("params") or {}), **(_preset.get("params") or {})}
                 except Exception:
-                    eff_params = sdef.get("params")
+                    if eff_params is None:
+                        eff_params = sdef.get("params")
             elif eff_params is None:
                 eff_params = sdef.get("params")
             strat, info = resolve(ad, sym, params=eff_params)
             info["name"] = sdef.get("name", info["name"])
             info["lineage_id"] = sdef.get("lineage_id") or sdef.get("parent_id") or cid
-            if preset_tf:
-                info["timeframe"] = str(preset_tf).strip().lower()
+            eff_tf_raw = preset_tf or (sdef.get("timeframe") if not has_pbs else None)
+            eff_tf = _norm_tf(eff_tf_raw, "")
+            if eff_tf:
+                info["timeframe"] = eff_tf
                 try:
-                    strat.TIMEFRAME = info["timeframe"]
+                    strat.TIMEFRAME = eff_tf
+                    if isinstance(getattr(strat, "meta", None), dict):
+                        strat.meta["timeframe"] = eff_tf
+                except Exception:
+                    pass
+            if sdef.get("instruments"):
+                try:
+                    strat.INSTRUMENTS = tuple(sdef["instruments"])
+                    if isinstance(getattr(strat, "meta", None), dict):
+                        strat.meta["instruments"] = tuple(sdef["instruments"])
                 except Exception:
                     pass
             return strat, info
         if ad in CANDIDATE_ADAPTERS:
-            return build(ad, sdef.get("params")), {
+            eff_params = params
+            preset_tf = None
+            has_pbs = bool(isinstance(sdef.get("params_by_symbol"), dict) and sdef["params_by_symbol"])
+            if has_pbs:
+                try:
+                    from core.strategy_registry import get_symbol_preset
+                    _preset = get_symbol_preset(sdef, sym)
+                    if _preset:
+                        preset_tf = _preset.get("timeframe") or None
+                        if eff_params is None:
+                            eff_params = {**(sdef.get("params") or {}), **(_preset.get("params") or {})}
+                except Exception:
+                    if eff_params is None:
+                        eff_params = sdef.get("params")
+            elif eff_params is None:
+                eff_params = sdef.get("params")
+            strat = build(ad, eff_params)
+            if isinstance(getattr(strat, "meta", None), dict):
+                strat.meta.setdefault("symbol", sym)
+            eff_tf = _norm_tf(preset_tf or sdef.get("timeframe") or getattr(strat, "TIMEFRAME", None) or "", "")
+            if eff_tf:
+                try:
+                    strat.TIMEFRAME = eff_tf
+                    if isinstance(getattr(strat, "meta", None), dict):
+                        strat.meta["timeframe"] = eff_tf
+                except Exception:
+                    pass
+            if sdef.get("instruments"):
+                try:
+                    strat.INSTRUMENTS = tuple(sdef["instruments"])
+                except Exception:
+                    pass
+            info_out = {
                 "name": sdef.get("name", cid),
                 "symbol": sym,
                 "kind": "registry" if sdef.get("live_ready") else "candidate",
@@ -426,6 +506,9 @@ def resolve(ref: str, symbol: str = None, params: dict = None):
                 "live_ready_flag": sdef.get("live_ready"),
                 "candidate": sdef,
             }
+            if eff_tf:
+                info_out["timeframe"] = eff_tf
+            return strat, info_out
         raise StrategyNotBacktestable(
             f"strategy '{sdef.get('name', cid)}' has status '{sdef.get('status')}' and no executable adapter. "
             f"Attach adapter (one of {sorted(CANDIDATE_ADAPTERS)}) or upload Python code before backtesting."
@@ -439,7 +522,7 @@ def list_backtestable():
         sid = str(c.get("id") or "")
         ad = str(c.get("adapter") or "")
         sym = default_symbol(c)
-        tf = str(c.get("timeframe") or "").strip().lower() or None
+        tf = _norm_tf(c.get("timeframe"), "") or None
         if ad.startswith("custom:"):
             import pathlib as _pl
             cid = ad.split(":", 1)[1]
@@ -447,7 +530,7 @@ def list_backtestable():
             if ok and not tf:
                 try:
                     st_obj, _ = resolve(ad, sym)
-                    tf = str(getattr(st_obj, "TIMEFRAME", None) or "").strip().lower() or None
+                    tf = _norm_tf(getattr(st_obj, "TIMEFRAME", None), "") or None
                 except Exception:
                     pass
             out.append({"ref": ad, "id": sid, "name": c.get("name", sid), "kind": "custom", "backtestable": ok,
@@ -501,20 +584,61 @@ def _tf_step_timedelta(tf_label: str) -> pd.Timedelta:
     return pd.Timedelta(minutes=int(mins))
 
 
-def split_aux_and_tf_data(aux_data: dict = None, htf: dict = None, close_cutoff=None) -> tuple[dict, dict]:
-    """Separate symbol aux_data vs '__tf__:<tf>' entries and filter sub-TFs causally by closed bar time."""
+def _filter_htf_by_cutoff(htf: dict = None, close_cutoff=None) -> dict:
+    """Filter HTF frames by closed-bar avail_ns <= close_cutoff so in-progress buckets never leak."""
+    if not htf:
+        return {}
+    if close_cutoff is None:
+        return dict(htf)
+    ts_c = pd.Timestamp(close_cutoff)
+    ts_c = ts_c.tz_localize("UTC") if ts_c.tzinfo is None else ts_c.tz_convert("UTC")
+    cut_ns = int(ts_c.as_unit("ns").value)
+    out = {}
+    for k, v in htf.items():
+        if isinstance(v, pd.DataFrame) and "avail_ns" in v.columns and len(v):
+            out[k] = v[v["avail_ns"].to_numpy(dtype="int64") <= cut_ns].reset_index(drop=True)
+        else:
+            out[k] = v
+    return out
+
+
+def split_aux_and_tf_data(aux_data: dict = None, htf: dict = None, close_cutoff=None, symbol_cutoff=None) -> tuple[dict, dict]:
+    """Separate symbol aux_data vs '__tf__:<tf>' entries and filter BOTH symbol aux and sub-TFs causally."""
     clean_aux = {}
-    tf_map = dict(htf or {})
+    tf_map = _filter_htf_by_cutoff(htf, close_cutoff)
+    sym_cut_ts = None
+    if symbol_cutoff is not None:
+        sc = pd.Timestamp(symbol_cutoff)
+        sym_cut_ts = sc.tz_localize("UTC") if sc.tzinfo is None else sc.tz_convert("UTC")
+    close_cut_ts = None
+    if close_cutoff is not None:
+        cc = pd.Timestamp(close_cutoff)
+        close_cut_ts = cc.tz_localize("UTC") if cc.tzinfo is None else cc.tz_convert("UTC")
+
     for k, v in (aux_data or {}).items():
         if isinstance(k, str) and k.startswith("__tf__:"):
-            tf_lbl = k.split(":", 1)[1].strip().lower()
+            raw_lbl = k.split(":", 1)[1].strip()
+            tf_lbl = _norm_tf(raw_lbl, raw_lbl.lower())
             if isinstance(v, pd.DataFrame):
                 df_tf = v
-                if close_cutoff is not None and "time" in df_tf.columns and len(df_tf):
+                if close_cut_ts is not None and "time" in df_tf.columns and len(df_tf):
                     t_open = pd.to_datetime(df_tf["time"], utc=True)
                     step = _tf_step_timedelta(tf_lbl)
-                    df_tf = df_tf[(t_open + step) <= close_cutoff].reset_index(drop=True)
+                    df_tf = df_tf[(t_open + step) <= close_cut_ts].reset_index(drop=True)
                 tf_map[tf_lbl] = df_tf
+        elif isinstance(v, pd.DataFrame) and "time" in v.columns and len(v):
+            df_sym = v
+            if sym_cut_ts is not None:
+                df_sym = df_sym[pd.to_datetime(df_sym["time"], utc=True) <= sym_cut_ts].reset_index(drop=True)
+            elif close_cut_ts is not None:
+                df_sym = df_sym[pd.to_datetime(df_sym["time"], utc=True) < close_cut_ts].reset_index(drop=True)
+            clean_aux[k] = df_sym
+        elif isinstance(v, list) and (close_cut_ts is not None or sym_cut_ts is not None):
+            ev_cut = close_cut_ts if close_cut_ts is not None else sym_cut_ts
+            clean_aux[k] = [
+                ev for ev in v
+                if (_parse_item_ts(ev) is None or _parse_item_ts(ev) <= ev_cut)
+            ]
         else:
             clean_aux[k] = v
     return clean_aux, tf_map
@@ -588,7 +712,8 @@ def _poison_future(df: pd.DataFrame, j: int, rng, aux_data: dict = None, cutoff=
 
 
 def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, bar_minutes: int = None,
-                    aux_data: dict = None, signal_samples: int = 24, poison_samples: int = 12):
+                    aux_data: dict = None, signal_samples: int = 24, poison_samples: int = 12,
+                    strict_non_vacuous: bool = False):
     """Look-ahead guard. For every sampled bar j the signal tuple (ALL signal fields) must be identical when
       (a) the strategy only sees df[:j+1] (+ aux data <= t[j])      -> truncation test
       (b) bars after j are replaced by random rescaled values       -> poison test (same length, no slicing artefacts)
@@ -603,14 +728,18 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     uses_ctx = strategy.uses_context()
     sym = strategy.meta.get("symbol") or (getattr(strategy, "INSTRUMENTS", None) or [None])[0]
     times = pd.to_datetime(df_in["time"], utc=True) if "time" in df_in.columns else None
-    eff_bm = int(bar_minutes or S.BAR_MINUTES_MAP.get(str(getattr(strategy, "TIMEFRAME", "1h") or "1h").lower(), 60))
+    strat_tf_norm = _norm_tf(getattr(strategy, "TIMEFRAME", "1h") or "1h", "1h")
+    eff_bm = int(bar_minutes or S.BAR_MINUTES_MAP.get(strat_tf_norm, 60))
     primary_lbl = next((k for k, v in S.BAR_MINUTES_MAP.items() if int(v) == eff_bm), None)
     primary_step = pd.Timedelta(minutes=eff_bm)
+    full_sym_cut = times.iloc[-1] if (times is not None and len(times)) else None
     full_close = (times.iloc[-1] + primary_step) if (times is not None and len(times)) else None
-    full_aux_clean, full_tf_map = split_aux_and_tf_data(aux_data, _build_htf_ctx(df_in) if uses_ctx else {}, close_cutoff=full_close)
+    raw_full_htf = _build_htf_ctx(df_in) if uses_ctx else {}
+    full_htf = _filter_htf_by_cutoff(raw_full_htf, full_close) if uses_ctx else {}
+    full_aux_clean, full_tf_map = split_aux_and_tf_data(aux_data, full_htf, close_cutoff=full_close, symbol_cutoff=full_sym_cut)
     if uses_ctx and primary_lbl:
         full_tf_map.setdefault(primary_lbl, df_in)
-    full_ctx = {"aux": full_aux_clean, "htf": _build_htf_ctx(df_in) if uses_ctx else {}, "tf": full_tf_map, "symbol": sym}
+    full_ctx = {"aux": full_aux_clean, "htf": full_htf, "tf": full_tf_map, "symbol": sym}
     full = strategy.generate_with_context(df_in, full_ctx) if uses_ctx else strategy.generate(df_in)
     fired = np.flatnonzero(np.asarray(full.direction) != 0)
     fired = fired[(fired >= lo) & (fired < hi)]
@@ -628,27 +757,13 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
     for j in idx:                                                     # (a) truncation
         df_slice = df_in.iloc[: j + 1].reset_index(drop=True)
         if uses_ctx:
-            part_htf = _build_htf_ctx(df_slice)
+            cutoff = times.iloc[j] if times is not None else None
+            close_cut = (cutoff + primary_step) if cutoff is not None else None
+            part_htf = _filter_htf_by_cutoff(_build_htf_ctx(df_slice), close_cut)
             if times is not None and aux_data:
-                cutoff = times.iloc[j]
-                close_cut = cutoff + primary_step
-                aux_slice = {}
-                for k, v in aux_data.items():
-                    if isinstance(v, pd.DataFrame) and "time" in v.columns:
-                        if isinstance(k, str) and k.startswith("__tf__:"):
-                            aux_slice[k] = v
-                        else:
-                            aux_slice[k] = v[pd.to_datetime(v["time"], utc=True) <= cutoff].reset_index(drop=True)
-                    elif isinstance(v, list):
-                        aux_slice[k] = [
-                            ev for ev in v
-                            if (_parse_item_ts(ev) is None or _parse_item_ts(ev) <= cutoff)
-                        ]
-                    else:
-                        aux_slice[k] = v
-                clean_aux, part_tf = split_aux_and_tf_data(aux_slice, part_htf, close_cutoff=close_cut)
+                clean_aux, part_tf = split_aux_and_tf_data(aux_data, part_htf, close_cutoff=close_cut, symbol_cutoff=cutoff)
             else:
-                clean_aux, part_tf = {}, part_htf
+                clean_aux, part_tf = {}, dict(part_htf)
             if primary_lbl:
                 part_tf.setdefault(primary_lbl, df_slice)
             part = strategy.generate_with_context(
@@ -662,8 +777,9 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
         cutoff = times.iloc[j] if times is not None else None
         close_cut = (cutoff + primary_step) if cutoff is not None else None
         dfp, auxp = _poison_future(df_in, j, rng, aux_data, cutoff, close_cutoff=close_cut)
-        p_htf = _build_htf_ctx(dfp) if uses_ctx else {}
-        clean_aux_p, p_tf = split_aux_and_tf_data(auxp, p_htf, close_cutoff=close_cut) if uses_ctx else ({}, {})
+        p_htf = _filter_htf_by_cutoff(_build_htf_ctx(dfp), close_cut) if uses_ctx else {}
+        # Keep poisoned future __tf__:* bars in p_tf (close_cutoff=None) so strategies peeking past close_cut fail!
+        clean_aux_p, p_tf = split_aux_and_tf_data(auxp, p_htf, close_cutoff=None, symbol_cutoff=None) if uses_ctx else ({}, {})
         if uses_ctx and primary_lbl:
             p_tf.setdefault(primary_lbl, dfp)
         part = (
@@ -671,6 +787,8 @@ def causality_check(strategy: Strategy, df: pd.DataFrame, n_samples=8, seed=1, b
             if uses_ctx else strategy.generate(dfp)
         )
         _cmp(j, part, "poison")
+    vacuous = (len(fired) == 0)
+    ok = (not bad) and (not (strict_non_vacuous and vacuous))
     return {"samples": len(idx), "signal_bars_tested": int(sum(1 for j in idx if j in set(int(x) for x in fired))),
-            "poison_tested": len(poison_idx), "vacuous": len(fired) == 0, "mismatches": len(bad),
-            "details": bad[:5], "ok": not bad}
+            "poison_tested": len(poison_idx), "vacuous": vacuous, "mismatches": len(bad),
+            "details": bad[:5], "ok": ok}

@@ -22,7 +22,7 @@ import numpy as np
 from . import settings as S, store, notify
 from . import PHASES
 from .store import JobState, Cancelled
-from .strategies import resolve, causality_check, StrategyNotBacktestable, ParamSpec
+from .strategies import resolve, causality_check, StrategyNotBacktestable, ParamSpec, _norm_tf
 from . import holdout as HO
 from .strategy_lint import lint_strategy_source, has_blocking_issues
 from .engine import BacktestContext, daily_sharpe_from_trades, summarize
@@ -205,7 +205,7 @@ def _resolve_friction(symbol: str, opts: dict, has_contract_size: bool) -> dict:
     prof = S.get_friction_profile(symbol, prof_name) if (prof_name or S.DEFAULT_FRICTION_PROFILE != "zero") else None
     comm = opts.get("commission_per_lot")
     if comm is None and prof is not None:
-        comm = prof["commission_per_lot"] if has_contract_size else 0.0
+        comm = prof["commission_per_lot"]
     slip = opts.get("slippage_frac")
     if slip is None and prof is not None:
         slip = prof["slippage_frac"]
@@ -314,7 +314,7 @@ def _load_aux_data_for_strategy(
                 st.log(f"aux symbol {asym} load failed: {_ax}", "warn")
     aux_tfs = list(opts.get("aux_timeframes") or getattr(strat, "AUX_TIMEFRAMES", ()) or ())
     for raw_tf in aux_tfs:
-        atf = str(raw_tf or "").strip().lower()
+        atf = _norm_tf(raw_tf, str(raw_tf or "").strip().lower())
         abm = S.BAR_MINUTES_MAP.get(atf)
         if not abm or abm == int(bar_minutes):
             continue
@@ -358,6 +358,7 @@ def _legs_individually_validated(leg_info_map: dict) -> bool:
         leg_ch = leg.get("code_hash")
         leg_ph = store._hash_obj(leg.get("params") or {}) if leg.get("params") is not None else None
         leg_hh = leg.get("holdout_hash")
+        req_ho = bool(leg.get("require_holdout", False))
         for j in robust_jobs:
             if j.get("strategy_ref") != leg.get("strategy_ref") or j.get("symbol") != leg.get("symbol"):
                 continue
@@ -370,12 +371,19 @@ def _legs_individually_validated(leg_info_map: dict) -> bool:
                 j_params = prov.get("resolved_strategy_params")
                 if j_params is None or store._hash_obj(j_params) != leg_ph:
                     continue
-            if leg_hh is not None:
+            if leg_hh is not None or req_ho:
                 j_hh = prov.get("holdout_hash")
+                snap = None
                 if j_hh is None:
                     snap = store.read_snapshot(j["id"]) or {}
                     j_hh = ((snap.get("holdout") or {}).get("audit") or {}).get("holdout_hash")
-                if j_hh != leg_hh:
+                if not j_hh:
+                    continue
+                if leg_hh is not None and j_hh != leg_hh:
+                    continue
+                if snap is None:
+                    snap = store.read_snapshot(j["id"]) or {}
+                if snap and (snap.get("holdout") or {}).get("status") != "PASS":
                     continue
             matched = True
             break
@@ -401,7 +409,8 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
     _max_corr = float(opts["max_corr"]) if opts.get("max_corr") is not None else 0.85
     _d1_mode = opts.get("d1_mode") or S.D1_ROLLOVER_MODE
     _contract_override = opts.get("contract_size")
-    _tf_opt = str(opts.get("timeframe") or "").strip().lower()
+    _tf_raw = str(opts.get("timeframe") or "").strip().lower()
+    _tf_opt = "" if _tf_raw in ("", "auto") else _norm_tf(_tf_raw, _tf_raw)
     days = int(job["days"])
     _start_date = _date.fromisoformat(str(opts["start_date"])) if opts.get("start_date") else None
     _end_date = _date.fromisoformat(str(opts["end_date"])) if opts.get("end_date") else None
@@ -430,8 +439,9 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
         cancel()
         sym_strat, sym_info = resolve(sref, sym)
         st.phase_progress("data", idx / max(1, len(legs)) * 0.85, f"loading {sym_info['name']} · {sym}")
-        decl_tf = str(getattr(sym_strat, "TIMEFRAME", None) or sym_info.get("timeframe") or "15m").strip().lower()
-        tf_label = (decl_tf if (_tf_opt in ("", "auto")) else _tf_opt)
+        decl_raw = getattr(sym_strat, "TIMEFRAME", None) or sym_info.get("timeframe") or "15m"
+        decl_tf = _norm_tf(decl_raw, str(decl_raw).strip().lower()) or "15m"
+        tf_label = decl_tf if not _tf_opt else _tf_opt
         if tf_label not in S.BAR_MINUTES_MAP:
             tf_label = decl_tf if decl_tf in S.BAR_MINUTES_MAP else "15m"
         bar_minutes = S.BAR_MINUTES_MAP[tf_label]
@@ -451,20 +461,27 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             for p in PHASES[1:]: st.phase_done(p, "skipped")
             st.finish("failed", "NO_DATA", f"Insufficient data for {sym} ({tf_label}) in portfolio backtest", error="insufficient data")
             return
-        eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
-        fric = _resolve_friction(sym, opts, eff_csize is not None and float(eff_csize) > 0)
-        leg_aux = _load_aux_data_for_strategy(
-            sym, sym_strat, days, opts, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel, st=st
-        )
-        ctx = BacktestContext(
-            bars, sym, sym_strat, contract_size=eff_csize,
-            deposit=_deposit, leverage=_leverage,
-            commission_per_lot=fric["commission_per_lot"], slippage_frac=fric["slippage_frac"],
-            bar_minutes=bar_minutes, d1_mode=_d1_mode,
-            aux_data=leg_aux or None,
-        )
-        _econ_over = {"enforce_econ_blackout": bool(opts["enforce_econ_blackout"])} if "enforce_econ_blackout" in opts else {}
-        ctx.base_cfg = ctx.config(**_swap_cost_kwargs(fric), **_econ_over)
+        try:
+            eff_csize = _contract_override if _contract_override is not None else meta.get("contract_size")
+            fric = _resolve_friction(sym, opts, eff_csize is not None and float(eff_csize) > 0)
+            leg_aux = _load_aux_data_for_strategy(
+                sym, sym_strat, days, opts, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel, st=st
+            )
+            ctx = BacktestContext(
+                bars, sym, sym_strat, contract_size=eff_csize,
+                deposit=_deposit, leverage=_leverage,
+                commission_per_lot=fric["commission_per_lot"], slippage_frac=fric["slippage_frac"],
+                bar_minutes=bar_minutes, d1_mode=_d1_mode,
+                aux_data=leg_aux or None,
+            )
+            _econ_over = {"enforce_econ_blackout": bool(opts["enforce_econ_blackout"])} if "enforce_econ_blackout" in opts else {}
+            ctx.base_cfg = ctx.config(**_swap_cost_kwargs(fric), **_econ_over)
+        except ValueError as _cex:
+            st.phase_done("data", "fail", metrics={"quality": qual_map},
+                          checks=[{"name": f"{sym} contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])
+            for p in PHASES[1:]: st.phase_done(p, "skipped")
+            st.finish("failed", "MISSING_CONTRACT_SIZE", str(_cex), error=str(_cex))
+            return
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
         _cz_seed = int(hashlib.sha256(f"{job['id']}|{sym}|{len(bars)}".encode()).hexdigest()[:8], 16) % (2 ** 31)
         cz = causality_check(sym_strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed,
@@ -486,6 +503,7 @@ def _run_portfolio_job(st: JobState, job: dict, strat, info: dict, opts: dict, s
             "code_hash": _compute_code_hash(sym_strat),
             "params": dict(sym_strat.params),
             "holdout_hash": _hh,
+            "require_holdout": bool(opts.get("holdout_isolate", S.HOLDOUT_ISOLATE)),
         }
 
     tf_label = primary_tf_label or "15m"
@@ -680,9 +698,16 @@ def run_job(jid):
         if _start_date and _end_date:
             days = (_end_date - _start_date).days
 
-        # Timeframe: map label → bar_minutes (default to strategy's declared TIMEFRAME when omitted)
-        decl_tf = str(getattr(strat, "TIMEFRAME", None) or "").strip().lower() or None
-        tf_label = str(opts.get("timeframe") or decl_tf or "15m").strip().lower()
+        # Timeframe: resolve preset -> declared TIMEFRAME -> 15m (never leave 'auto' or unnormalized labels)
+        decl_raw = info.get("timeframe") or getattr(strat, "TIMEFRAME", None)
+        decl_tf = _norm_tf(decl_raw, str(decl_raw or "").strip().lower()) or None
+        raw_opt_tf = str(opts.get("timeframe") or "").strip().lower()
+        if raw_opt_tf in ("", "auto"):
+            tf_label = decl_tf or "15m"
+        else:
+            tf_label = _norm_tf(raw_opt_tf, raw_opt_tf)
+        if tf_label not in S.BAR_MINUTES_MAP:
+            tf_label = decl_tf if (decl_tf in S.BAR_MINUTES_MAP) else "15m"
         tf_mismatch = bool(decl_tf and tf_label != decl_tf)
         if tf_mismatch:
             st.log(f"Timeframe mismatch: job runs '{tf_label}' while strategy declares TIMEFRAME='{decl_tf}'", "warn")
@@ -750,10 +775,16 @@ def run_job(jid):
         st.phase_progress("data", 0.96, "look-ahead guard (signals must not change with future data)")
         cz_tail = max(400, min(len(bars), S.scale_bars_from_15m(3000, bar_minutes, min_bars=120)))
         _cz_seed = int(hashlib.sha256(f"{jid}|{len(bars)}|{bars['time'].iloc[-1]}".encode()).hexdigest()[:8], 16) % (2 ** 31)
+        _strict_cz = bool(opts.get("strict_causality", getattr(S, "STRICT_CAUSALITY", False)))
         cz = causality_check(strat, bars.iloc[-cz_tail:].reset_index(drop=True), n_samples=10, seed=_cz_seed,
-                             bar_minutes=bar_minutes, aux_data=aux_data or None)
+                             bar_minutes=bar_minutes, aux_data=aux_data or None,
+                             strict_non_vacuous=_strict_cz)
+        if cz.get("vacuous") and not _strict_cz:
+            st.log("WARNING: causality check in trailing slice was VACUOUS (0 signals fired); will re-verify if trades occur earlier.", "warn")
         dchecks = [{"name": "look-ahead guard mismatches", "value": cz["mismatches"], "op": "==", "threshold": 0, "ok": cz["ok"], "note": f"{cz['samples']} bars ({cz.get('signal_bars_tested', 0)} signal bars) + {cz.get('poison_tested', 0)} poison tests" + (" - VACUOUS: no signals fired in the checked tail" if cz.get("vacuous") else "")},
                    {"name": "data coverage", "value": q["coverage"], "op": ">=", "threshold": S.MIN_COVERAGE, "ok": True, "note": f"volume = {q['volume_kind']}"}]
+        if _strict_cz and cz.get("vacuous"):
+            dchecks.append({"name": "causality non-vacuous coverage", "value": 0, "op": ">=", "threshold": 1, "ok": False, "note": "0 signals fired in checked slice under strict_causality"})
         if ctx.contract_size_missing:
             dchecks.append({"name": "contract metadata", "value": 1, "op": "==", "threshold": 1, "ok": True,
                             "note": "WARNING: contract_size unknown (commission=0 only)"})
@@ -761,6 +792,9 @@ def run_job(jid):
                                                                         "contract_size": meta.get("contract_size")}, checks=dchecks)
         if not cz["ok"]:
             for p in PHASES[1:]: st.phase_done(p, "skipped")
+            if cz.get("vacuous") and _strict_cz and cz["mismatches"] == 0:
+                st.finish("failed", "VACUOUS_CAUSALITY", "Causality check fired 0 signals in the checked slice under strict_causality=True.", error="vacuous causality check")
+                return
             st.finish("failed", "LOOKAHEAD_DETECTED", "Strategy signals change when future bars are added - look-ahead bias. Fix the strategy before backtesting.",
                       error=json.dumps(cz["details"]))
             notify.send_telegram(f"🚨 <b>Look-ahead detected</b> in {notify.e(info['name'])}. Backtest aborted — requesting AI Council analysis.")
@@ -796,6 +830,16 @@ def run_job(jid):
         cancel(); st.phase_start("backtest", f"{len(_is_ctx.df):,} bars · real spread costs" + (" · isolated IS" if _holdout_bars is not None else ""))
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
         res = _is_ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"], ctx=_is_ctx)
+        if cz.get("vacuous") and m["trades"] > 0 and len(bars) > cz_tail:
+            # Re-verify causality on the earlier IS window containing actual trades so lookahead outside cz_tail cannot slip past
+            cz_is = causality_check(strat, _is_ctx.df.iloc[-min(len(_is_ctx.df), max(cz_tail, 3000)):].reset_index(drop=True),
+                                    n_samples=10, seed=_cz_seed + 1, bar_minutes=bar_minutes, aux_data=aux_data or None)
+            if not cz_is["ok"]:
+                for p in PHASES[2:]: st.phase_done(p, "skipped")
+                st.finish("failed", "LOOKAHEAD_DETECTED", "Strategy signals change when future bars are added - look-ahead bias.",
+                          error=json.dumps(cz_is["details"]))
+                return
+            cz = cz_is
         _live_parity = bool(res.get("live_parity", True))
         _unsupported_live = list(res.get("unsupported_live_features", []))
         m["deposit"] = _deposit
@@ -828,7 +872,9 @@ def run_job(jid):
             "friction_profile": _fric["profile"],
             "resolved_strategy_params": dict(strat.params), "gate_policy": getattr(strat, "GATE_POLICY", "legacy"),
             "live_parity": _live_parity, "backtest_only": not _live_parity,
-            "deployable": _live_parity, "unsupported_live_features": _unsupported_live,
+            "deployable": (_live_parity and _holdout_isolate), "holdout_isolated": _holdout_isolate,
+            "causality_vacuous": bool(cz.get("vacuous")),
+            "unsupported_live_features": _unsupported_live,
             "contract_size": ctx.contract_size, "deposit": _deposit, "leverage": _leverage,
         }
         jdir = store.job_dir(jid)
@@ -914,7 +960,9 @@ def run_job(jid):
         summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r", "expectancy_gross_r",
                                      "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
                                      "live_parity", "backtest_only", "unsupported_live_features") if k in m}
-        summary["deployable"] = _live_parity
+        summary["deployable"] = bool(_live_parity and _holdout_isolate)
+        summary["holdout_isolated"] = _holdout_isolate
+        summary["causality_vacuous"] = bool(cz.get("vacuous"))
         summary["validation_level"] = "full"
         summary.update(period_first=q["first"][:10], period_last=q["last"][:10], volume_kind=q["volume_kind"])
         diag = _diagnostics(ctx, res, m)
@@ -982,9 +1030,9 @@ def run_job(jid):
                       detail={"params": se.get("params", []), "regimes": se.get("regimes", []), "heatmap": heatmap,
                               "multiple_testing": _mt_audit, "price_path": _price_path, "scorecard": _scorecard})
         stat = {"monte_carlo": mc["status"], "wfo": wf["status"], "sensitivity": se["status"]}
-        if _mt_audit.get("status") == "FAIL":
-            stat["multiple_testing"] = "FAIL"
-        _is_pass = all(stat.get(k) == "PASS" for k in ("monte_carlo", "wfo", "sensitivity")) and stat.get("multiple_testing") != "FAIL"
+        if _mt_audit.get("status") in ("FAIL", "INCONCLUSIVE"):
+            stat["multiple_testing"] = _mt_audit["status"]
+        _is_pass = all(stat.get(k) == "PASS" for k in ("monte_carlo", "wfo", "sensitivity")) and stat.get("multiple_testing") not in ("FAIL", "INCONCLUSIVE")
         if _holdout_isolate:
             if _holdout_bars is None:
                 stat["holdout"] = "INCONCLUSIVE"
@@ -1009,8 +1057,18 @@ def run_job(jid):
                 if _holdout_audit["tainted"]:
                     st.log(f"WARNING: holdout {_holdout_audit['holdout_hash']} already used by this lineage (peek #{_holdout_audit['eval_index']})", "warn")
             st.flush(True)
+        else:
+            stat["holdout"] = "HOLDOUT_SKIPPED"
+            st.snap["holdout"] = {"status": "HOLDOUT_SKIPPED", "reason": "holdout_isolate=False; frozen holdout was not isolated or evaluated"}
+            summary["deployable"] = False
+            provenance["deployable"] = False
+            store.update_job(jid, provenance=provenance)
+            st.flush(True)
         failed = [k for k, v in stat.items() if v == "FAIL"]; inc = [k for k, v in stat.items() if v == "INCONCLUSIVE"]
-        if not failed and not inc: verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
+        if not failed and not inc and stat.get("holdout") == "HOLDOUT_SKIPPED":
+            verdict, text = "HOLDOUT_SKIPPED", "In-sample phases passed, but holdout_isolate=False skipped frozen holdout validation (not deployable)."
+        elif not failed and not inc:
+            verdict, text = "ROBUST", "All four phases passed. Candidate ready for review — live_ready stays gated until manually approved."
         elif failed: verdict, text = "FAILED_" + "+".join(x.upper() for x in failed), "Failed: " + ", ".join(failed)
         else: verdict, text = "INCONCLUSIVE", "Not enough data to judge: " + ", ".join(inc)
         summary.update(mc_p_neg=mc.get("metrics", {}).get("iid", {}).get("p_expectancy_le_0"),

@@ -95,7 +95,12 @@ def _normalize_entry(raw: dict) -> dict:
     item.setdefault("enabled", True)
     item.setdefault("live_ready", False)
     item.setdefault("instruments", [])
-    item.setdefault("timeframe", "M15")
+    raw_tf = str(item.get("timeframe") or "15m").strip()
+    try:
+        from core.set_parser import normalize_timeframe_label
+        item["timeframe"] = normalize_timeframe_label(raw_tf, raw_tf.lower()) or "15m"
+    except Exception:
+        item["timeframe"] = raw_tf.lower() or "15m"
     item.setdefault("style", "Intraday")
     item.setdefault("static_backtest", {})
     pbs = item.get("params_by_symbol")
@@ -206,12 +211,19 @@ def get_symbol_preset_key(strategy: Optional[dict], symbol: Optional[str]) -> Op
 
 def get_symbol_timeframe(strategy: Optional[dict], symbol: Optional[str], fallback: str = "15m") -> str:
     """Resolve effective timeframe for (strategy, symbol) — per-asset preset wins over strategy default."""
+    raw_tf = ""
     preset = get_symbol_preset(strategy, symbol)
     if preset and preset.get("timeframe"):
-        return str(preset["timeframe"]).strip().lower()
-    if strategy and strategy.get("timeframe"):
-        return str(strategy["timeframe"]).strip().lower()
-    return str(fallback or "15m").strip().lower()
+        raw_tf = str(preset["timeframe"]).strip()
+    elif strategy and strategy.get("timeframe"):
+        raw_tf = str(strategy["timeframe"]).strip()
+    else:
+        raw_tf = str(fallback or "15m").strip()
+    try:
+        from core.set_parser import normalize_timeframe_label
+        return normalize_timeframe_label(raw_tf, raw_tf.lower()) or "15m"
+    except Exception:
+        return raw_tf.lower() or "15m"
 
 
 def is_live_ready(strategy_id: str, symbol: Optional[str] = None) -> bool:

@@ -17,7 +17,7 @@ import numpy as np
 import pandas as pd
 from . import settings as S
 from .gates import get_struct_dir as _get_struct_dir, in_kill_zone as _in_kill_zone
-from .strategies import Strategy, Signals, has_custom_execution_fields, split_aux_and_tf_data
+from .strategies import Strategy, Signals, has_custom_execution_fields, split_aux_and_tf_data, _filter_htf_by_cutoff, _norm_tf
 
 _APPROX_USD_PER_CCY = {
     "USD": 1.0,
@@ -164,9 +164,13 @@ def detect_live_parity(strategy: Strategy, sig: Signals, cfg: SimConfig, aux_dat
         k: v for k, v in (aux_data or {}).items()
         if k != "econ_events" and not (isinstance(k, str) and k.startswith("__tf__:"))
     }
-    declared_tfs = tuple(getattr(strategy, "AUX_TIMEFRAMES", ()) or ())
+    declared_tfs = tuple(
+        _norm_tf(t, str(t or "").strip().lower())
+        for t in (getattr(strategy, "AUX_TIMEFRAMES", ()) or ())
+        if str(t or "").strip()
+    )
     tf_keys = [
-        k.split(":", 1)[1].strip().lower()
+        _norm_tf(k.split(":", 1)[1], k.split(":", 1)[1].strip().lower())
         for k in (aux_data or {})
         if isinstance(k, str) and k.startswith("__tf__:")
     ]
@@ -420,12 +424,14 @@ class BacktestContext:
             if len(self._sig_cache) > 400: self._sig_cache.clear()
             st_inst = self.strategy.with_params(**dict(key))
             if st_inst.uses_context():
+                sym_cut = pd.Timestamp(int(self.t[-1]), tz="UTC") if len(self.t) else None
                 close_cut = pd.Timestamp(int(self.t[-1]) + int(self.bar_ns), tz="UTC") if len(self.t) else None
-                clean_aux, tf_map = split_aux_and_tf_data(self.aux_data, self.htf, close_cutoff=close_cut)
+                htf_clean = _filter_htf_by_cutoff(self.htf, close_cut)
+                clean_aux, tf_map = split_aux_and_tf_data(self.aux_data, htf_clean, close_cutoff=close_cut, symbol_cutoff=sym_cut)
                 primary_lbl = next((k for k, v in S.BAR_MINUTES_MAP.items() if int(v) == int(self.bar_minutes)), None)
                 if primary_lbl:
                     tf_map.setdefault(primary_lbl, self.df)
-                d_ctx = {"aux": clean_aux, "htf": self.htf, "tf": tf_map, "symbol": self.symbol}
+                d_ctx = {"aux": clean_aux, "htf": htf_clean, "tf": tf_map, "symbol": self.symbol}
                 self._sig_cache[key] = st_inst.generate_with_context(self.df, d_ctx)
             else:
                 self._sig_cache[key] = st_inst.generate(self.df)
@@ -644,16 +650,6 @@ class BacktestContext:
             if j < end and sig.direction[j] != 0:
                 d_sig = int(sig.direction[j])
                 if self._passes_signal_gates(sig, cfg, j, b, d_sig, skipped):
-                    if cfg.reverse_on_signal and open_pos:
-                        stay = []
-                        for pos in open_pos:
-                            if pos["d"] == -d_sig:
-                                ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
-                                _close_pos(pos, b, self.O[b] + ask_o, "reversal")
-                            else:
-                                stay.append(pos)
-                        open_pos = stay
-
                     rd = sig.risk_dist[j]
                     r = float(rd) if np.isfinite(rd) else float(self.ATR[j] * cfg.sl_mult)
                     if not np.isfinite(r) or r <= 0:
@@ -676,6 +672,15 @@ class BacktestContext:
                                     a_tp = float(sig.alt_tp_dist[j]) if (sig.alt_tp_dist is not None and np.isfinite(sig.alt_tp_dist[j]) and sig.alt_tp_dist[j] > 0) else None
                                     pending.append({"j": j, "d": -d_sig, "otype": a_otype, "px": a_lpx, "r": a_rd, "tp": a_tp, "oco": oco_id, "exp": b + cfg.pending_ttl_bars - 1})
                             else:
+                                if cfg.reverse_on_signal and open_pos:
+                                    stay = []
+                                    for pos in open_pos:
+                                        if pos["d"] == -d_sig:
+                                            ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
+                                            _close_pos(pos, b, self.O[b] + ask_o, "reversal")
+                                        else:
+                                            stay.append(pos)
+                                    open_pos = stay
                                 if len(open_pos) >= cfg.max_open:
                                     skipped["position_open"] += 1
                                 else:
@@ -709,6 +714,15 @@ class BacktestContext:
                     elif pd_ < 0 and self.L[b] <= px:
                         filled_px = min(self.O[b], px)
                 if filled_px is not None:
+                    if cfg.reverse_on_signal and open_pos:
+                        stay = []
+                        for pos in open_pos:
+                            if pos["d"] == -pd_:
+                                ask_o = sp_arr[b] if (use_ask_short and pos["d"] < 0) else 0.0
+                                _close_pos(pos, b, filled_px + ask_o if pd_ < 0 else filled_px, "reversal")
+                            else:
+                                stay.append(pos)
+                        open_pos = stay
                     if len(open_pos) >= cfg.max_open:
                         skipped["position_open"] += 1
                     else:
@@ -1139,7 +1153,7 @@ def summarize(trades, risk=S.RISK_PER_TRADE, curve_points=200, ctx=None):
             "return_pct": y_ret_pct,
         }
 
-    mtm = _compute_mtm_stats(trades, ctx, risk) if ctx is not None else None
+    mtm = _compute_mtm_stats(trades, ctx, risk) if (ctx is not None and getattr(ctx, "C", None) is not None) else None
     eff_dd_pct = (mtm["mtm_max_dd_pct"] if mtm and mtm["mtm_max_dd_pct"] > 0 else max_dd_pct_val)
     calmar = (cagr_pct / eff_dd_pct) if eff_dd_pct > 0 else 0.0
 

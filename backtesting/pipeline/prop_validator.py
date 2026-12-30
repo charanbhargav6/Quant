@@ -177,7 +177,21 @@ def _prepare_legs_and_trades(
     legs_spec: List[Tuple[str, str, Any, dict]] = []
     for sref in strategy_refs:
         strat0, info0 = resolve(sref, symbols[0] if symbols else None)
-        leg_syms = list(symbols) if symbols else list(getattr(strat0, "INSTRUMENTS", None) or [info0.get("symbol") or "EURUSD=X"])
+        if symbols:
+            leg_syms = list(symbols)
+        else:
+            reg_syms = []
+            try:
+                from core.strategy_registry import get_strategy
+                cid = sref.split(":", 1)[-1] if (sref.startswith("candidate:") or sref.startswith("strat_") or sref.startswith("custom:")) else sref
+                sdef = get_strategy(cid) or get_strategy(sref) or {}
+                reg_syms.extend(sdef.get("instruments") or [])
+                if isinstance(sdef.get("params_by_symbol"), dict):
+                    reg_syms.extend(sdef["params_by_symbol"].keys())
+            except Exception:
+                pass
+            strat_ins = list(getattr(strat0, "INSTRUMENTS", None) or [])
+            leg_syms = list(dict.fromkeys([*reg_syms, *strat_ins])) or [info0.get("symbol") or "EURUSD=X"]
         for sym in leg_syms:
             st_i, inf_i = resolve(sref, sym)
             legs_spec.append((sref, sym, st_i, inf_i))
@@ -195,8 +209,11 @@ def _prepare_legs_and_trades(
     for idx, (sref, sym, strat, info) in enumerate(legs_spec):
         if progress_cb:
             progress_cb(0.05 + 0.35 * (idx / max(1, total_legs)), f"Loading {info['name']} on {sym}")
-        decl_tf = str(getattr(strat, "TIMEFRAME", None) or info.get("timeframe") or "15m").strip().lower()
-        tf_label = (timeframe if (timeframe and timeframe != "auto") else decl_tf)
+        from .strategies import _norm_tf
+        decl_raw = getattr(strat, "TIMEFRAME", None) or info.get("timeframe") or "15m"
+        decl_tf = _norm_tf(decl_raw, str(decl_raw).strip().lower()) or "15m"
+        raw_tf_arg = str(timeframe or "").strip().lower()
+        tf_label = decl_tf if (not raw_tf_arg or raw_tf_arg == "auto") else _norm_tf(raw_tf_arg, raw_tf_arg)
         if tf_label not in S.BAR_MINUTES_MAP:
             tf_label = decl_tf if decl_tf in S.BAR_MINUTES_MAP else "15m"
         bar_minutes = S.BAR_MINUTES_MAP[tf_label]
@@ -216,7 +233,7 @@ def _prepare_legs_and_trades(
             except Exception:
                 pass
         for raw_tf in (getattr(strat, "AUX_TIMEFRAMES", ()) or ()):
-            atf = str(raw_tf or "").strip().lower()
+            atf = _norm_tf(raw_tf, str(raw_tf or "").strip().lower())
             abm = S.BAR_MINUTES_MAP.get(atf)
             if not abm or abm == int(bar_minutes):
                 continue

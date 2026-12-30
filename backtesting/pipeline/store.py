@@ -39,6 +39,10 @@ CREATE INDEX IF NOT EXISTS ix_holdout_key ON holdout_evals(lineage_id, holdout_h
 CREATE TABLE IF NOT EXISTS holdout_registry(
   symbol TEXT, timeframe TEXT, holdout_start TEXT, holdout_end TEXT, created_at TEXT, job_id TEXT,
   PRIMARY KEY(symbol, timeframe));
+CREATE TABLE IF NOT EXISTS holdout_probes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT, job_id TEXT, lineage_id TEXT,
+  holdout_hash TEXT, symbol TEXT, timeframe TEXT, trades INTEGER);
+CREATE INDEX IF NOT EXISTS ix_holdout_probes_key ON holdout_probes(lineage_id, holdout_hash);
 """
 _lock = threading.RLock()
 class _Conn(sqlite3.Connection):
@@ -51,24 +55,38 @@ class _Conn(sqlite3.Connection):
 
 _schema_ready = set()
 def conn():
-    S.DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    c = sqlite3.connect(str(S.DB_PATH), timeout=15, check_same_thread=False, factory=_Conn)
+    db_path = Path(S.DB_PATH)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(db_path), timeout=15, check_same_thread=False, factory=_Conn)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA busy_timeout=15000")
-    key = str(S.DB_PATH)
-    if key not in _schema_ready:                 # schema/migrations once per process, not on every call
+    key = str(db_path.resolve())
+    need_init = key not in _schema_ready
+    if not need_init:
+        try:
+            tables = {
+                r[0]
+                for r in c.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('jobs','holdout_probes')"
+                ).fetchall()
+            }
+            if not {"jobs", "holdout_probes"}.issubset(tables):
+                need_init = True
+        except Exception:
+            need_init = True
+    if need_init:                 # schema/migrations on first use or after DB recreation
         with _lock:
-            if key not in _schema_ready:
-                try:
-                    c.execute("PRAGMA journal_mode=WAL")
-                    c.executescript(_SCHEMA)
-                    cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
-                    if "provenance" not in cols:
-                        c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
-                    _schema_ready.add(key)
-                except Exception:
-                    c.close()
-                    raise
+            _schema_ready.discard(key)
+            try:
+                c.execute("PRAGMA journal_mode=WAL")
+                c.executescript(_SCHEMA)
+                cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)").fetchall()}
+                if "provenance" not in cols:
+                    c.execute("ALTER TABLE jobs ADD COLUMN provenance TEXT")
+                _schema_ready.add(key)
+            except Exception:
+                c.close()
+                raise
     return c
 
 def create_job(strategy_ref, symbol, days, params=None, name=None, lineage_id=None) -> str:
@@ -155,7 +173,7 @@ def get_lineage_trials(lineage_id: str, limit: int = None) -> list[dict]:
         " expectancy_r, trades, sharpe, returns_json "
         "FROM ("
         "  SELECT *, ROW_NUMBER() OVER ("
-        "    PARTITION BY COALESCE(code_hash, ''), COALESCE(params_hash, '')"
+        "    PARTITION BY COALESCE(code_hash, ''), COALESCE(params_hash, ''), COALESCE(symbol, ''), COALESCE(timeframe, '')"
         "    ORDER BY COALESCE(trades, 0) DESC, id DESC"
         "  ) AS _rn "
         "  FROM trials WHERE lineage_id=?"
@@ -221,6 +239,28 @@ def count_holdout_peeks_global(symbol: str, timeframe: str, holdout_hash: str) -
         return int(c.execute("SELECT COUNT(*) FROM holdout_evals WHERE symbol=? AND timeframe=? AND holdout_hash=?",
                              (str(symbol), str(timeframe), str(holdout_hash))).fetchone()[0])
 
+def count_holdout_probes(lineage_id: str, holdout_hash: str) -> int:
+    """Count prior inconclusive sub-threshold holdout probes for (lineage_id, holdout_hash)."""
+    with conn() as c:
+        return int(c.execute(
+            "SELECT COUNT(*) FROM holdout_probes WHERE lineage_id=? AND holdout_hash=?",
+            (str(lineage_id), str(holdout_hash)),
+        ).fetchone()[0])
+
+def record_holdout_probe(*, job_id: str, lineage_id: str, holdout_hash: str,
+                         symbol: str, timeframe: str, trades: int) -> int:
+    """Record a sub-threshold inconclusive holdout probe and return updated count."""
+    with _lock, conn() as c:
+        c.execute(
+            "INSERT INTO holdout_probes(created_at,job_id,lineage_id,holdout_hash,symbol,timeframe,trades) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (now(), str(job_id), str(lineage_id), str(holdout_hash), str(symbol), str(timeframe), int(trades or 0)),
+        )
+        return int(c.execute(
+            "SELECT COUNT(*) FROM holdout_probes WHERE lineage_id=? AND holdout_hash=?",
+            (str(lineage_id), str(holdout_hash)),
+        ).fetchone()[0])
+
 def delete_job(jid: str) -> dict:
     """Delete a non-running backtest job from SQLite (jobs/trials/holdout_evals) and State/backtests/<jid>."""
     import shutil
@@ -242,6 +282,7 @@ def delete_job(jid: str) -> dict:
 class JobState:
     def __init__(self, jid, meta):
         self.jid = jid; self.dir = job_dir(jid); self._t_ev = {}; self._t_snap = 0.0
+        self._ev_lock = threading.Lock()
         ev_path = self.dir / "events.jsonl"
         last_seq = 0
         if ev_path.exists():
@@ -276,25 +317,27 @@ class JobState:
             time.sleep(4)
 
     def emit(self, type_, throttle=0.0, **data):
-        t = time.time()
-        if throttle and t - self._t_ev.get(type_, 0) < throttle: return
-        self._t_ev[type_] = t; self.seq += 1
-        self.events.write(json.dumps({"seq": self.seq, "ts": now(), "type": type_, "data": data}, default=str) + "\n")
+        with self._ev_lock:
+            t = time.time()
+            if throttle and t - self._t_ev.get(type_, 0) < throttle: return
+            self._t_ev[type_] = t; self.seq += 1
+            self.events.write(json.dumps({"seq": self.seq, "ts": now(), "type": type_, "data": data}, default=str) + "\n")
 
     def flush(self, force=False):
-        t = time.time()
-        if not force and t - self._t_snap < 0.5: return
-        self._t_snap = t; self.snap["updated_at"] = now()
-        p = self.dir / "snapshot.json"; tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.snap, default=str), encoding="utf-8")
-        # Windows antivirus / file-lock can block os.replace on first write.
-        # Retry up to 5 times with exponential back-off before giving up.
-        for _attempt in range(5):
-            try:
-                os.replace(tmp, p); break
-            except PermissionError:
-                if _attempt == 4: raise
-                time.sleep(0.1 * (2 ** _attempt))   # 0.1s, 0.2s, 0.4s, 0.8s
+        with self._ev_lock:
+            t = time.time()
+            if not force and t - self._t_snap < 0.5: return
+            self._t_snap = t; self.snap["updated_at"] = now()
+            p = self.dir / "snapshot.json"; tmp = p.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.snap, default=str), encoding="utf-8")
+            # Windows antivirus / file-lock can block os.replace on first write.
+            # Retry up to 5 times with exponential back-off before giving up.
+            for _attempt in range(5):
+                try:
+                    os.replace(tmp, p); break
+                except PermissionError:
+                    if _attempt == 4: raise
+                    time.sleep(0.1 * (2 ** _attempt))   # 0.1s, 0.2s, 0.4s, 0.8s
 
     def _overall(self):
         tot = 0.0
