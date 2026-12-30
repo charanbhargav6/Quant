@@ -94,8 +94,8 @@ class CandleStore:
         return df.sort_values("time").reset_index(drop=True)
 
     def get_latest_price(self, symbol: str) -> Optional[float]:
-        """Get most recent close price for any timeframe."""
-        for tf in ("1m", "5m", "1h"):
+        """Get most recent close price for any timeframe or live tick."""
+        for tf in ("1m", "tick", "5m", "1h"):
             key = f"{symbol}:{tf}"
             with self._lock:
                 buf = self._candles.get(key)
@@ -416,25 +416,35 @@ class WebSocketManager:
         # Symbol → exchange routing
         self._binance_symbols: list = []
         self._alpaca_symbols:  list = []
+        self._mt5_symbols:     list = []
+        self._other_symbols:   list = []
         self._classify_symbols()
 
     def _classify_symbols(self):
         """Route each instrument to the correct exchange client."""
         from config.config import get_tradeable_symbols, get_instrument
 
+        self._binance_symbols.clear()
+        self._alpaca_symbols.clear()
+        self._mt5_symbols.clear()
+        self._other_symbols.clear()
+
         for symbol in get_tradeable_symbols():
             inst     = get_instrument(symbol)
-            exchange = inst.get("exchange", "alpaca")
+            exchange = str(inst.get("exchange", "yfinance")).lower()
 
             if exchange == "binance":
                 self._binance_symbols.append(symbol)
             elif exchange == "alpaca":
                 self._alpaca_symbols.append(symbol)
-            # yfinance symbols are backtest-only, no live stream needed
+            elif exchange == "mt5":
+                self._mt5_symbols.append(symbol)
+            else:
+                self._other_symbols.append(symbol)
 
         logger.info(
-            f"[WS] Binance symbols: {self._binance_symbols}\n"
-            f"     Alpaca symbols:  {self._alpaca_symbols}"
+            f"[WS] Binance={self._binance_symbols} | Alpaca={self._alpaca_symbols} "
+            f"| MT5(non-WS)={self._mt5_symbols}"
         )
 
     def start(self):
@@ -487,21 +497,23 @@ class WebSocketManager:
     def get_live_price(self, symbol: str) -> Optional[float]:
         """
         Get the latest live price from WebSocket cache.
-        Falls back to REST API if WebSocket data is stale.
+        Falls back to DataAgent on the symbol's configured exchange if WS cache misses.
         """
         price = self._store.get_latest_price(symbol)
         if price:
             return price
 
-        # Fallback to REST if WS not ready
+        # Fallback to REST/broker on the symbol's actual configured exchange
         try:
-            from core.data_agent import DataAgent
-            da  = DataAgent()
-            df  = da.get_ohlcv(symbol, timeframe="1m", limit=2)
+            from config.config import get_instrument
+            from core.data_agent import get_data_agent
+            exchange = get_instrument(symbol).get("exchange", "yfinance")
+            da = get_data_agent()
+            df = da.get_ohlcv(symbol, exchange=exchange, timeframe="1m", limit=2)
             if df is not None and not df.empty:
                 return float(df['close'].iloc[-1])
-        except Exception:
-            pass
+        except Exception as e:
+            logger.debug(f"[WS] get_live_price fallback failed for {symbol}: {e}")
 
         return None
 

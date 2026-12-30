@@ -1,12 +1,75 @@
+import atexit
 import builtins
+import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# ---------------------------------------------------------------------------
+# Pytest DB & State Isolation: never mutate production Database/crave.db or State/
+# ---------------------------------------------------------------------------
+_PYTEST_ISO_ROOT = pathlib.Path(tempfile.mkdtemp(prefix="crave_pytest_"))
+_PYTEST_DB_DIR = _PYTEST_ISO_ROOT / "Database"
+_PYTEST_STATE_DIR = _PYTEST_ISO_ROOT / "State"
+_PYTEST_LOGS_DIR = _PYTEST_ISO_ROOT / "Logs"
+_PYTEST_BT_DIR = _PYTEST_ISO_ROOT / "backtest_pipeline"
+for _d in (_PYTEST_DB_DIR, _PYTEST_STATE_DIR, _PYTEST_LOGS_DIR, _PYTEST_BT_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+
+def _cleanup_pytest_iso():
+    try:
+        shutil.rmtree(_PYTEST_ISO_ROOT, ignore_errors=True)
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_pytest_iso)
+
+os.environ.setdefault("CRAVE_DISABLE_CLOUD_MIRROR", "1")
+os.environ.setdefault("CRAVE_NO_BG_THREADS", "1")
+os.environ["BT_CACHE_DIR"] = str(_PYTEST_BT_DIR / "mt5_cache")
+os.environ["BT_RUNS_DIR"] = str(_PYTEST_BT_DIR / "backtests")
+os.environ["BT_DB_PATH"] = str(_PYTEST_BT_DIR / "backtest_runs.db")
+
+import config.config as _cfg  # noqa: E402
+
+_cfg.DATABASE_DIR = _PYTEST_DB_DIR
+_cfg.STATE_DIR = _PYTEST_STATE_DIR
+_cfg.LOGS_DIR = _PYTEST_LOGS_DIR
+_cfg.DB_PATH = _PYTEST_DB_DIR / "crave_test.db"
+_cfg.STATE_FILE = _PYTEST_STATE_DIR / "crave_state_test.json"
+_cfg.POSITIONS_FILE = _PYTEST_STATE_DIR / "crave_positions_test.json"
+_cfg.BIAS_FILE = _PYTEST_STATE_DIR / "crave_bias_test.json"
+_cfg.JOURNAL_FILE = _PYTEST_STATE_DIR / "crave_journal_test.json"
+
+# Seed read-only copies of State/*.json into isolated temp State/ if present
+for _fname in ("strategies.json", "strategy_candidates.json"):
+    _src = ROOT / "State" / _fname
+    if _src.is_file():
+        try:
+            shutil.copy2(_src, _PYTEST_STATE_DIR / _fname)
+        except Exception:
+            pass
+
+import core.strategy_registry as _sr  # noqa: E402
+
+_sr.STRATEGIES_FILE = _PYTEST_STATE_DIR / "strategies.json"
+_sr.LEGACY_CANDIDATES_FILE = _PYTEST_STATE_DIR / "strategy_candidates.json"
+
+import backtesting.pipeline.settings as _bt_settings  # noqa: E402
+
+_bt_settings.CACHE_DIR = _PYTEST_BT_DIR / "mt5_cache"
+_bt_settings.RUNS_DIR = _PYTEST_BT_DIR / "backtests"
+_bt_settings.DB_PATH = _PYTEST_BT_DIR / "backtest_runs.db"
+_bt_settings.CANDIDATES_FILE = _PYTEST_STATE_DIR / "strategy_candidates.json"
 
 
 def _make_live_order_blocker(target_name: str):

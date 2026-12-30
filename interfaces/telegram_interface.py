@@ -35,6 +35,7 @@ USAGE:
 """
 
 import os
+import html
 import hashlib
 import logging
 import threading
@@ -118,29 +119,48 @@ class TelegramInterface:
             except Exception as e:
                 logger.debug(f"[Telegram] Sender loop error: {e}")
 
+    @staticmethod
+    def _esc(val) -> str:
+        return html.escape(str(val), quote=False)
+
     def _send_now(self, text: str, parse_mode: str) -> bool:
         """Actual HTTP send — called from sender thread only."""
         if not self._token or not self._chat_id:
             logger.info(f"[TG→LOG] {text[:100]}")
             return False
+        eff_mode = parse_mode
         for attempt in range(3):
             try:
+                payload = {
+                    "chat_id": self._chat_id,
+                    "text":    text,
+                }
+                if eff_mode:
+                    payload["parse_mode"] = eff_mode
                 resp = requests.post(
                     f"{self._base}/sendMessage",
-                    json={
-                        "chat_id":    self._chat_id,
-                        "text":       text,
-                        "parse_mode": parse_mode,
-                    },
+                    json=payload,
                     timeout=10,
                 )
-                if not resp.ok:
-                    logger.warning(
-                        f"[Telegram] Send failed: {resp.status_code} "
-                        f"{resp.text[:80]}"
-                    )
-                    return False
-                return True
+                if resp.ok:
+                    return True
+                if resp.status_code == 429:
+                    retry_after = 3.0
+                    try:
+                        retry_after = float(resp.json().get("parameters", {}).get("retry_after", 3.0))
+                    except Exception:
+                        pass
+                    time.sleep(max(0.1, min(retry_after, 15.0)))
+                    continue
+                if resp.status_code == 400 and eff_mode and "parse" in resp.text.lower():
+                    logger.warning("[Telegram] HTML parse error (400) — retrying as plain text")
+                    eff_mode = None
+                    continue
+                logger.warning(
+                    f"[Telegram] Send failed: {resp.status_code} "
+                    f"{resp.text[:80]}"
+                )
+                return False
             except requests.exceptions.ConnectionError:
                 if attempt < 2:
                     time.sleep(2)
@@ -203,22 +223,24 @@ class TelegramInterface:
 
     def send_trade_open(self, trade: dict):
         direction_emoji = "🟢" if trade.get("direction") in ("buy", "long") else "🔴"
+        e = self._esc
         self.send(
             f"{direction_emoji} <b>TRADE OPENED</b>\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"Symbol : {trade.get('symbol')}\n"
-            f"Side   : {trade.get('direction', '').upper()}\n"
-            f"Grade  : {trade.get('grade', '?')}\n"
-            f"Entry  : {trade.get('entry_price')}\n"
-            f"SL     : {trade.get('current_sl')}\n"
-            f"TP1    : {trade.get('tp1_price')}\n"
-            f"TP     : {trade.get('current_tp')}\n"
-            f"Risk   : {trade.get('risk_pct', '?')}%\n"
+            f"Symbol : {e(trade.get('symbol'))}\n"
+            f"Side   : {e(str(trade.get('direction', '')).upper())}\n"
+            f"Grade  : {e(trade.get('grade', '?'))}\n"
+            f"Entry  : {e(trade.get('entry_price'))}\n"
+            f"SL     : {e(trade.get('current_sl'))}\n"
+            f"TP1    : {e(trade.get('tp1_price'))}\n"
+            f"TP     : {e(trade.get('current_tp'))}\n"
+            f"Risk   : {e(trade.get('risk_pct', '?'))}%\n"
             f"Mode   : {'📄 PAPER' if trade.get('is_paper', True) else '💰 LIVE'}"
         )
 
     def send_trade_close(self, trade: dict):
         r = trade.get("r_multiple", 0)
+        e = self._esc
         if r > 0:
             emoji = "✅"
             result = f"+{r:.2f}R WIN"
@@ -232,42 +254,45 @@ class TelegramInterface:
         self.send(
             f"{emoji} <b>TRADE CLOSED</b>\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"Symbol : {trade.get('symbol')}\n"
-            f"Result : {result}\n"
-            f"Outcome: {trade.get('outcome')}\n"
-            f"Entry  : {trade.get('entry_price')}\n"
-            f"Exit   : {trade.get('exit_price')}\n"
-            f"Held   : {trade.get('hold_duration_h', 0):.1f}h"
+            f"Symbol : {e(trade.get('symbol'))}\n"
+            f"Result : {e(result)}\n"
+            f"Outcome: {e(trade.get('outcome'))}\n"
+            f"Entry  : {e(trade.get('entry_price'))}\n"
+            f"Exit   : {e(trade.get('exit_price'))}\n"
+            f"Held   : {float(trade.get('hold_duration_h', 0) or 0):.1f}h"
         )
 
     def send_tp_extension(self, symbol: str, old_tp: float,
                            new_tp: float, reason: str):
+        e = self._esc
         self.send(
             f"📈 <b>TP EXTENDED</b>\n"
-            f"Symbol : {symbol}\n"
-            f"Old TP : {old_tp}\n"
-            f"New TP : {new_tp}\n"
-            f"Reason : {reason}"
+            f"Symbol : {e(symbol)}\n"
+            f"Old TP : {e(old_tp)}\n"
+            f"New TP : {e(new_tp)}\n"
+            f"Reason : {e(reason)}"
         )
 
     def send_partial_close(self, symbol: str, pct: float,
                             at_price: float, r_level: float,
                             remaining: float):
+        e = self._esc
         self.send(
             f"📊 <b>PARTIAL CLOSE</b>\n"
-            f"Symbol    : {symbol}\n"
-            f"Closed    : {pct:.0f}% at {at_price}\n"
+            f"Symbol    : {e(symbol)}\n"
+            f"Closed    : {pct:.0f}% at {e(at_price)}\n"
             f"R Level   : +{r_level:.1f}R\n"
             f"Remaining : {remaining:.1f}%"
         )
 
     def send_circuit_breaker(self, consecutive_days: int,
                               until: str, cooldown_h: int):
+        e = self._esc
         self.send(
             f"⚠️ <b>CIRCUIT BREAKER TRIGGERED</b>\n"
-            f"Consecutive losing days: {consecutive_days}\n"
-            f"Cooldown: {cooldown_h}h\n"
-            f"Resumes: {until}\n"
+            f"Consecutive losing days: {e(consecutive_days)}\n"
+            f"Cooldown: {e(cooldown_h)}h\n"
+            f"Resumes: {e(until)}\n"
             f"Half-size mode on re-entry.\n\n"
             f"Review your recent trades before resuming."
         )
@@ -281,41 +306,44 @@ class TelegramInterface:
         )
 
     def send_node_failover(self, from_node: str, to_node: str, reason: str):
+        e = self._esc
         self.send(
             f"🔄 <b>NODE FAILOVER</b>\n"
-            f"From : {from_node}\n"
-            f"To   : {to_node}\n"
-            f"Why  : {reason}"
+            f"From : {e(from_node)}\n"
+            f"To   : {e(to_node)}\n"
+            f"Why  : {e(reason)}"
         )
 
     def send_daily_summary(self, stats: dict):
         """Daily summary sent at 21:00 UTC."""
         from core.position_tracker import positions
         pos_count = positions.count()
+        e = self._esc
 
         self.send(
             f"📋 <b>DAILY SUMMARY</b>\n"
             f"━━━━━━━━━━━━━━━\n"
             f"Date     : {datetime.now(timezone.utc).strftime('%Y-%m-%d')}\n"
-            f"Day P&amp;L : {stats.get('today_pnl_pct', '0.00%')}\n"
-            f"Trades   : {stats.get('today_trades', 0)}\n"
+            f"Day P&amp;L : {e(stats.get('today_pnl_pct', '0.00%'))}\n"
+            f"Trades   : {e(stats.get('today_trades', 0))}\n"
             f"Open Pos : {pos_count}\n"
-            f"Streak   : {stats.get('streak_state', '?')}\n"
-            f"Risk Tmrw: {stats.get('current_risk_A+', '?')} (A+)\n"
+            f"Streak   : {e(stats.get('streak_state', '?'))}\n"
+            f"Risk Tmrw: {e(stats.get('current_risk_A+', '?'))} (A+)\n"
             f"CB Active: {'🔴 Yes' if stats.get('circuit_breaker') else '✅ No'}"
         )
 
     def send_weekly_summary(self, report: dict):
         """Weekly summary sent on Sunday."""
+        e = self._esc
         self.send(
             f"📊 <b>WEEKLY SUMMARY</b>\n"
             f"━━━━━━━━━━━━━━━\n"
-            f"Trades   : {report.get('trades', 0)}\n"
-            f"Win Rate : {report.get('win_rate', '?')}\n"
-            f"Expect   : {report.get('expectancy_r', '?')}\n"
-            f"P.Factor : {report.get('profit_factor', '?')}\n"
-            f"Best     : {report.get('best_trade', '?')}\n"
-            f"Worst    : {report.get('worst_trade', '?')}"
+            f"Trades   : {e(report.get('trades', 0))}\n"
+            f"Win Rate : {e(report.get('win_rate', '?'))}\n"
+            f"Expect   : {e(report.get('expectancy_r', '?'))}\n"
+            f"P.Factor : {e(report.get('profit_factor', '?'))}\n"
+            f"Best     : {e(report.get('best_trade', '?'))}\n"
+            f"Worst    : {e(report.get('worst_trade', '?'))}"
         )
 
     # ─────────────────────────────────────────────────────────────────────────

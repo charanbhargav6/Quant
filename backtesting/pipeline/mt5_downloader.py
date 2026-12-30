@@ -191,7 +191,9 @@ class MT5History:
             arr = self.mt5.copy_rates_range(sym, self.mt5.TIMEFRAME_M1, sf, st)
             if arr is not None: break
             time.sleep(0.5 * (attempt + 1))
-        if arr is None or len(arr) == 0:
+        if arr is None:
+            return None
+        if len(arr) == 0:
             return pd.DataFrame(columns=ds.M1_COLS)
         r = pd.DataFrame(arr)
         utc = self.clock.server_epoch_ms_to_utc(r["time"].to_numpy(dtype="int64") * 1000)
@@ -250,16 +252,28 @@ def download(crave_symbol, days, mode="ticks", progress=None, cancel=None, mt5=N
         for k, d in enumerate(need):
             if cancel(): raise Cancelled()
             m1, n_ticks, src = None, 0, "none"
+            tick_failed = False
+            m1_failed = False
             if mode == "ticks":
                 m1, n_ticks = h.fetch_day_ticks(sym, d, sm["point"])
-                src = "ticks"
+                if m1 is None:
+                    tick_failed = True
+                else:
+                    src = "ticks"
             if m1 is None or (len(m1) == 0 and mode == "ticks" and n_ticks == 0):
                 m1b = h.fetch_day_m1(sym, d, sm["point"])
-                if len(m1b): m1, src = m1b, "m1_rates"
+                if m1b is None:
+                    m1_failed = True
+                elif len(m1b):
+                    m1, src = m1b, "m1_rates"
             if m1 is None or len(m1) == 0:
-                st = "closed" if (d.weekday() >= 5 and not ds.is_crypto(crave_symbol)) else "empty"
-                meta["days"][d.isoformat()] = {"status": st, "source": "none", "bars": 0}
-                summary["empty"] += 1
+                if (tick_failed or m1_failed) and not (d.weekday() >= 5 and not ds.is_crypto(crave_symbol)):
+                    meta["days"][d.isoformat()] = {"status": "failed", "source": "none", "bars": 0}
+                    summary["failed"] += 1
+                else:
+                    st = "closed" if (d.weekday() >= 5 and not ds.is_crypto(crave_symbol)) else "empty"
+                    meta["days"][d.isoformat()] = {"status": st, "source": "none", "bars": 0}
+                    summary["empty"] += 1
             else:
                 ds.write_day(crave_symbol, d, m1, cache_dir)
                 meta["days"][d.isoformat()] = {"status": "ok", "source": src, "bars": int(len(m1)), "ticks": int(n_ticks)}

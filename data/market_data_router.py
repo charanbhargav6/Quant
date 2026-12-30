@@ -64,7 +64,7 @@ CACHE_TTL = {
 class MarketDataRouter:
 
     def __init__(self):
-        self._cache_timestamps: dict = {}   # (symbol, tf) → last_fetch UTC
+        self._cache_timestamps: dict = {}   # (symbol, tf, limit) → last_fetch UTC
 
     # ─────────────────────────────────────────────────────────────────────────
     # MAIN OHLCV ENTRY POINT
@@ -90,46 +90,47 @@ class MarketDataRouter:
         inst     = get_instrument(symbol)
         exchange = inst.get("exchange", "yfinance")
         asset    = get_asset_class(symbol)
+        eff_limit = max(1, int(limit))
+        min_needed = eff_limit if eff_limit <= 10 else max(1, min(int(eff_limit * 0.9), eff_limit - 10))
 
         # ── Step 1: Database cache ─────────────────────────────────────────
-        if not force_fresh and self._is_cache_fresh(symbol, timeframe):
+        if not force_fresh and self._is_cache_fresh(symbol, timeframe, limit=eff_limit):
             try:
                 from core.database_manager import db
-                cached = db.get_cached_ohlcv(symbol, timeframe, limit=limit)
-                # FIX: Ensure cache has at least the requested limit (or very close to it)
-                # Previously, if bias_engine fetched 50 rows, it poisoned the cache for trading_loop needing 250
-                if cached is not None and len(cached) >= min(limit * 0.9, limit - 10):
+                cached = db.get_cached_ohlcv(symbol, timeframe, limit=eff_limit)
+                if cached is not None and len(cached) >= min_needed:
                     logger.debug(f"[DataRouter] Cache hit: {symbol} {timeframe} (rows={len(cached)})")
                     return cached
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug(f"[DataRouter] Cache read failed {symbol} {timeframe}: {e}")
 
         # ── Step 2: WebSocket (live instruments) ──────────────────────────
-        ws_df = self._try_websocket(symbol, timeframe, limit)
-        if ws_df is not None and len(ws_df) >= 20:
-            self._write_cache(symbol, timeframe, ws_df)
+        ws_df = self._try_websocket(symbol, timeframe, eff_limit)
+        if ws_df is not None and len(ws_df) >= max(min_needed, min(20, eff_limit)):
+            self._write_cache(symbol, timeframe, ws_df, limit=eff_limit)
             return ws_df
 
         # ── Step 3: Primary source ────────────────────────────────────────
         df = None
         if exchange == "mt5":
-            df = self._fetch_mt5(symbol, timeframe, limit)
+            df = self._fetch_mt5(symbol, timeframe, eff_limit)
         elif exchange == "binance":
-            df = self._fetch_binance(symbol, timeframe, limit)
+            df = self._fetch_binance(symbol, timeframe, eff_limit)
         elif exchange == "zerodha":
-            df = self._fetch_zerodha(symbol, timeframe, limit, inst)
+            df = self._fetch_zerodha(symbol, timeframe, eff_limit, inst)
         elif exchange == "alpaca":
-            df = self._fetch_alpaca(symbol, timeframe, limit, asset)
+            df = self._fetch_alpaca(symbol, timeframe, eff_limit, asset)
         elif exchange == "yfinance":
-            df = self._fetch_yfinance(symbol, timeframe, limit)
+            df = self._fetch_yfinance(symbol, timeframe, eff_limit)
 
         # ── Step 4: Fallback ──────────────────────────────────────────────
-        if df is None or len(df) < 10:
-            df = self._fetch_fallback(symbol, timeframe, limit, exchange, asset)
+        min_valid = min(10, eff_limit)
+        if df is None or len(df) < min_valid:
+            df = self._fetch_fallback(symbol, timeframe, eff_limit, exchange, asset)
 
         # ── Step 5: Cache result ──────────────────────────────────────────
-        if df is not None and len(df) >= 10:
-            self._write_cache(symbol, timeframe, df)
+        if df is not None and len(df) >= min_valid:
+            self._write_cache(symbol, timeframe, df, limit=eff_limit)
             logger.debug(
                 f"[DataRouter] Fetched {len(df)} candles: "
                 f"{symbol} {timeframe} from {exchange}"
@@ -244,7 +245,7 @@ class MarketDataRouter:
             days       = max(7, int(total_mins / (24 * 60)) + 5)
             days       = min(days, 729)
 
-            end   = datetime.now()
+            end   = datetime.now(timezone.utc)
             start = end - timedelta(days=days)
             df    = yf.download(symbol, start=start, end=end,
                                  interval=interval, progress=False)
@@ -329,23 +330,29 @@ class MarketDataRouter:
     # CACHE MANAGEMENT
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _is_cache_fresh(self, symbol: str, timeframe: str) -> bool:
-        """Check if cached data is within TTL."""
-        key       = (symbol, timeframe)
-        last_ts   = self._cache_timestamps.get(key)
-        if not last_ts:
-            return False
+    def _is_cache_fresh(self, symbol: str, timeframe: str, limit: int = 250) -> bool:
+        """Check if cached data covering at least `limit` bars is within TTL."""
         ttl_mins = CACHE_TTL.get(timeframe, 30)
-        age_mins = (datetime.now(timezone.utc) - last_ts).total_seconds() / 60
-        return age_mins < ttl_mins
+        now = datetime.now(timezone.utc)
+        req_limit = max(1, int(limit))
+        for k, last_ts in self._cache_timestamps.items():
+            if not isinstance(k, tuple) or len(k) < 2:
+                continue
+            ksym, ktf = k[0], k[1]
+            klim = int(k[2]) if len(k) >= 3 else req_limit
+            if ksym == symbol and ktf == timeframe and klim >= req_limit:
+                if (now - last_ts).total_seconds() / 60 < ttl_mins:
+                    return True
+        return False
 
     def _write_cache(self, symbol: str, timeframe: str,
-                      df: pd.DataFrame):
-        """Write to DB cache and update timestamp."""
+                      df: pd.DataFrame, limit: Optional[int] = None):
+        """Write to DB cache and update (symbol, timeframe, limit) timestamp."""
         try:
             from core.database_manager import db
             db.cache_ohlcv(symbol, timeframe, df)
-            self._cache_timestamps[(symbol, timeframe)] = datetime.now(timezone.utc)
+            cached_limit = max(int(limit or 0), len(df))
+            self._cache_timestamps[(symbol, timeframe, cached_limit)] = datetime.now(timezone.utc)
         except Exception as e:
             logger.debug(f"[DataRouter] Cache write failed {symbol}: {e}")
 
@@ -414,8 +421,8 @@ class MarketDataRouter:
     def get_status(self) -> dict:
         cached_count = len(self._cache_timestamps)
         fresh_count  = sum(
-            1 for (sym, tf) in self._cache_timestamps
-            if self._is_cache_fresh(sym, tf)
+            1 for k in self._cache_timestamps
+            if self._is_cache_fresh(k[0], k[1], k[2] if len(k) >= 3 else 250)
         )
         return {
             "cached_symbols": cached_count,

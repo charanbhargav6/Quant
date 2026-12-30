@@ -27,7 +27,7 @@ import json
 import uuid
 import logging
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Tuple
 
@@ -346,15 +346,16 @@ class DatabaseManager:
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         """Execute a write statement."""
-        conn = self._get_conn()
-        try:
-            cur = conn.execute(sql, params)
-            conn.commit()
-            return cur
-        except Exception as e:
-            conn.rollback()
-            logger.error(f"[DB] Execute error: {e} | SQL: {sql[:100]}")
-            raise
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                cur = conn.execute(sql, params)
+                conn.commit()
+                return cur
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"[DB] Execute error: {e} | SQL: {sql[:100]}")
+                raise
 
     def query(self, sql: str, params: tuple = ()) -> List[Dict]:
         """Execute a read query, return list of dicts."""
@@ -566,43 +567,50 @@ class DatabaseManager:
         """Save a closed trade to the database."""
         
         # User requested zero dummy data to be stored.
-        trade_id = trade.get("trade_id", str(uuid.uuid4())[:8])
+        trade_id = str(trade.get("trade_id") or "").strip() or str(uuid.uuid4())[:8]
+        sl_val = trade.get("stop_loss", trade.get("original_sl", trade.get("current_sl")))
+        stop_loss = float(sl_val) if sl_val is not None else 0.0
+        lot_raw = trade.get("lot_size") if trade.get("lot_size") is not None else trade.get("volume", 0.0)
+        lot_size = float(lot_raw) if lot_raw is not None else 0.0
+        entry_price = float(trade.get("entry_price") or 0.0)
+        open_time = trade.get("open_time") or trade.get("close_time") or datetime.now(timezone.utc).isoformat()
         try:
             notes_blob = dict(trade.get("notes") or {}) if isinstance(trade.get("notes"), dict) else {"raw": trade.get("notes")}
             if trade.get("strategy_id") and "strategy_id" not in notes_blob:
                 notes_blob["strategy_id"] = trade.get("strategy_id")
-            self.execute("""
-                INSERT OR REPLACE INTO trades (
-                    trade_id, symbol, direction, entry_price, exit_price,
-                    stop_loss, tp1_price, tp2_price, lot_size, r_multiple,
-                    outcome, grade, confidence, exchange, is_paper,
-                    open_time, close_time, hold_duration_h, pnl_pct, node,
-                    strategy_id, notes
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, (
-                trade.get("trade_id"),
-                trade.get("symbol"),
-                trade.get("direction"),
-                trade.get("entry_price"),
-                trade.get("exit_price"),
-                trade.get("stop_loss", trade.get("original_sl", trade.get("current_sl"))),
-                trade.get("tp1_price"),
-                trade.get("tp2_price"),
-                trade.get("lot_size"),
-                trade.get("r_multiple"),
-                trade.get("outcome"),
-                trade.get("grade"),
-                trade.get("confidence"),
-                trade.get("exchange"),
-                1 if trade.get("is_paper", True) else 0,
-                trade.get("open_time"),
-                trade.get("close_time"),
-                trade.get("hold_duration_h"),
-                trade.get("pnl_pct"),
-                trade.get("node"),
-                trade.get("strategy_id"),
-                json.dumps(notes_blob),
-            ))
+            with self._write_lock:
+                self.execute("""
+                    INSERT OR REPLACE INTO trades (
+                        trade_id, symbol, direction, entry_price, exit_price,
+                        stop_loss, tp1_price, tp2_price, lot_size, r_multiple,
+                        outcome, grade, confidence, exchange, is_paper,
+                        open_time, close_time, hold_duration_h, pnl_pct, node,
+                        strategy_id, notes
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """, (
+                    trade_id,
+                    trade.get("symbol") or "",
+                    trade.get("direction") or "",
+                    entry_price,
+                    trade.get("exit_price"),
+                    stop_loss,
+                    trade.get("tp1_price"),
+                    trade.get("tp2_price"),
+                    lot_size,
+                    trade.get("r_multiple"),
+                    trade.get("outcome"),
+                    trade.get("grade"),
+                    trade.get("confidence"),
+                    trade.get("exchange"),
+                    1 if trade.get("is_paper", True) else 0,
+                    open_time,
+                    trade.get("close_time"),
+                    trade.get("hold_duration_h"),
+                    trade.get("pnl_pct"),
+                    trade.get("node"),
+                    trade.get("strategy_id"),
+                    json.dumps(notes_blob),
+                ))
             self._mirror_cloud("push_trade", trade)
             return True
         except Exception as e:
@@ -759,47 +767,55 @@ class DatabaseManager:
                     df) -> int:
         """
         Cache OHLCV data to avoid repeated API calls.
-        Returns number of rows inserted.
-
-        PRIORITY 3: Uses executemany() instead of row-by-row INSERT.
-        Batches all rows into a single transaction = 10-50× faster.
-        Critical at 06:30 UTC when bias engine writes 100+ candles per symbol.
+        Upserts on (symbol, timeframe, time) so forming/updated candles refresh cleanly.
+        Returns number of rows upserted.
         """
         import pandas as pd
-        conn = self._get_conn()
-        try:
-            # Build batch of tuples — one pass through DataFrame
-            rows = []
-            for _, row in df.iterrows():
-                t = row["time"]
-                t = t.isoformat() if hasattr(t, "isoformat") else str(t)
-                rows.append((
-                    symbol, timeframe, t,
-                    float(row["open"]), float(row["high"]),
-                    float(row["low"]),  float(row["close"]),
-                    float(row.get("volume", 0)),
-                ))
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                rows = []
+                for _, row in df.iterrows():
+                    raw_t = row["time"]
+                    ts = pd.Timestamp(raw_t)
+                    if ts.tzinfo is None:
+                        ts = ts.tz_localize("UTC")
+                    else:
+                        ts = ts.tz_convert("UTC")
+                    t = ts.isoformat()
+                    rows.append((
+                        symbol, timeframe, t,
+                        float(row["open"]), float(row["high"]),
+                        float(row["low"]),  float(row["close"]),
+                        float(row.get("volume", 0)),
+                    ))
 
-            if not rows:
+                if not rows:
+                    return 0
+
+                conn.executemany(
+                    """INSERT INTO ohlcv
+                       (symbol, timeframe, time, open, high, low, close, volume)
+                       VALUES (?,?,?,?,?,?,?,?)
+                       ON CONFLICT(symbol, timeframe, time) DO UPDATE SET
+                           open=excluded.open,
+                           high=excluded.high,
+                           low=excluded.low,
+                           close=excluded.close,
+                           volume=excluded.volume""",
+                    rows,
+                )
+                conn.commit()
+                inserted = len(rows)
+                logger.debug(
+                    f"[DB] cache_ohlcv: {inserted} rows for {symbol} {timeframe} "
+                    f"(executemany upsert)"
+                )
+                return inserted
+            except Exception as e:
+                conn.rollback()
+                logger.error(f"[DB] cache_ohlcv failed: {e}")
                 return 0
-
-            conn.executemany(
-                """INSERT OR IGNORE INTO ohlcv
-                   (symbol, timeframe, time, open, high, low, close, volume)
-                   VALUES (?,?,?,?,?,?,?,?)""",
-                rows,
-            )
-            conn.commit()
-            inserted = len(rows)
-            logger.debug(
-                f"[DB] cache_ohlcv: {inserted} rows for {symbol} {timeframe} "
-                f"(executemany batch)"
-            )
-            return inserted
-        except Exception as e:
-            conn.rollback()
-            logger.error(f"[DB] cache_ohlcv failed: {e}")
-            return 0
 
     def get_cached_ohlcv(self, symbol: str, timeframe: str,
                           limit: int = 500):
@@ -809,15 +825,17 @@ class DatabaseManager:
         """
         try:
             import pandas as pd
+            eff_limit = max(1, int(limit))
             rows = self.query("""
                 SELECT time, open, high, low, close, volume
                 FROM ohlcv
                 WHERE symbol=? AND timeframe=?
-                ORDER BY time DESC
+                ORDER BY julianday(time) DESC, time DESC
                 LIMIT ?
-            """, (symbol, timeframe, limit))
+            """, (symbol, timeframe, eff_limit))
 
-            if len(rows) < 20:
+            min_rows = min(eff_limit, 1) if eff_limit < 20 else 20
+            if len(rows) < min_rows:
                 return None
 
             df = pd.DataFrame(rows)
@@ -946,10 +964,11 @@ class DatabaseManager:
         Delete OHLCV cache older than keep_days.
         Keeps database lean — phone storage is limited.
         """
+        cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=int(keep_days))).isoformat()
         deleted = self.execute("""
             DELETE FROM ohlcv
-            WHERE time < datetime('now', ?)
-        """, (f"-{keep_days} days",)).rowcount
+            WHERE julianday(time) < julianday(?)
+        """, (cutoff_iso,)).rowcount
         logger.info("[DB] Pruned {deleted} old OHLCV rows.".format(deleted=deleted))
         return deleted
 

@@ -7,6 +7,7 @@ M1 columns (all UTC, BID-based like MT5 bars):
 import hashlib, json, os, re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 import numpy as np
 import pandas as pd
 from . import settings as S
@@ -110,11 +111,26 @@ def compute_dataset_hash(bars: pd.DataFrame) -> str:
     return h.hexdigest()[:16]
 
 # ── generic OHLCV resampling & CSV/Parquet loader ────────────────────────────
-def _shift_to_broker_clock(ts: pd.Series) -> pd.Series:
+def _shift_to_broker_clock(ts: pd.Series, winter=None, rule=None) -> pd.Series:
     from .mt5_downloader import ServerClock
-    clk = ServerClock()
+    clk = ServerClock(winter=winter, rule=rule)
     offs = clk.offset_hours(ts)
     return ts + pd.to_timedelta(offs, unit="h")
+
+
+def _broker_day_open_utc(srv_days: pd.Series, winter=None, rule=None) -> pd.Series:
+    """Inverse of _shift_to_broker_clock for server midnight timestamps -> exact UTC open."""
+    from .mt5_downloader import ServerClock
+    clk = ServerClock(winter=winter, rule=rule)
+    srv_naive = pd.to_datetime(srv_days)
+    if getattr(srv_naive.dt, "tz", None) is not None:
+        srv_naive = srv_naive.dt.tz_localize(None)
+    approx = srv_naive.dt.tz_localize("UTC") - pd.to_timedelta(float(clk.winter), unit="h")
+    dst = clk._dst_utc(approx)
+    utc = approx - pd.to_timedelta(dst.astype(float), unit="h")
+    # Second pass handles exact DST fall-back / spring-forward boundary
+    dst2 = clk._dst_utc(utc)
+    return approx - pd.to_timedelta(dst2.astype(float), unit="h")
 
 def _fill_zero_spreads(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     """
@@ -160,7 +176,8 @@ def _fill_zero_spreads(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     }
 
 
-def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> pd.DataFrame:
+def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc",
+                    winter=None, rule=None) -> pd.DataFrame:
     """Resample OHLCV+spread DataFrame upward cleanly to `minutes`."""
     if bars.empty:
         return pd.DataFrame(columns=["time", "open", "high", "low", "close", "volume",
@@ -188,11 +205,10 @@ def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> p
 
     # Broker D1 alignment shifts UTC -> server time before calendar-day aggregation
     if minutes == 1440 and d1_mode == "broker":
-        srv = _shift_to_broker_clock(x["time"])
+        srv = _shift_to_broker_clock(x["time"], winter=winter, rule=rule)
         x["_grp"] = srv.dt.floor("D")
         g = x.groupby("_grp", sort=True)
         out = pd.DataFrame({
-            "time": g["time"].first(),
             "open": g["open"].first(), "high": g["high"].max(), "low": g["low"].min(),
             "close": g["close"].last(), "volume": g[vol_col].sum(),
             "spread_max": g["_sm_v"].max(), "real_volume": g["real_volume"].sum(),
@@ -201,7 +217,9 @@ def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> p
         sw = (x["_sp_v"].fillna(0.0) * w).groupby(x["_grp"]).sum()
         ws = w.groupby(x["_grp"]).sum()
         out["spread"] = (sw / ws.replace(0, np.nan)).fillna(x.groupby("_grp")["_sp_v"].mean())
-        out = out.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+        out = out.dropna(subset=["open", "high", "low", "close"])
+        out.insert(0, "time", _broker_day_open_utc(pd.Series(out.index), winter=winter, rule=rule).to_numpy())
+        out = out.reset_index(drop=True)
         out, _ = _fill_zero_spreads(out)
         return out
 
@@ -222,10 +240,11 @@ def _resample_ohlcv(bars: pd.DataFrame, minutes: int, d1_mode: str = "utc") -> p
     out, _ = _fill_zero_spreads(out)
     return out
 
-def build_bars(m1: pd.DataFrame, minutes: int = None, d1_mode: str = "utc") -> pd.DataFrame:
+def build_bars(m1: pd.DataFrame, minutes: int = None, d1_mode: str = "utc",
+               winter=None, rule=None) -> pd.DataFrame:
     """M1 -> N-minute bars. volume = tick count (MT5 'volume' for FX/CFD is tick volume)."""
     minutes = int(minutes or S.BAR_MINUTES)
-    return _resample_ohlcv(m1, minutes, d1_mode=d1_mode)
+    return _resample_ohlcv(m1, minutes, d1_mode=d1_mode, winter=winter, rule=rule)
 
 def _infer_point_size(df: pd.DataFrame, symbol: str = "") -> float:
     """Infer MT5 point tick size (10^-digits) from OHLC decimal precision & scale."""
@@ -251,7 +270,8 @@ def _infer_point_size(df: pd.DataFrame, symbol: str = "") -> float:
 def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
                     contract_size: float = None, spread_default: float = 0.0,
                     d1_mode: str = None, spread_units: str = "auto",
-                    point: float = None) -> tuple[pd.DataFrame, dict, dict]:
+                    point: float = None,
+                    allow_zero_spread: Optional[bool] = None) -> tuple[pd.DataFrame, dict, dict]:
     """Generic CSV / CSV.GZ / Parquet / MT5-export loader supporting points vs price spreads."""
     p = Path(path)
     if not p.exists():
@@ -286,6 +306,7 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
             pd.Series(0.0, index=raw.index)
         )
         raw["volume"] = pd.to_numeric(vsrc, errors="coerce").fillna(0.0)
+    has_spread_col = ("spread" in raw.columns) or ("spread_mean" in raw.columns)
     if "spread" not in raw.columns:
         ssrc = raw["spread_mean"] if "spread_mean" in raw.columns else pd.Series(float(spread_default), index=raw.index)
         raw["spread"] = pd.to_numeric(ssrc, errors="coerce").fillna(float(spread_default))
@@ -343,12 +364,21 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
     else:
         inferred_min = int(target_minutes or S.BAR_MINUTES)
     eff_min = int(target_minutes or inferred_min)
+    eff_d1 = d1_mode or S.D1_ROLLOVER_MODE
     if eff_min < inferred_min:
         raise ValueError(f"Cannot downsample {inferred_min}m file to finer {eff_min}m bars")
     if target_minutes and eff_min > inferred_min:
-        df = _resample_ohlcv(df, eff_min, d1_mode=d1_mode or S.D1_ROLLOVER_MODE)
+        df = _resample_ohlcv(
+            df, eff_min, d1_mode=eff_d1,
+            winter=cached_meta.get("server_utc_offset_winter"),
+            rule=cached_meta.get("server_dst_rule"),
+        )
     start_d, end_d = df["time"].iloc[0].date(), df["time"].iloc[-1].date()
-    q = quality_report(df, symbol, start_d, end_d, bar_minutes=eff_min)
+    eff_allow_zero = (not has_spread_col and float(spread_default) == 0.0) if allow_zero_spread is None else bool(allow_zero_spread)
+    q = quality_report(
+        df, symbol, start_d, end_d, bar_minutes=eff_min,
+        allow_zero_spread=eff_allow_zero, d1_mode=eff_d1,
+    )
     dhash = compute_dataset_hash(df)
     meta = {
         "symbol": symbol, "source_file": str(p), "native_minutes": inferred_min,
@@ -359,7 +389,9 @@ def load_ohlcv_file(path, symbol: str = "CUSTOM", target_minutes: int = None,
     }
     return df, q, meta
 
-def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_minutes: int = None) -> dict:
+def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date,
+                   bar_minutes: int = None, allow_zero_spread: bool = False,
+                   d1_mode: str = "utc") -> dict:
     """Honest data-quality summary. `coverage` = share of expected trading sessions with usable bars."""
     bar_minutes = int(bar_minutes or S.BAR_MINUTES)
     crypto = is_crypto(sym)
@@ -369,17 +401,22 @@ def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_min
     if bars.empty:
         return {"ok": False, "coverage": 0.0, "bars": 0, "expected_days": len(exp_days), "reason": "no data"}
 
-    t = bars["time"]
+    t = pd.to_datetime(bars["time"], utc=True)
     if bar_minutes >= 10080:
-        # Weekly bars: compare ISO (year, week) buckets rather than per-day counts
-        iso_exp = {(d.isocalendar()[0], d.isocalendar()[1]) for d in exp_days}
-        iso_have = set(zip(t.dt.isocalendar().year.astype(int), t.dt.isocalendar().week.astype(int)))
+        # Weekly bars: W-SUN (label="left") stamps bars on Sunday 00:00 UTC for the Mon-Fri week starting next day
+        iso_exp = {
+            (d + timedelta(days=1 if d.weekday() == 6 else 0)).isocalendar()[:2]
+            for d in exp_days
+        }
+        t_wk = t + pd.to_timedelta((t.dt.weekday == 6).astype(int), unit="D")
+        iso_have = set(zip(t_wk.dt.isocalendar().year.astype(int), t_wk.dt.isocalendar().week.astype(int)))
         cov = len(iso_exp & iso_have) / max(1, len(iso_exp))
         exp_count, have_count = len(iso_exp), len(iso_exp & iso_have)
         min_total_bars = max(4, min(20, exp_count // 2))
     elif bar_minutes >= 1440:
         # Daily bars: 1 bar per active session day is full coverage
-        have_days = set(t.dt.date)
+        t_eff = _shift_to_broker_clock(t) if d1_mode == "broker" else t
+        have_days = set(t_eff.dt.date)
         cov = len(have_days & set(exp_days)) / max(1, len(exp_days))
         exp_count, have_count = len(exp_days), len(have_days & set(exp_days))
         min_total_bars = max(15, min(60, exp_count // 2))
@@ -401,27 +438,49 @@ def quality_report(bars: pd.DataFrame, sym: str, start: date, end: date, bar_min
     # a gap is suspicious if it exceeds gap_limit_min and is NOT a weekend/holiday closure
     wk = (t.dt.dayofweek.isin([4, 5, 6]) | (t.shift(1).dt.dayofweek == 4))
     bad = gaps[(gaps > gap_limit_min) & ~wk] if not crypto else gaps[gaps > gap_limit_min]
-    sp = bars["spread"]
+    sp = pd.to_numeric(bars["spread"], errors="coerce").fillna(0.0) if "spread" in bars.columns else pd.Series(0.0, index=bars.index)
     med = float(sp[sp > 0].median()) if (sp > 0).any() else 0.0
-    vol_kind = "real" if bars["real_volume"].sum() > 0 else "tick_count"
+    zero_sp_pct = round(float((sp <= 0).mean() * 100), 2)
+    dup_times = int(t.duplicated().sum())
+    ohlc_violations = int(((bars["high"] < bars[["open", "close"]].max(axis=1) - 1e-12) |
+                           (bars["low"] > bars[["open", "close"]].min(axis=1) + 1e-12)).sum())
+    vol_kind = "real" if ("real_volume" in bars.columns and bars["real_volume"].sum() > 0) else "tick_count"
+
+    reasons = []
+    if cov < S.MIN_COVERAGE or len(bars) <= min_total_bars:
+        reasons.append(f"insufficient coverage/bars (cov={cov:.3f}, bars={len(bars)}/{min_total_bars})")
+    if ohlc_violations > 0:
+        reasons.append(f"ohlc_violations={ohlc_violations}")
+    if dup_times > 0:
+        reasons.append(f"dup_times={dup_times}")
+    if (not allow_zero_spread) and zero_sp_pct >= 99.9:
+        reasons.append(f"all-zero spread ({zero_sp_pct}%)")
+
     return {
-        "ok": cov >= S.MIN_COVERAGE and len(bars) > min_total_bars,
+        "ok": len(reasons) == 0,
+        "reason": "; ".join(reasons) if reasons else "",
         "coverage": round(float(cov), 4), "bars": int(len(bars)),
         "first": t.iloc[0].isoformat(), "last": t.iloc[-1].isoformat(),
         "expected_days": exp_count, "days_with_data": have_count,
         "suspicious_gaps": int(len(bad)),
-        "dup_times": int(t.duplicated().sum()),
-        "zero_spread_pct": round(float((sp <= 0).mean() * 100), 2),
+        "dup_times": dup_times,
+        "zero_spread_pct": zero_sp_pct,
         "spread_median_price": med,
         "spread_outliers": int((sp > 20 * med).sum()) if med > 0 else 0,
         "volume_kind": vol_kind,
-        "ohlc_violations": int(((bars["high"] < bars[["open", "close"]].max(axis=1) - 1e-12) |
-                                (bars["low"] > bars[["open", "close"]].min(axis=1) + 1e-12)).sum()),
+        "ohlc_violations": ohlc_violations,
     }
 
-def _m1_window_sig(sym: str, start: date, end: date, cache_dir=None) -> str:
+def _m1_window_sig(sym: str, start: date, end: date, cache_dir=None, d1_mode: str = None) -> str:
     d = sym_dir(sym, cache_dir) / "M1"
+    meta = load_meta(sym, cache_dir)
+    winter = meta.get("server_utc_offset_winter")
+    if winter is None:
+        winter = S.SERVER_UTC_OFFSET_WINTER
+    rule = meta.get("server_dst_rule") or S.SERVER_DST_RULE
+    eff_d1 = d1_mode or S.D1_ROLLOVER_MODE
     h = hashlib.sha256()
+    h.update(f"clk:{winter}:{rule}:{eff_d1}|".encode("utf-8"))
     cur = start
     while cur <= end:
         for ext in ("parquet", "csv.gz"):
@@ -434,7 +493,8 @@ def _m1_window_sig(sym: str, start: date, end: date, cache_dir=None) -> str:
     return h.hexdigest()[:16]
 
 def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
-              start: date = None, bar_minutes: int = None, d1_mode: str = None):
+              start: date = None, bar_minutes: int = None, d1_mode: str = None,
+              allow_zero_spread: bool = False):
     """Return (bars, quality, meta) for the date window (using pre-cached resampled TF bars when M1 is unchanged)."""
     end = end or datetime.now(timezone.utc).date()
     if start is None:
@@ -444,6 +504,7 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
         days = (end - start).days
     eff_min = int(bar_minutes or S.BAR_MINUTES)
     eff_d1 = d1_mode or S.D1_ROLLOVER_MODE
+    meta = load_meta(sym, cache_dir)
 
     bars = None
     tf_dir = sym_dir(sym, cache_dir) / "TF"
@@ -451,7 +512,7 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
     stem = f"{eff_min}m_{eff_d1}_{start.isoformat()}_{end.isoformat()}"
     tf_path = tf_dir / f"{stem}.{ext}"
     sig_path = tf_dir / f"{stem}.sig"
-    m1_sig = _m1_window_sig(sym, start, end, cache_dir) if eff_min > 1 else None
+    m1_sig = _m1_window_sig(sym, start, end, cache_dir, d1_mode=eff_d1) if eff_min > 1 else None
     if m1_sig and tf_path.exists() and sig_path.exists():
         try:
             if sig_path.read_text(encoding="utf-8").strip() == m1_sig:
@@ -461,7 +522,11 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
 
     if bars is None:
         m1 = read_days(sym, start, end, cache_dir)
-        bars = build_bars(m1, minutes=eff_min, d1_mode=eff_d1)
+        bars = build_bars(
+            m1, minutes=eff_min, d1_mode=eff_d1,
+            winter=meta.get("server_utc_offset_winter"),
+            rule=meta.get("server_dst_rule"),
+        )
         if m1_sig and not bars.empty:
             try:
                 tf_dir.mkdir(parents=True, exist_ok=True)
@@ -473,10 +538,12 @@ def load_bars(sym: str, days: int = None, end: date = None, cache_dir=None,
             except Exception:
                 pass
 
-    meta = load_meta(sym, cache_dir)
     meta["data_hash"] = compute_dataset_hash(bars)
     meta["d1_mode"] = eff_d1
-    return bars, quality_report(bars, sym, start, end, bar_minutes=eff_min), meta
+    return bars, quality_report(
+        bars, sym, start, end, bar_minutes=eff_min,
+        allow_zero_spread=allow_zero_spread, d1_mode=eff_d1,
+    ), meta
 
 
 def load_econ_events(sym: str, start: date = None, end: date = None, impact_tiers=None):

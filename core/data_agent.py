@@ -208,7 +208,7 @@ class DataAgent:
                     return None
 
                 tf_map = {
-                    "1m": "1Min", "5m": "5Min", "15m": "15Min",
+                    "1m": "1Min", "5m": "5Min", "15m": "15Min", "30m": "30Min",
                     "1h": "1Hour", "4h": "4Hour", "1d": "1Day",
                     "1w": "1Week", "1wk": "1Week",
                 }
@@ -220,34 +220,42 @@ class DataAgent:
                 tf_mins = _TF_MINUTES.get(timeframe, 60)
                 start   = end - pd.Timedelta(minutes=limit * tf_mins)
 
-                try:
-                    bars = self.alpaca.get_bars(
-                        symbol, tf, start.isoformat(), end.isoformat(), limit=limit
-                    ).df
-                except Exception:
-                    # FIX: Only try new SDK if alpaca_stock_data exists
-                    if hasattr(self, 'alpaca_stock_data') and self.alpaca_stock_data:
-                        try:
-                            from alpaca.data.requests import StockBarsRequest
-                            from alpaca.data.timeframe import TimeFrame
-                            tf2_map = {
-                                "1Min": TimeFrame.Minute,
-                                "1Hour": TimeFrame.Hour,
-                                "1Day": TimeFrame.Day,
-                            }
-                            req  = StockBarsRequest(
-                                symbol_or_symbols=symbol,
-                                timeframe=tf2_map.get(tf, TimeFrame.Hour),
-                                start=start,
-                                limit=limit,
-                            )
-                            bars = self.alpaca_stock_data.get_stock_bars(req).df
-                        except Exception as e2:
-                            logger.debug(f"[DataAgent] Alpaca new SDK fallback failed: {e2}")
-                            return None
-                    else:
-                        logger.debug(f"[DataAgent] Alpaca legacy SDK bars failed, no new SDK available")
+                bars = None
+                if hasattr(self.alpaca, "get_bars"):
+                    try:
+                        bars = self.alpaca.get_bars(
+                            symbol, tf, start.isoformat(), end.isoformat(), limit=limit
+                        ).df
+                    except Exception as e1:
+                        logger.debug(f"[DataAgent] Alpaca legacy get_bars failed: {e1}")
+
+                if bars is None and hasattr(self, 'alpaca_stock_data') and self.alpaca_stock_data:
+                    try:
+                        from alpaca.data.requests import StockBarsRequest
+                        from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+                        tf2_map = {
+                            "1Min":  TimeFrame(1, TimeFrameUnit.Minute),
+                            "5Min":  TimeFrame(5, TimeFrameUnit.Minute),
+                            "15Min": TimeFrame(15, TimeFrameUnit.Minute),
+                            "30Min": TimeFrame(30, TimeFrameUnit.Minute),
+                            "1Hour": TimeFrame(1, TimeFrameUnit.Hour),
+                            "4Hour": TimeFrame(4, TimeFrameUnit.Hour),
+                            "1Day":  TimeFrame(1, TimeFrameUnit.Day),
+                            "1Week": TimeFrame(1, TimeFrameUnit.Week),
+                        }
+                        req = StockBarsRequest(
+                            symbol_or_symbols=symbol,
+                            timeframe=tf2_map.get(tf, TimeFrame.Hour),
+                            start=start,
+                            limit=limit,
+                        )
+                        bars = self.alpaca_stock_data.get_stock_bars(req).df
+                    except Exception as e2:
+                        logger.debug(f"[DataAgent] Alpaca new SDK stock bars failed: {e2}")
                         return None
+                elif bars is None:
+                    logger.debug("[DataAgent] Alpaca bars unavailable (no get_bars or alpaca_stock_data)")
+                    return None
 
                 if bars.empty:
                     return None
@@ -273,7 +281,7 @@ class DataAgent:
                     days = min(days, 729)
 
                     from datetime import timedelta as _td
-                    end_dt = datetime.now()
+                    end_dt = datetime.now(timezone.utc)
                     start_dt = end_dt - _td(days=days)
                     raw = yf.download(symbol, start=start_dt, end=end_dt,
                                        interval=interval, progress=False)
@@ -306,13 +314,21 @@ class DataAgent:
 
             # ── MT5 ──
             elif exchange == "mt5":
+                mt5_agent = None
                 try:
-                    from brokers.mt5_agent import get_mt5
-                    df = get_mt5().copy_rates_closed(symbol, timeframe, limit=limit)
+                    from brokers.mt5_agent import get_mt5, SYMBOL_MAP
+                    mt5_agent = get_mt5()
+                    df = mt5_agent.copy_rates_closed(symbol, timeframe, limit=limit)
                     if df is not None and not df.empty:
                         return df
+                    mt5_sym = mt5_agent._map_symbol(symbol)
                 except Exception as mt5_err:
                     logger.debug(f"[DataAgent] MT5Agent closed-bar fetch fallback: {mt5_err}")
+                    try:
+                        from brokers.mt5_agent import SYMBOL_MAP
+                        mt5_sym = SYMBOL_MAP.get(symbol, symbol)
+                    except Exception:
+                        mt5_sym = symbol
 
                 import MetaTrader5 as mt5
                 if not mt5.initialize():
@@ -324,14 +340,25 @@ class DataAgent:
                     "15m": mt5.TIMEFRAME_M15, "30m": getattr(mt5, "TIMEFRAME_M30", mt5.TIMEFRAME_M15),
                     "1h":  mt5.TIMEFRAME_H1,  "4h":  mt5.TIMEFRAME_H4,
                     "1d":  mt5.TIMEFRAME_D1,
+                    "1w":  getattr(mt5, "TIMEFRAME_W1", mt5.TIMEFRAME_D1),
+                    "1wk": getattr(mt5, "TIMEFRAME_W1", mt5.TIMEFRAME_D1),
                 }
                 tf    = tf_map.get(str(timeframe).lower(), mt5.TIMEFRAME_H1)
-                rates = mt5.copy_rates_from_pos(symbol, tf, 1, limit)  # start=1 excludes active forming bar
+                rates = mt5.copy_rates_from_pos(mt5_sym, tf, 1, limit)  # start=1 excludes active forming bar
                 if rates is None or len(rates) == 0:
                     return None
 
                 df = pd.DataFrame(rates)
-                df['time'] = pd.to_datetime(df['time'], unit='s')
+                raw_sec = df['time'].to_numpy(dtype='int64')
+                offset_s = int(getattr(mt5_agent, "_server_offset_s", 0) or 0) if mt5_agent else 0
+                if offset_s != 0:
+                    df['time'] = pd.to_datetime(raw_sec - offset_s, unit='s', utc=True)
+                else:
+                    try:
+                        from backtesting.pipeline.mt5_downloader import ServerClock
+                        df['time'] = ServerClock().server_epoch_ms_to_utc(raw_sec * 1000)
+                    except Exception:
+                        df['time'] = pd.to_datetime(raw_sec, unit='s', utc=True)
                 df = df[['time', 'open', 'high', 'low', 'close', 'tick_volume']].rename(
                     columns={'tick_volume': 'volume'}
                 )
