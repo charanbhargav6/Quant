@@ -342,7 +342,7 @@ def test_3_3_runner_portfolio_loads_aux_symbols_and_records_wfo_sens_detail(tmp_
         pd.DataFrame({
             "time": t, "open": o, "high": np.maximum(o, c) + px0 * 0.001,
             "low": np.minimum(o, c) - px0 * 0.0002, "close": c,
-            "volume": np.full(n, 200.0), "spread": np.zeros(n),
+            "volume": np.full(n, 200.0), "spread": np.full(n, px0 * 0.0001),
         }).to_csv(p, index=False)
 
     saw_aux = []

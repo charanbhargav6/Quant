@@ -64,12 +64,14 @@ from pathlib import Path
 from typing import Optional
 CRAVE_ROOT = os.environ.get('CRAVE_ROOT', str(Path(__file__).resolve().parent.parent))
 
+from config.config import STATE_DIR
+
 logger = logging.getLogger("crave.jarvis")
 
 # Cache sentiment so we don't spam the API on every signal
 # Sentiment is refreshed every 2 hours (markets move slowly at narrative level)
 _SENTIMENT_CACHE_MINS = 120
-_POSTMORTEM_DIR = Path(__file__).parent.parent / "State" / "postmortems"
+_POSTMORTEM_DIR = STATE_DIR / "postmortems"
 _POSTMORTEM_DIR.mkdir(parents=True, exist_ok=True)
 
 

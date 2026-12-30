@@ -33,10 +33,12 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import List, Dict, Optional
 
+from config.config import STATE_DIR
+
 logger = logging.getLogger("crave.autopsy")
 
-AUTOPSY_DIR  = Path(__file__).parent.parent / "State" / "autopsies"
-LESSONS_FILE = Path(__file__).parent.parent / "State" / "lessons.json"
+AUTOPSY_DIR  = STATE_DIR / "autopsies"
+LESSONS_FILE = STATE_DIR / "lessons.json"
 AUTOPSY_DIR.mkdir(parents=True, exist_ok=True)
 
 

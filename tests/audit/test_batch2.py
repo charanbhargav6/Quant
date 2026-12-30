@@ -358,7 +358,7 @@ def test_2_7_swap_sign_conservative_profile_reduces_net_r(tmp_path, monkeypatch)
         "low": np.full(n, 1.0980),
         "close": np.full(n, 1.1010),
         "volume": np.full(n, 100.0),
-        "spread": np.zeros(n),
+        "spread": np.full(n, 0.0001),
     })
     csv_path = tmp_path / "eurusd_1h.csv"
     df.to_csv(csv_path, index=False)

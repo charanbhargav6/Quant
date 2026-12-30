@@ -198,10 +198,16 @@ def test_news_sentinel_empty_asset_result_has_stable_schema(monkeypatch):
 
 
 def test_account_activate_launches_profile_specific_terminal(tmp_path, monkeypatch):
+    from cryptography.fernet import Fernet
     import quant_server as qs
     import brokers.mt5_agent as ma
+    import core.secrets_vault as sv
     from core.database_manager import DatabaseManager
     from core.secrets_vault import encrypt_secret
+
+    monkeypatch.setenv("ACCOUNT_ENCRYPTION_KEY", Fernet.generate_key().decode())
+    monkeypatch.setattr(sv, "_fernet", None)
+    monkeypatch.setattr(sv, "_fernet_key", None)
 
     db = DatabaseManager(db_path=str(tmp_path / "activate.db"))
     try:

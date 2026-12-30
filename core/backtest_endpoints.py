@@ -584,7 +584,8 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                     promoted_job_id=job_id,
                     promoted_at=now_iso,
                 )
-        note_path = S.ROOT / "State" / "promotion_suggestions.json"
+        from config.config import STATE_DIR as _CFG_STATE_DIR
+        note_path = _CFG_STATE_DIR / "promotion_suggestions.json"
         import datetime as _dt
         with _PROMO_LOCK:
             try:

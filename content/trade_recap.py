@@ -47,12 +47,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from config.config import STATE_DIR
+
 logger = logging.getLogger("crave.content")
 
-RECAP_DIR    = Path(__file__).parent.parent / "State" / "recaps"
+RECAP_DIR    = STATE_DIR / "recaps"
 RECAP_DIR.mkdir(parents=True, exist_ok=True)
 
-PUBLIC_DASH  = Path(__file__).parent.parent / "State" / "public_dashboard.html"
+PUBLIC_DASH  = STATE_DIR / "public_dashboard.html"
 
 
 class ContentFactory:

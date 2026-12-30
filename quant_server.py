@@ -3724,7 +3724,8 @@ def _build_optimizer_payload(sid: str, strategy_ids: list) -> tuple[dict, Option
     closed = db.get_recent_trades(limit=30) if db else []
     autopsies = []
     try:
-        aut_dir = Path(__file__).parent / "State" / "autopsies"
+        from config.config import STATE_DIR as _CFG_STATE_DIR
+        aut_dir = _CFG_STATE_DIR / "autopsies"
         for p in sorted(aut_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True)[:10]:
             autopsies.append(json.loads(p.read_text(encoding="utf-8")))
     except Exception:

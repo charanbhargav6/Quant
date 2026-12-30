@@ -35,6 +35,8 @@ atexit.register(_cleanup_pytest_iso)
 
 os.environ.setdefault("CRAVE_DISABLE_CLOUD_MIRROR", "1")
 os.environ.setdefault("CRAVE_NO_BG_THREADS", "1")
+# Override any .env CRAVE_API_TOKEN so non-auth route tests run unblocked; auth tests set via monkeypatch.
+os.environ["CRAVE_API_TOKEN"] = ""
 os.environ["BT_CACHE_DIR"] = str(_PYTEST_BT_DIR / "mt5_cache")
 os.environ["BT_RUNS_DIR"] = str(_PYTEST_BT_DIR / "backtests")
 os.environ["BT_DB_PATH"] = str(_PYTEST_BT_DIR / "backtest_runs.db")
@@ -70,6 +72,21 @@ _bt_settings.CACHE_DIR = _PYTEST_BT_DIR / "mt5_cache"
 _bt_settings.RUNS_DIR = _PYTEST_BT_DIR / "backtests"
 _bt_settings.DB_PATH = _PYTEST_BT_DIR / "backtest_runs.db"
 _bt_settings.CANDIDATES_FILE = _PYTEST_STATE_DIR / "strategy_candidates.json"
+
+import intelligence.trade_autopsy as _ta  # noqa: E402
+import content.trade_recap as _tr  # noqa: E402
+import intelligence.jarvis_llm as _jl  # noqa: E402
+
+_ta.AUTOPSY_DIR = _PYTEST_STATE_DIR / "autopsies"
+_ta.LESSONS_FILE = _PYTEST_STATE_DIR / "lessons.json"
+_ta.AUTOPSY_DIR.mkdir(parents=True, exist_ok=True)
+
+_tr.RECAP_DIR = _PYTEST_STATE_DIR / "recaps"
+_tr.PUBLIC_DASH = _PYTEST_STATE_DIR / "public_dashboard.html"
+_tr.RECAP_DIR.mkdir(parents=True, exist_ok=True)
+
+_jl._POSTMORTEM_DIR = _PYTEST_STATE_DIR / "postmortems"
+_jl._POSTMORTEM_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _make_live_order_blocker(target_name: str):
@@ -152,6 +169,7 @@ _install_live_order_guards()
 
 
 def pytest_runtest_setup(item):
+    os.environ["CRAVE_API_TOKEN"] = ""
     for mod_name in _GUARDED_MODULES:
         loaded = sys.modules.get(mod_name)
         if loaded is not None:
