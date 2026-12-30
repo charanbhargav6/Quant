@@ -114,12 +114,18 @@ class RiskAgent:
         Returns (allowed: bool, reason: str).
         Checks BOTH trailing drawdown AND daily loss limit.
         """
+        if current_equity is None or float(current_equity) <= 0:
+            return False, "Invalid current equity (<= 0)."
+        current_equity = float(current_equity)
+
         # FIX: Use NY session day instead of calendar day
         session_day = self._get_ny_session_day()
         if self._session_day_start != session_day:
-            self.daily_start_equity   = current_equity
-            self._session_day_start   = session_day
-            self.consecutive_losses   = 0
+            is_first_init = self._session_day_start is None
+            self.daily_start_equity = current_equity
+            self._session_day_start = session_day
+            if not is_first_init:
+                self.consecutive_losses = 0
             logger.info(f"[RiskAgent] New session day {session_day}. "
                         f"Daily baseline set to ${current_equity:,.2f}")
 
@@ -127,7 +133,7 @@ class RiskAgent:
         if self.equity_peak is None or current_equity > self.equity_peak:
             self.equity_peak = current_equity
 
-        dd_pct = (self.equity_peak - current_equity) / self.equity_peak
+        dd_pct = (self.equity_peak - current_equity) / self.equity_peak if self.equity_peak > 0 else 0.0
         if dd_pct >= self.max_account_drawdown:
             msg = (f"🚨 TRAILING DRAWDOWN BREACHED: {dd_pct*100:.2f}% "
                    f"from peak ${self.equity_peak:,.2f}")
@@ -402,10 +408,12 @@ class RiskAgent:
     # ─────────────────────────────────────────────────────────────────────────
 
     def log_trade_result(self, result: str, r_multiple: float):
+        if self._session_day_start is None:
+            self._session_day_start = self._get_ny_session_day()
         self.trade_log.append({
             "result":     result,
             "r_multiple": r_multiple,
-            "ts":         datetime.utcnow(),
+            "ts":         datetime.now(timezone.utc),
         })
 
         if result == "L":

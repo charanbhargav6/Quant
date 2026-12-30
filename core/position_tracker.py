@@ -45,14 +45,21 @@ class PositionTracker:
         from config.config import POSITIONS_FILE
         self.positions_file = Path(positions_file or POSITIONS_FILE)
         self._closed_ids_file = self.positions_file.parent / "closed_trade_ids.json"
+        self._pending_file = self.positions_file.with_name(f"{self.positions_file.stem}_pending.json")
+        self._equity_file = self.positions_file.with_name(f"{self.positions_file.stem}_equity.json")
         self._positions: Dict[str, dict] = {}
+        self._pending_orders: Dict[str, dict] = {}
         self._closed_ids: List[str] = []
+        self._current_equity: Optional[float] = None
+        self._peak_equity: Optional[float] = None
 
         # PRIORITY 1: RLock — re-entrant so partial_close can call update_sl
         # without deadlock. All methods that mutate _positions acquire this lock.
         self._lock = threading.RLock()
 
         self._load()
+        self._load_pending()
+        self._load_equity()
         self._load_closed_ids()
         logger.info(
             f"[Positions] Loaded {len(self._positions)} open position(s) "
@@ -112,6 +119,187 @@ class PositionTracker:
             tmp.replace(self._closed_ids_file)
         except Exception as e:
             logger.debug(f"[Positions] closed_ids save failed: {e}")
+
+    def _load_pending(self):
+        if self._pending_file.exists():
+            try:
+                data = json.loads(self._pending_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._pending_orders = data
+            except Exception as e:
+                logger.warning(f"[Positions] Pending load failed: {e}. Starting empty.")
+                self._pending_orders = {}
+        else:
+            self._pending_orders = {}
+
+    def _save_pending(self):
+        """Always called while holding self._lock."""
+        try:
+            self._pending_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._pending_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._pending_orders, indent=2), encoding="utf-8")
+            tmp.replace(self._pending_file)
+        except Exception as e:
+            logger.error(f"[Positions] Pending save failed: {e}")
+
+    def _load_equity(self):
+        if self._equity_file.exists():
+            try:
+                data = json.loads(self._equity_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    ce = data.get("current_equity")
+                    pe = data.get("peak_equity")
+                    self._current_equity = float(ce) if ce is not None else None
+                    self._peak_equity = float(pe) if pe is not None else None
+            except Exception:
+                pass
+
+    def _save_equity(self):
+        """Always called while holding self._lock."""
+        try:
+            self._equity_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._equity_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({
+                "current_equity": self._current_equity,
+                "peak_equity": self._peak_equity,
+            }), encoding="utf-8")
+            tmp.replace(self._equity_file)
+        except Exception as e:
+            logger.debug(f"[Positions] Equity save failed: {e}")
+
+    def update_equity(self, equity: float) -> None:
+        """Update tracked current and peak equity for drawdown calculations."""
+        if equity is None or float(equity) <= 0:
+            return
+        eq = float(equity)
+        with self._lock:
+            self._current_equity = eq
+            if self._peak_equity is None or eq > self._peak_equity:
+                self._peak_equity = eq
+            self._save_equity()
+
+    def get_current_equity(self) -> Optional[float]:
+        """Return latest tracked equity (or live MT5 equity if unset)."""
+        with self._lock:
+            if self._current_equity is not None and self._current_equity > 0:
+                return float(self._current_equity)
+        try:
+            from brokers.mt5_agent import get_mt5
+            ag = get_mt5()
+            if ag and ag.is_connected():
+                info = ag.get_account_info() or {}
+                eq = float(info.get("equity", 0) or 0)
+                if eq > 0:
+                    self.update_equity(eq)
+                    return eq
+        except Exception:
+            pass
+        return None
+
+    def get_peak_equity(self) -> Optional[float]:
+        """Return peak equity watermark (updating from current equity if higher)."""
+        cur = self.get_current_equity()
+        with self._lock:
+            if cur is not None and (self._peak_equity is None or cur > self._peak_equity):
+                self._peak_equity = cur
+                self._save_equity()
+            return float(self._peak_equity) if self._peak_equity is not None else cur
+
+    def add_pending(self, order: dict) -> str:
+        """Persist an unfilled pending limit/stop order until filled, cancelled, or expired."""
+        pending_id = order.get("pending_id") or str(uuid.uuid4())[:8].upper()
+        record = {
+            "pending_id":       pending_id,
+            "symbol":           order["symbol"],
+            "direction":        order["direction"],
+            "order_type":       order.get("order_type", "limit"),
+            "limit_price":      order.get("limit_price") or order.get("entry_price") or order.get("entry"),
+            "entry_price":      order.get("limit_price") or order.get("entry_price") or order.get("entry"),
+            "lot_size":         order["lot_size"],
+            "stop_loss":        order["stop_loss"],
+            "original_sl":      order.get("original_sl", order["stop_loss"]),
+            "take_profit_1":    order.get("take_profit_1"),
+            "take_profit_2":    order.get("take_profit_2") or order.get("take_profit"),
+            "take_profit":      order.get("take_profit_2") or order.get("take_profit"),
+            "grade":            order.get("grade", "A"),
+            "confidence_pct":   order.get("confidence_pct", 50),
+            "atr":              order.get("atr_value") or order.get("atr"),
+            "atr_value":        order.get("atr_value") or order.get("atr"),
+            "sl_multiplier":    order.get("sl_multiplier", 1.5),
+            "exchange":         order.get("exchange", "mt5"),
+            "is_paper":         order.get("is_paper", False),
+            "node":             order.get("node", "unknown"),
+            "strategy_id":      order.get("strategy_id", "unknown"),
+            "timeframe":        order.get("timeframe", "15m"),
+            "partial_stages":   order.get("partial_stages"),
+            "manage_dynamic_tp": order.get("manage_dynamic_tp", True),
+            "trail_atr_mult":   order.get("trail_atr_mult"),
+            "exit_stop_px":     order.get("exit_stop_px"),
+            "max_hold_bars":    order.get("max_hold_bars"),
+            "eod_flatten":      bool(order.get("eod_flatten", False)),
+            "allow_reversal":   bool(order.get("allow_reversal", False)),
+            "risk_pct":         order.get("risk_pct", 1.0),
+            "capital_risked":   order.get("capital_risked"),
+            "signal_id":        order.get("signal_id"),
+            "mt5_ticket":       order.get("mt5_ticket") or order.get("ticket"),
+            "order_ticket":     order.get("order_ticket") or order.get("mt5_ticket") or order.get("ticket"),
+            "account_login":    order.get("account_login"),
+            "account_id":       order.get("account_id"),
+            "pending_ttl_bars": int(order.get("pending_ttl_bars") or 10),
+            "placed_time":      order.get("placed_time") or datetime.now(timezone.utc).isoformat(),
+            "status":           "pending",
+        }
+        with self._lock:
+            self._pending_orders[pending_id] = record
+            self._save_pending()
+        logger.info(
+            f"[Positions] Pending added: {record['symbol']} {record['direction'].upper()} "
+            f"{record['order_type'].upper()} @ {record['limit_price']} | OrderTicket={record['order_ticket']} | ID={pending_id}"
+        )
+        return pending_id
+
+    def get_pending_orders(self) -> List[dict]:
+        with self._lock:
+            return list(self._pending_orders.values())
+
+    def remove_pending(self, pending_id: str) -> Optional[dict]:
+        with self._lock:
+            rec = self._pending_orders.pop(pending_id, None)
+            if rec is not None:
+                self._save_pending()
+            return rec
+
+    def promote_pending(self, pending_id: str, fill_price: float,
+                        mt5_ticket: Optional[int] = None,
+                        volume: Optional[float] = None) -> Optional[str]:
+        """Promote a filled pending order into an active open position."""
+        with self._lock:
+            rec = self._pending_orders.pop(pending_id, None)
+            if rec is None:
+                return None
+            self._save_pending()
+        payload = {
+            **rec,
+            "entry": float(fill_price),
+            "entry_price": float(fill_price),
+            "lot_size": float(volume) if (volume and float(volume) > 0) else rec["lot_size"],
+            "mt5_ticket": int(mt5_ticket) if mt5_ticket else rec.get("mt5_ticket"),
+            "ticket": int(mt5_ticket) if mt5_ticket else rec.get("mt5_ticket"),
+        }
+        payload.pop("trade_id", None)
+        return self.open(payload)
+
+    def has_pending_order(self, symbol: str, strategy_id: Optional[str] = None) -> bool:
+        with self._lock:
+            if strategy_id is not None:
+                return any(
+                    p["symbol"] == symbol and p.get("strategy_id") == strategy_id
+                    for p in self._pending_orders.values()
+                )
+            return any(p["symbol"] == symbol for p in self._pending_orders.values())
+
+    def has_open_or_pending(self, symbol: str, strategy_id: Optional[str] = None) -> bool:
+        return self.has_open_position(symbol, strategy_id=strategy_id) or self.has_pending_order(symbol, strategy_id=strategy_id)
 
     @staticmethod
     def risk_distance(pos: dict) -> float:
@@ -192,6 +380,7 @@ class PositionTracker:
             "open_time":            datetime.now(timezone.utc).isoformat(),
             "last_updated":         datetime.now(timezone.utc).isoformat(),
             "risk_pct":             trade.get("risk_pct", 1.0),
+            "capital_risked":       trade.get("capital_risked"),
             "signal_id":            trade.get("signal_id"),
             "mt5_ticket":           trade.get("mt5_ticket") or trade.get("ticket"),
             "account_login":        trade.get("account_login"),
@@ -255,8 +444,19 @@ class PositionTracker:
         # Sync SL to MT5 if this is an MT5 position
         if pos.get("exchange") == "mt5" and pos.get("mt5_ticket"):
             try:
-                from brokers.broker_factory import get_broker
-                broker = get_broker()
+                from brokers.mt5_agent import get_mt5
+                broker = get_mt5()
+                if not broker or not broker.is_connected():
+                    return True
+                expected_login = pos.get("account_login")
+                if expected_login and broker._mt5 is not None:
+                    acc_info = broker._mt5.account_info()
+                    if not acc_info or str(getattr(acc_info, "login", "")) != str(expected_login):
+                        logger.warning(
+                            f"[Positions] Skipping MT5 SL sync for {pos['symbol']} (#{pos['mt5_ticket']}): "
+                            f"active login {getattr(acc_info, 'login', None)} != {expected_login}"
+                        )
+                        return True
                 success, actual_sl, actual_tp = broker.modify_sl(pos["mt5_ticket"], new_sl)
                 if success:
                     with self._lock:

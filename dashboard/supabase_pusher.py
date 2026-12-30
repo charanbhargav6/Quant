@@ -337,24 +337,37 @@ class SupabasePusher:
             closed = mt5.get_closed_trades(days=60) or []
             db = get_db_agent()
 
+            try:
+                from core.strategy_registry import list_strategies as _list_strats
+                _canon_ids = {str(s.get("id")): s for s in _list_strats() if s.get("id")}
+            except Exception:
+                _canon_ids = {}
+
             for t in closed:
                 tid = f"MT5_{t['ticket']}"
                 if tid in self._synced_closed:
                     continue
-                profit = float(t.get("profit", 0) or 0)
-                pct = round(profit / bal * 100, 4) if bal > 0 else 0.0
-                r_est = round(profit / (bal * 0.01), 3) if bal > 0 else 0.0
-                strat_label = _resolve_strategy_label(
-                    t.get("magic", 0), t.get("comment", ""), t.get("symbol", "")
-                )
+                net_profit = float(t.get("net_profit") if t.get("net_profit") is not None else (t.get("profit", 0) or 0))
+                pct = round(net_profit / bal * 100, 4) if bal > 0 else 0.0
+                r_est = round(net_profit / (bal * 0.01), 3) if bal > 0 else 0.0
+                cmt_raw = str(t.get("comment") or "")
+                cmt_prefix = cmt_raw.split("|", 1)[0].strip() if "|" in cmt_raw else ""
+                if cmt_prefix and cmt_prefix in _canon_ids:
+                    strat_id = cmt_prefix
+                else:
+                    strat_id = _resolve_strategy_label(
+                        t.get("magic", 0), cmt_raw, t.get("symbol", "")
+                    )
                 close_cmt = str(t.get("close_comment", "")).lower()
                 if "[tp" in close_cmt:
                     outcome = "take_profit"
                 elif "[sl" in close_cmt:
                     outcome = "stop_loss"
                 else:
-                    outcome = "win" if profit > 0 else "loss" if profit < 0 else "breakeven"
+                    outcome = "win" if net_profit > 0 else "loss" if net_profit < 0 else "breakeven"
 
+                entry_px = float(t.get("entry_price", 0) or 0)
+                stop_loss_px = float(t.get("sl") or t.get("stop_loss") or entry_px or 0.0)
                 row = {
                     "trade_id":       tid,
                     "ticket":         t.get("ticket"),
@@ -362,14 +375,15 @@ class SupabasePusher:
                     "symbol":         t.get("symbol", ""),
                     "direction":      t.get("direction", ""),
                     "volume":         float(t.get("volume", 0) or 0),
-                    "entry_price":    float(t.get("entry_price", 0) or 0),
+                    "entry_price":    entry_px,
                     "exit_price":     float(t.get("exit_price", 0) or 0),
-                    "profit_dollars": round(profit, 2),
+                    "stop_loss":      stop_loss_px,
+                    "profit_dollars": round(net_profit, 2),
                     "profit_pct":     pct,
                     "pnl_pct":        pct,
                     "r_multiple":     r_est,
                     "outcome":        outcome,
-                    "strategy_id":    strat_label,
+                    "strategy_id":    strat_id,
                     "node":           os.environ.get("NODE_NAME", "laptop"),
                     "exchange":       "mt5",
                     "is_paper":       False,
@@ -380,7 +394,15 @@ class SupabasePusher:
                 self._upsert("crave_trades", row, on_conflict="trade_id")
                 if db:
                     try:
-                        db.save_trade({**row, "lot_size": row["volume"]})
+                        # Avoid duplicating trades already logged by PositionTracker.close()
+                        existing = db.query_one(
+                            "SELECT 1 FROM trades WHERE trade_id=? OR "
+                            "(symbol=? AND direction=? AND is_paper=0 "
+                            "AND ABS(strftime('%s', close_time) - strftime('%s', ?)) <= 120)",
+                            (tid, row["symbol"], row["direction"], row["close_time"]),
+                        )
+                        if not existing:
+                            db.save_trade({**row, "lot_size": row["volume"]})
                     except Exception as e:
                         logger.debug(f"[Pusher] DB save_trade error for {tid}: {e}")
                 self._synced_closed.add(tid)

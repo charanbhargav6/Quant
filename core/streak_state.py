@@ -144,7 +144,7 @@ class StreakStateTracker:
         If yes, finalize yesterday and reset daily counters.
         """
         current_session = self._session_date()
-        if self._state["session_date"] != current_session:
+        if self._state["session_date"] < current_session:
             logger.info(
                 f"[Streak] Session rollover: "
                 f"{self._state['session_date']} → {current_session}"
@@ -175,9 +175,9 @@ class StreakStateTracker:
             self._save()
 
     def _archive_day(self, date: str, pnl: float):
-        """Add day to history and update consecutive loss days."""
+        """Add day to history (deduplicated by date) and update consecutive loss days."""
         result = "W" if pnl >= 0 else "L"
-        history = self._state.get("day_history", [])
+        history = [h for h in self._state.get("day_history", []) if h.get("date") != date]
         history.append({"date": date, "pnl": round(pnl, 4), "result": result})
         # Keep last 30 days
         self._state["day_history"] = history[-30:]
@@ -280,6 +280,9 @@ class StreakStateTracker:
         Call this continuously during trading with latest equity.
         start_equity: if None, uses the equity at session start.
         """
+        if current_equity is None or float(current_equity) <= 0:
+            return
+        current_equity = float(current_equity)
         self._check_session_rollover()
 
         # Set daily baseline if not set
@@ -363,20 +366,28 @@ class StreakStateTracker:
     def close_day(self):
         """
         Call at 21:00 UTC (NY close) to finalise the day.
-        Archives today's P&L and updates consecutive loss days.
+        Archives today's P&L, updates consecutive loss days, and resets for the new session.
         """
+        closed_pnl = self._state["today_pnl_pct"]
         self._archive_day(
             date=self._state["session_date"],
-            pnl=self._state["today_pnl_pct"],
+            pnl=closed_pnl,
         )
-        # Force rollover: set to yesterday so next _check_session_rollover()
-        # sees a genuine date change rather than archiving a blank date.
-        from datetime import timedelta
-        yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
-        self._state["session_date"] = yesterday
+        new_session = self._session_date()
+        if new_session <= self._state["session_date"]:
+            # Called before 21:00 UTC rollover (or multiple sessions in tests): advance 1 day from closed session
+            closed_dt = datetime.strptime(self._state["session_date"], "%Y-%m-%d")
+            new_session = (closed_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        self._state["today_pnl_pct"] = 0.0
+        self._state["today_trades"] = 0
+        self._state["session_date"] = new_session
+        self._state["daily_start_equity"] = None
+        self._state["daily_date_set"] = new_session
+        self._state["half_size_day"] = False
+        self._state["_daily_stop_fired"] = False
         self._save()
         logger.info(
-            f"[Streak] Day closed. PnL={self._state['today_pnl_pct']:.2f}% | "
+            f"[Streak] Day closed. PnL={closed_pnl:.2f}% | "
             f"ConsecLossDays={self._state['consecutive_loss_days']}"
         )
 

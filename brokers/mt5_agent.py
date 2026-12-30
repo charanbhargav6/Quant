@@ -90,8 +90,19 @@ SYMBOL_MAP = {
     "SOL-USD":   "SOLUSD",
 }
 
-# Reverse map for dashboard display
+# Reverse map for dashboard display — canonical CRAVE live symbols take priority
+# over yfinance aliases (e.g. GOLD -> XAUUSD=X rather than GC=F, BTCUSD -> BTCUSDT).
+_CANON_REVERSE_PRIORITY = {
+    "GOLD":   "XAUUSD=X",
+    "XAUUSD": "XAUUSD=X",
+    "XAGUSD": "XAGUSD=X",
+    "SILVER": "XAGUSD=X",
+    "BTCUSD": "BTCUSDT",
+    "ETHUSD": "ETHUSDT",
+    "SOLUSD": "SOLUSDT",
+}
 REVERSE_SYMBOL_MAP = {v: k for k, v in SYMBOL_MAP.items()}
+REVERSE_SYMBOL_MAP.update(_CANON_REVERSE_PRIORITY)
 
 
 def resolve_profile_terminal_path(profile: str = None, server: str = None) -> Optional[str]:
@@ -438,6 +449,12 @@ class MT5Agent:
             logger.debug(f"[MT5] Auto-mapped symbols: {mapped}")
         return mapped
 
+    @staticmethod
+    def _is_weekend_forex_closed(utc_ts: Optional[float] = None) -> bool:
+        dt = datetime.fromtimestamp(utc_ts if utc_ts is not None else time.time(), tz=timezone.utc)
+        wd, hr = dt.weekday(), dt.hour
+        return wd == 5 or (wd == 6 and hr < 22) or (wd == 4 and hr >= 22)
+
     def refresh_server_offset(self, server: str = "") -> int:
         """Estimate broker-server minus UTC offset (rounded to 15m) from live ticks."""
         srv = str(server or self._server or "default")
@@ -453,23 +470,37 @@ class MT5Agent:
             return self._server_offset_s
 
         now_utc = time.time()
-        probe_list = list(dict.fromkeys([
+        weekend_closed = self._is_weekend_forex_closed(now_utc)
+        crypto_probes = [
+            self._map_symbol("BTCUSDT"),
+            self._map_symbol("ETHUSDT"),
+            "BTCUSD", "ETHUSD",
+        ]
+        fx_probes = [
             self._map_symbol("EURUSD=X"),
             self._map_symbol("XAUUSD=X"),
-            self._map_symbol("BTCUSDT"),
-            "EURUSD", "XAUUSD", "GOLD", "BTCUSD",
-        ]))
+            "EURUSD", "XAUUSD", "GOLD",
+        ]
+        # During weekend forex closure, probe only 24/7 crypto symbols so stale Friday
+        # forex/gold ticks cannot corrupt the persisted server offset.
+        probe_list = list(dict.fromkeys(crypto_probes if weekend_closed else (fx_probes + crypto_probes)))
         for sym in probe_list:
             try:
                 tick = self._mt5.symbol_info_tick(sym)
                 t_sec = int(getattr(tick, "time", 0) or 0) if tick else 0
                 if t_sec <= 0:
                     continue
-                if abs(now_utc - t_sec) > 86400 * 7:
-                    continue
+                # Live server clock must lie within plausible UTC offset bounds [-12h, +14h]
+                # (+ small clock/tick jitter) rather than accepting multi-day stale ticks.
                 diff = t_sec - now_utc
+                if abs(diff) > 54000:
+                    continue
                 offset = int(round(diff / 900.0) * 900)
                 if -43200 <= offset <= 50400:
+                    # Extra guard: if inferred UTC timestamp still lands on Friday close
+                    # while now_utc is well into the weekend, reject stale tick.
+                    if weekend_closed and self._is_weekend_forex_closed(t_sec - offset) and sym not in crypto_probes:
+                        continue
                     self._server_offset_s = offset
                     try:
                         from core.database_manager import db
@@ -481,8 +512,31 @@ class MT5Agent:
                 continue
         return self._server_offset_s
 
+    def _dst_delta_s(self, approx_utc_ts: int) -> int:
+        """Return DST delta (historical - now) in seconds for EET(+2/+3) or EST(-5/-4) servers."""
+        base_off = int(self._server_offset_s or 0)
+        tz_name = None
+        if 3600 <= base_off <= 14400:
+            tz_name = "Europe/Athens"
+        elif -21600 <= base_off <= -10800:
+            tz_name = "America/New_York"
+        if not tz_name:
+            return 0
+        try:
+            from zoneinfo import ZoneInfo
+            zi = ZoneInfo(tz_name)
+            now_dst = datetime.now(timezone.utc).astimezone(zi).dst()
+            bar_dst = datetime.fromtimestamp(int(approx_utc_ts), tz=timezone.utc).astimezone(zi).dst()
+            n_s = int(now_dst.total_seconds()) if now_dst else 0
+            b_s = int(bar_dst.total_seconds()) if bar_dst else 0
+            return b_s - n_s
+        except Exception:
+            return 0
+
     def to_utc_ts(self, server_ts: int) -> int:
-        return int(server_ts) - int(self._server_offset_s or 0)
+        base_off = int(self._server_offset_s or 0)
+        approx_utc = int(server_ts) - base_off
+        return approx_utc - self._dst_delta_s(approx_utc)
 
     def unlock_live(self, phrase: str, account_login: Optional[str] = None) -> tuple[bool, str]:
         """Explicitly unlock live trading for a real MT5 account via safety phrase."""
@@ -527,14 +581,17 @@ class MT5Agent:
                 "1h": mt5.TIMEFRAME_H1,
                 "4h": mt5.TIMEFRAME_H4,
                 "1d": mt5.TIMEFRAME_D1,
+                "1w": getattr(mt5, "TIMEFRAME_W1", mt5.TIMEFRAME_D1),
+                "1wk": getattr(mt5, "TIMEFRAME_W1", mt5.TIMEFRAME_D1),
+                "w1": getattr(mt5, "TIMEFRAME_W1", mt5.TIMEFRAME_D1),
             }
             tf = tf_map.get(str(timeframe).lower(), mt5.TIMEFRAME_H1)
             rates = mt5.copy_rates_from_pos(mt5_sym, tf, 1, int(limit))
             if rates is None or len(rates) == 0:
                 return None
             df = pd.DataFrame(rates)
-            offset = int(self._server_offset_s or 0)
-            df["time"] = pd.to_datetime(df["time"].astype("int64") - offset, unit="s", utc=True)
+            utc_secs = [self.to_utc_ts(int(ts)) for ts in df["time"].astype("int64")]
+            df["time"] = pd.to_datetime(utc_secs, unit="s", utc=True)
             vol_col = "tick_volume" if "tick_volume" in df.columns else ("real_volume" if "real_volume" in df.columns else "volume")
             if vol_col != "volume":
                 df["volume"] = df[vol_col]
@@ -684,15 +741,16 @@ class MT5Agent:
             digits = int(getattr(sym_info, "digits", 5) or 5)
             otype_norm = str(order_type_name or "market").lower()
             action = mt5.TRADE_ACTION_DEAL
-            if otype_norm == "limit" and limit_price and limit_price > 0:
+            if otype_norm in ("limit", "stop"):
+                if limit_price is None or float(limit_price) <= 0:
+                    return {"status": "failed", "reason": f"Pending {otype_norm} order requires a positive limit_price"}
                 action = getattr(mt5, "TRADE_ACTION_PENDING", mt5.TRADE_ACTION_DEAL)
-                order_type = getattr(mt5, "ORDER_TYPE_BUY_LIMIT" if is_buy else "ORDER_TYPE_SELL_LIMIT",
-                                     mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL)
-                price = float(limit_price)
-            elif otype_norm == "stop" and limit_price and limit_price > 0:
-                action = getattr(mt5, "TRADE_ACTION_PENDING", mt5.TRADE_ACTION_DEAL)
-                order_type = getattr(mt5, "ORDER_TYPE_BUY_STOP" if is_buy else "ORDER_TYPE_SELL_STOP",
-                                     mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL)
+                if otype_norm == "limit":
+                    order_type = getattr(mt5, "ORDER_TYPE_BUY_LIMIT" if is_buy else "ORDER_TYPE_SELL_LIMIT",
+                                         mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL)
+                else:
+                    order_type = getattr(mt5, "ORDER_TYPE_BUY_STOP" if is_buy else "ORDER_TYPE_SELL_STOP",
+                                         mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL)
                 price = float(limit_price)
             else:
                 order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
@@ -792,25 +850,30 @@ class MT5Agent:
                 return {"status": "failed", "reason": last_reason, "retcode": last_retcode}
 
             ticket = int(getattr(result, "order", 0) or 0)
+            is_pending_action = (action == getattr(mt5, "TRADE_ACTION_PENDING", 5))
             fill_px = float(getattr(result, "price", 0.0) or price)
             fill_vol = float(getattr(result, "volume", 0.0) or lot_size)
+            out_status = "pending" if is_pending_action else "filled"
             if signal_id:
                 from core.database_manager import db
-                db.finish_signal(signal_id, "filled", ticket, "OK")
+                db.finish_signal(signal_id, out_status, ticket, "OK")
 
             logger.info(
-                f"[MT5] Order FILLED ✅ | Ticket: {ticket} | "
+                f"[MT5] Order {out_status.upper()} ✅ | Ticket: {ticket} | "
                 f"Price: {fill_px} | Volume: {fill_vol}"
             )
             return {
-                "status":     "filled",
-                "ticket":     ticket,
-                "fill_price": fill_px,
-                "volume":     fill_vol,
-                "symbol":     mt5_sym,
-                "direction":  direction,
-                "sl":         sl_val,
-                "tp":         tp_val,
+                "status":       out_status,
+                "ticket":       ticket,
+                "order_ticket": ticket,
+                "order_type":   otype_norm,
+                "fill_price":   fill_px,
+                "price":        fill_px,
+                "volume":       fill_vol,
+                "symbol":       mt5_sym,
+                "direction":    direction,
+                "sl":           sl_val,
+                "tp":           tp_val,
             }
 
     def _normalize_lot(self, lot_size: float, sym_info) -> float:
@@ -898,18 +961,33 @@ class MT5Agent:
             return False
 
         pos = positions[0]
-        close_volume = volume if volume else pos.volume
+        sym_info = mt5.symbol_info(pos.symbol)
+        digits = int(getattr(sym_info, "digits", 5) or 5) if sym_info else 5
+        if volume is not None and sym_info is not None:
+            close_volume = self._normalize_lot(float(volume), sym_info)
+            if close_volume <= 0:
+                close_volume = float(pos.volume)
+            close_volume = min(close_volume, float(pos.volume))
+        else:
+            close_volume = float(volume) if volume else float(pos.volume)
 
         # Close direction is opposite of position direction
+        tick = mt5.symbol_info_tick(pos.symbol)
+        if tick is None:
+            logger.error(f"[MT5] Close failed for ticket {pos.ticket}: no tick available")
+            return False
         if pos.type == mt5.ORDER_TYPE_BUY:
             close_type = mt5.ORDER_TYPE_SELL
-            tick = mt5.symbol_info_tick(pos.symbol)
-            price = tick.bid if tick else 0
+            price = float(getattr(tick, "bid", 0.0) or 0.0)
         else:
             close_type = mt5.ORDER_TYPE_BUY
-            tick = mt5.symbol_info_tick(pos.symbol)
-            price = tick.ask if tick else 0
+            price = float(getattr(tick, "ask", 0.0) or 0.0)
+        if price <= 0:
+            logger.error(f"[MT5] Close failed for ticket {pos.ticket}: invalid quote price {price}")
+            return False
+        price = round(price, digits)
 
+        modes = self._filling_modes(sym_info, mt5) if sym_info else [mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK]
         request = {
             "action":    mt5.TRADE_ACTION_DEAL,
             "symbol":    pos.symbol,
@@ -921,26 +999,83 @@ class MT5Agent:
             "magic":     999000,   # CRAVE magic — must match quant_server.py classifier
             "comment":   "CRAVE close",
             "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
+            "type_filling": modes[0],
         }
 
-        result = mt5.order_send(request)
-        if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-            logger.info(
-                f"[MT5] Position closed ✅ | Ticket: {pos.ticket} | "
-                f"Volume: {close_volume} | Price: {result.price}"
-            )
-            return True
-        else:
-            # Try FOK filling
-            request["type_filling"] = mt5.ORDER_FILLING_FOK
+        ok_codes = (
+            mt5.TRADE_RETCODE_DONE,
+            getattr(mt5, "TRADE_RETCODE_PLACED", 10008),
+            10008,
+            10009,
+        )
+        result = None
+        for m in modes:
+            request["type_filling"] = m
             result = mt5.order_send(request)
-            if result and result.retcode == mt5.TRADE_RETCODE_DONE:
-                logger.info(f"[MT5] Position closed ✅ (FOK) | Ticket: {pos.ticket}")
+            rc = int(getattr(result, "retcode", -1)) if result else -1
+            if result and rc in ok_codes:
+                logger.info(
+                    f"[MT5] Position closed ✅ | Ticket: {pos.ticket} | "
+                    f"Volume: {close_volume} | Price: {getattr(result, 'price', price)}"
+                )
                 return True
-            reason = result.comment if result else "Unknown"
-            logger.error(f"[MT5] Close failed: {reason}")
+            if rc != 10030:
+                break
+        reason = getattr(result, "comment", "Unknown") if result else f"order_send returned None: {mt5.last_error()}"
+        logger.error(f"[MT5] Close failed: {reason}")
+        return False
+
+    def get_pending_orders(self, ticket: Optional[int] = None) -> Optional[List[dict]]:
+        """Return active pending orders (or None on disconnect/IPC error)."""
+        if not self.ensure_connected():
+            return None
+        mt5 = self._mt5
+        if not hasattr(mt5, "orders_get"):
+            return None
+        orders = mt5.orders_get(ticket=int(ticket)) if ticket else mt5.orders_get()
+        if orders is None:
+            return None
+        out = []
+        for o in orders:
+            crave_sym = REVERSE_SYMBOL_MAP.get(o.symbol, o.symbol)
+            out.append({
+                "ticket": int(o.ticket),
+                "symbol": crave_sym,
+                "mt5_symbol": o.symbol,
+                "type": int(getattr(o, "type", 0) or 0),
+                "volume": float(getattr(o, "volume_current", getattr(o, "volume_initial", 0.0)) or 0.0),
+                "price": float(getattr(o, "price_open", 0.0) or 0.0),
+                "sl": float(getattr(o, "sl", 0.0) or 0.0),
+                "tp": float(getattr(o, "tp", 0.0) or 0.0),
+                "magic": int(getattr(o, "magic", 0) or 0),
+                "comment": str(getattr(o, "comment", "") or ""),
+            })
+        return out
+
+    def cancel_order(self, ticket: int) -> bool:
+        """Cancel a resting pending order by ticket."""
+        if not self.ensure_connected():
             return False
+        mt5 = self._mt5
+        remove_action = getattr(mt5, "TRADE_ACTION_REMOVE", 8)
+        request = {
+            "action": remove_action,
+            "order": int(ticket),
+            "comment": "CRAVE expire",
+        }
+        res = mt5.order_send(request)
+        rc = int(getattr(res, "retcode", -1)) if res else -1
+        ok_codes = (
+            mt5.TRADE_RETCODE_DONE,
+            getattr(mt5, "TRADE_RETCODE_PLACED", 10008),
+            10008,
+            10009,
+        )
+        if res and rc in ok_codes:
+            logger.info(f"[MT5] Pending order cancelled ✅ | Ticket: {ticket}")
+            return True
+        logger.warning(f"[MT5] Cancel pending order {ticket} failed: retcode={rc}")
+        return False
 
     def get_positions(self) -> List[dict]:
         """Get all open positions."""

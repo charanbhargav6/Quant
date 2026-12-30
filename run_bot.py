@@ -184,8 +184,10 @@ def run_full_bot(node: str, mode: str):
     event_hedge.start()
     trading_loop.start()
     
+    jarvis_manager = None
     if os.environ.get("ENABLE_OPEN_TRADE_AI", "false").lower() == "true":
-        from engines.jarvis_manager import jarvis_manager
+        from engines.jarvis_manager import jarvis_manager as _jm
+        jarvis_manager = _jm
         jarvis_manager.start()
     else:
         logger.info("[Main] JarvisManager open-trade AI scanning paused (ENABLE_OPEN_TRADE_AI=false)")
@@ -695,6 +697,7 @@ def run_full_bot(node: str, mode: str):
             logger.error(f"[Main] US pre-close check failed: {e}")
 
     schedule.every().day.at("19:45").do(us_pre_close_check)
+    schedule.every().day.at("21:00").do(streak.close_day)
 
     # ── Startup notification ──────────────────────────────────────────────
     mode_str  = "💰 LIVE"
@@ -745,7 +748,8 @@ def run_full_bot(node: str, mode: str):
         _safe_stop("trading_loop", trading_loop.stop)
         _safe_stop("dynamic_tp", dynamic_tp.stop)
         _safe_stop("event_hedge", event_hedge.stop)
-        _safe_stop("jarvis_manager", jarvis_manager.stop)
+        if jarvis_manager is not None:
+            _safe_stop("jarvis_manager", jarvis_manager.stop)
         _safe_stop("sync", sync.stop)
 
         def _stop_sentinel():

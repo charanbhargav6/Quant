@@ -223,15 +223,88 @@ class TradingLoop:
         self._last_bar_ts:    dict = {}   # (strategy_id, symbol, tf) -> pd.Timestamp
         self._last_cycle_wall: float = 0.0
         self._last_health_check_wall: float = 0.0
+        self._risk_agents:    dict = {}   # account_key -> persistent RiskAgent
+        self._prop_guard_synced_from_live: bool = False
 
         guard_account_size = ACCOUNT_SIZE
         self.prop_firm_guard = PropFirmGuard(firm=PROP_FIRM, account_size=guard_account_size)
         self.calendar = EconomicCalendar()
+        self._sync_prop_firm_guard_from_live()
 
         logger.info(
             f"[TradingLoop] Initialised. Mode: "
             f"{os.environ.get('TRADING_MODE', 'live').upper()}"
         )
+
+    def _get_risk_agent(self, account_key: str = "default"):
+        """Return a persistent RiskAgent per account/loop so DD/daily/streak limits hold across cycles."""
+        from core.risk_agent import RiskAgent
+        key = str(account_key or "default")
+        if key not in self._risk_agents:
+            self._risk_agents[key] = RiskAgent()
+        return self._risk_agents[key]
+
+    def _record_closed_trade_risk(self, pos: dict, r_multiple: float) -> None:
+        """Update persistent RiskAgent and StreakState after a position closes."""
+        try:
+            key = str(pos.get("account_login") or "default")
+            ra = self._get_risk_agent(key)
+            ra.log_trade_result("W" if float(r_multiple) > 0 else "L", float(r_multiple))
+        except Exception as e:
+            logger.debug(f"[TradingLoop] RiskAgent close log skip: {e}")
+        try:
+            eq = self._get_current_equity()
+            if eq > 0:
+                from core.streak_state import streak
+                streak.update_daily_pnl(eq)
+                from core.position_tracker import positions
+                positions.update_equity(eq)
+        except Exception as e:
+            logger.debug(f"[TradingLoop] Daily PnL refresh skip: {e}")
+
+    def _sync_prop_firm_guard_from_live(self) -> None:
+        """Bind PropFirmGuard to active DB account and calibrate size from live broker balance if unset."""
+        if self._prop_guard_synced_from_live:
+            return
+        try:
+            from core import database_manager as _dbm
+            db = getattr(_dbm, "db", None)
+            if db is not None:
+                accounts = db.get_accounts() or []
+                mt5_accs = [a for a in accounts if a.get("status") == "connected" and (a.get("broker") or "mt5") == "mt5"]
+                if mt5_accs:
+                    acc = mt5_accs[0]
+                    if acc.get("id"):
+                        self.prop_firm_guard.attach_account(acc["id"], db)
+                    cap = float(acc.get("capital") or 0.0)
+                    peak = float(acc.get("peak_equity") or 0.0)
+                    if cap > 0 and (not os.environ.get("ACCOUNT_SIZE") or acc.get("account_type") != "prop_firm"):
+                        self.prop_firm_guard.account_size = cap
+                        self.prop_firm_guard.current_equity = cap
+                        if peak > 0:
+                            self.prop_firm_guard.peak_equity = peak
+                        else:
+                            self.prop_firm_guard.peak_equity = cap
+                        self.prop_firm_guard._session_start_equity = float(acc.get("day_start_equity") or cap)
+                        self._prop_guard_synced_from_live = True
+                        return
+        except Exception:
+            pass
+        try:
+            from brokers.mt5_agent import get_mt5
+            ag = get_mt5()
+            if ag and ag.is_connected():
+                info = ag.get_account_info() or {}
+                bal = float(info.get("balance") or 0.0)
+                eq = float(info.get("equity") or bal or 0.0)
+                if bal > 0 and not os.environ.get("ACCOUNT_SIZE"):
+                    self.prop_firm_guard.account_size = bal
+                    self.prop_firm_guard.current_equity = eq
+                    self.prop_firm_guard.peak_equity = max(bal, eq)
+                    self.prop_firm_guard._session_start_equity = bal
+                self._prop_guard_synced_from_live = True
+        except Exception:
+            pass
 
     def start(self):
         self._running = True
@@ -309,6 +382,7 @@ class TradingLoop:
             "h1": "1h", "1h": "1h", "60m": "1h",
             "h4": "4h", "4h": "4h", "240m": "4h",
             "d1": "1d", "1d": "1d", "d": "1d",
+            "w1": "1w", "1w": "1w", "1wk": "1w", "w": "1w",
         }
         return aliases.get(t, "15m")
 
@@ -316,8 +390,46 @@ class TradingLoop:
     def _tf_seconds(tf: str) -> int:
         return {
             "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
-            "1h": 3600, "4h": 14400, "1d": 86400,
+            "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800,
         }.get(tf, 900)
+
+    @staticmethod
+    def _is_crypto_symbol(symbol: str) -> bool:
+        try:
+            from config.config import get_asset_class, get_market_for_symbol
+            if get_asset_class(symbol) == "crypto" or get_market_for_symbol(symbol) == "crypto":
+                return True
+        except Exception:
+            pass
+        su = str(symbol or "").upper()
+        return any(k in su for k in ("BTC", "ETH", "SOL", "DOGE", "XRP", "BNB"))
+
+    @classmethod
+    def _count_market_bars_elapsed(cls, opened: datetime, now: datetime, tf_s: int, symbol: str) -> float:
+        """Elapsed trading bars between `opened` and `now`, excluding Fri 22:00 - Sun 22:00 UTC closed gaps for non-crypto."""
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        total_s = max(0.0, (now - opened).total_seconds())
+        if cls._is_crypto_symbol(symbol):
+            return total_s / max(1, tf_s)
+
+        from datetime import timedelta
+        closed_s = 0.0
+        # Walk each week overlapping [opened, now] and subtract [Fri 22:00 UTC, Sun 22:00 UTC]
+        day_cursor = (opened - timedelta(days=7)).date()
+        end_date = now.date()
+        while day_cursor <= end_date:
+            if day_cursor.weekday() == 4:  # Friday
+                w_start = datetime(day_cursor.year, day_cursor.month, day_cursor.day, 22, 0, tzinfo=timezone.utc)
+                w_end = w_start + timedelta(hours=48)
+                ov_start = max(opened, w_start)
+                ov_end = min(now, w_end)
+                if ov_end > ov_start:
+                    closed_s += (ov_end - ov_start).total_seconds()
+            day_cursor += timedelta(days=1)
+        return max(0.0, total_s - closed_s) / max(1, tf_s)
 
     @staticmethod
     def _get_live_quote_and_spread(symbol: str, exchange: str, direction: str) -> tuple[Optional[float], Optional[float]]:
@@ -344,11 +456,26 @@ class TradingLoop:
             pass
         return None, None
 
+    @staticmethod
+    def _filter_closed_bars(df_sub: Optional[pd.DataFrame], bar_minutes: int,
+                            primary_close: Optional[pd.Timestamp]) -> Optional[pd.DataFrame]:
+        if df_sub is None or df_sub.empty or primary_close is None or "time" not in df_sub.columns:
+            return df_sub
+        try:
+            t_sub = pd.to_datetime(df_sub["time"], utc=True)
+            return df_sub[(t_sub + pd.Timedelta(minutes=int(bar_minutes))) <= primary_close].reset_index(drop=True)
+        except Exception:
+            return df_sub
+
     def _generate_strategy_signals(self, strat_obj, df_primary: pd.DataFrame, symbol: str,
                                  strat_tf: str, df_1h=None, df_4h=None):
-        """Run generate() or generate_with_context() with causally aligned AUX_SYMBOLS."""
+        """Run generate() or generate_with_context() with causally aligned AUX_SYMBOLS, HTF, and AUX_TIMEFRAMES."""
         if not hasattr(strat_obj, "uses_context") or not strat_obj.uses_context():
             return strat_obj.generate(df_primary)
+
+        from backtesting.pipeline import settings as _ps
+        norm_tf = self._norm_timeframe(strat_tf)
+        primary_m = int(_ps.BAR_MINUTES_MAP.get(norm_tf, max(1, self._tf_seconds(norm_tf) // 60)))
 
         aux_dict = {}
         aux_syms = tuple(getattr(strat_obj, "AUX_SYMBOLS", ()) or ())
@@ -358,51 +485,44 @@ class TradingLoop:
                 cutoff_ts = pd.to_datetime(df_primary["time"].iloc[-1], utc=True)
             except Exception:
                 cutoff_ts = None
+        primary_close = (cutoff_ts + pd.Timedelta(minutes=primary_m)) if cutoff_ts is not None else None
 
         for asym in aux_syms:
             if not asym or asym == symbol:
                 continue
-            df_aux = _get_ohlcv_with_ws_fallback(asym, strat_tf, len(df_primary))
+            df_aux = _get_ohlcv_with_ws_fallback(asym, norm_tf, len(df_primary))
             if df_aux is not None and not df_aux.empty:
-                if cutoff_ts is not None and "time" in df_aux.columns:
-                    try:
-                        t_aux = pd.to_datetime(df_aux["time"], utc=True)
-                        df_aux = df_aux[t_aux <= cutoff_ts].reset_index(drop=True)
-                    except Exception:
-                        pass
-                aux_dict[asym] = df_aux
+                aux_dict[asym] = self._filter_closed_bars(df_aux, primary_m, primary_close)
+
+        if df_1h is None:
+            df_1h = df_primary if norm_tf == "1h" else _get_ohlcv_with_ws_fallback(symbol, "1h", 250)
+        if df_4h is None:
+            df_4h = df_primary if norm_tf == "4h" else _get_ohlcv_with_ws_fallback(symbol, "4h", 60)
 
         htf = {}
-        if df_1h is not None:
-            htf["1h"] = df_1h
-        if df_4h is not None:
-            htf["4h"] = df_4h
+        if df_1h is not None and not df_1h.empty:
+            htf["1h"] = df_primary if norm_tf == "1h" else self._filter_closed_bars(df_1h, 60, primary_close)
+        if df_4h is not None and not df_4h.empty:
+            htf["4h"] = df_primary if norm_tf == "4h" else self._filter_closed_bars(df_4h, 240, primary_close)
 
         tf_dict = dict(htf)
+        tf_dict[norm_tf] = df_primary
         aux_tfs = tuple(getattr(strat_obj, "AUX_TIMEFRAMES", ()) or ())
         if aux_tfs:
-            from backtesting.pipeline import settings as _ps
-            primary_m = int(_ps.BAR_MINUTES_MAP.get(str(strat_tf or "15m").lower(), 15))
-            primary_close = (cutoff_ts + pd.Timedelta(minutes=primary_m)) if cutoff_ts is not None else None
             for raw_tf in aux_tfs:
-                atf = str(raw_tf or "").strip().lower()
+                atf = self._norm_timeframe(raw_tf)
                 abm = _ps.BAR_MINUTES_MAP.get(atf)
                 if not abm:
                     continue
-                if atf == str(strat_tf or "").lower():
+                if atf == norm_tf:
                     tf_dict[atf] = df_primary
                     continue
                 sub_limit = max(len(df_primary), min(5000, int(len(df_primary) * max(1.0, primary_m / float(abm)))))
                 df_sub = _get_ohlcv_with_ws_fallback(symbol, atf, sub_limit)
                 if df_sub is not None and not df_sub.empty:
-                    if primary_close is not None and "time" in df_sub.columns:
-                        try:
-                            t_sub = pd.to_datetime(df_sub["time"], utc=True)
-                            df_sub = df_sub[(t_sub + pd.Timedelta(minutes=int(abm))) <= primary_close].reset_index(drop=True)
-                        except Exception:
-                            pass
+                    df_sub = self._filter_closed_bars(df_sub, int(abm), primary_close)
                     tf_dict[atf] = df_sub
-                    if atf in ("1h", "4h", "1d"):
+                    if atf in ("1h", "4h", "1d", "1w"):
                         htf[atf] = df_sub
 
         data_ctx = {"aux": aux_dict, "htf": htf, "tf": tf_dict, "symbol": symbol}
@@ -413,22 +533,37 @@ class TradingLoop:
         direction = pos.get("direction", "buy")
         is_buy = direction in ("buy", "long")
 
-        # 1) Max hold bars timeout
+        # 1) Max hold bars timeout (market bars, excluding weekend closures for non-crypto)
         max_hold = pos.get("max_hold_bars")
         if max_hold and int(max_hold) > 0 and pos.get("open_time"):
             try:
                 opened = datetime.fromisoformat(str(pos["open_time"]).replace("Z", "+00:00"))
                 tf_s = self._tf_seconds(self._norm_timeframe(pos.get("timeframe", "15m")))
-                bars_elapsed = (datetime.now(timezone.utc) - opened).total_seconds() / max(1, tf_s)
+                bars_elapsed = self._count_market_bars_elapsed(
+                    opened, datetime.now(timezone.utc), tf_s, pos.get("symbol", "")
+                )
                 if bars_elapsed >= int(max_hold):
                     return current_price, "max_hold_bars"
             except Exception:
                 pass
 
-        # 2) EOD flatten
+        # 2) EOD flatten (aligned to UTC day rollover / end-of-day boundary)
         if pos.get("eod_flatten"):
             now_utc = datetime.now(timezone.utc)
-            if now_utc.hour == 21 and now_utc.minute >= 55:
+            rolled_utc_day = False
+            if pos.get("open_time"):
+                try:
+                    opened = datetime.fromisoformat(str(pos["open_time"]).replace("Z", "+00:00"))
+                    if opened.tzinfo is None:
+                        opened = opened.replace(tzinfo=timezone.utc)
+                    else:
+                        opened = opened.astimezone(timezone.utc)
+                    rolled_utc_day = opened.date() < now_utc.date()
+                except Exception:
+                    pass
+            pre_weekend_fri = (not self._is_crypto_symbol(pos.get("symbol", ""))) and now_utc.weekday() == 4 and now_utc.hour == 21 and now_utc.minute >= 55
+            end_of_utc_day = (now_utc.hour == 23 and now_utc.minute >= 55)
+            if rolled_utc_day or end_of_utc_day or pre_weekend_fri:
                 return current_price, "eod_flatten"
 
         # 3) Live strategy exit_signal / dynamic stop refresh on closed bar
@@ -482,10 +617,173 @@ class TradingLoop:
                 logger.debug(f"[TradingLoop] Strategy open-exit hook skip ({sid}): {exc}")
         return None
 
-    def _process_exit_signals(self):
+    def _close_broker_and_record(self, pos: dict, exit_px: float, r_multiple: float, outcome: str) -> bool:
+        """Close on live broker first; only record local PositionTracker.close if broker close succeeded or already closed."""
+        from core.position_tracker import positions
+        exch = str(pos.get("exchange") or "").lower()
+        is_live_broker = exch in ("mt5", "binance", "alpaca", "zerodha") and not bool(pos.get("is_paper", False))
+        if is_live_broker:
+            closed_ok = False
+            try:
+                from brokers.broker_router import get_router
+                closed_ok = bool(get_router().close_position(pos["symbol"], exch, ticket=pos.get("mt5_ticket")))
+            except Exception as e:
+                logger.error(f"[TradingLoop] Live close error ({outcome}) for {pos['symbol']}: {e}")
+                closed_ok = False
+            if not closed_ok:
+                if exch == "mt5" and self._reconcile_mt5_closed(pos):
+                    return True
+                logger.error(
+                    f"[TradingLoop] Broker close FAILED for {pos['symbol']} ({pos['trade_id']}, {outcome}) "
+                    f"— keeping local position open for retry"
+                )
+                return False
+
+        closed_rec = positions.close(
+            trade_id=pos["trade_id"],
+            exit_price=float(exit_px),
+            r_multiple=round(float(r_multiple), 4),
+            outcome=outcome,
+        )
+        if closed_rec is not None:
+            self._record_closed_trade_risk(pos, float(r_multiple))
+            try:
+                from core.database_manager import db
+                from core.position_tracker import PositionTracker as _PT
+                sl_dist = _PT.risk_distance(pos) or (float(pos.get("entry_price") or 0.0) * 0.001)
+                db.record_tca(
+                    symbol=pos["symbol"],
+                    direction=pos.get("direction", "buy"),
+                    expected_price=float(exit_px),
+                    fill_price=float(exit_px),
+                    side="exit",
+                    trade_id=pos["trade_id"],
+                    signal_id=pos.get("signal_id"),
+                    strategy_id=pos.get("strategy_id"),
+                    risk_dist=sl_dist,
+                    exchange=pos.get("exchange"),
+                )
+            except Exception:
+                pass
+            return True
+        return False
+
+    def _reconcile_mt5_pending(self) -> None:
+        """Reconcile resting MT5 pending orders: expire on TTL, remove if cancelled, or promote when filled."""
         try:
             from core.position_tracker import positions
-            from interfaces.telegram_interface import tg
+            pending_list = positions.get_pending_orders()
+            if not pending_list:
+                return
+            from brokers.mt5_agent import get_mt5
+            mt5_agent = get_mt5()
+            if not mt5_agent or not mt5_agent.is_connected() or mt5_agent._mt5 is None:
+                return
+            mt5_raw = mt5_agent._mt5
+            acc_info = mt5_raw.account_info()
+            active_login = str(getattr(acc_info, "login", "") or "") if acc_info else ""
+
+            for po in pending_list:
+                if po.get("exchange") != "mt5":
+                    continue
+                order_ticket = po.get("order_ticket") or po.get("mt5_ticket")
+                if not order_ticket:
+                    continue
+                expected_login = po.get("account_login")
+                if expected_login and active_login and str(expected_login) != active_login:
+                    continue
+                order_ticket = int(order_ticket)
+                open_orders = mt5_raw.orders_get(ticket=order_ticket) if hasattr(mt5_raw, "orders_get") else None
+                if open_orders is None:
+                    continue
+
+                if len(open_orders) > 0:
+                    ttl_bars = int(po.get("pending_ttl_bars") or 0)
+                    if ttl_bars > 0 and po.get("placed_time"):
+                        try:
+                            placed = datetime.fromisoformat(str(po["placed_time"]).replace("Z", "+00:00"))
+                            tf_s = self._tf_seconds(self._norm_timeframe(po.get("timeframe", "15m")))
+                            elapsed = self._count_market_bars_elapsed(placed, datetime.now(timezone.utc), tf_s, po["symbol"])
+                            if elapsed >= ttl_bars:
+                                if mt5_agent.cancel_order(order_ticket):
+                                    positions.remove_pending(po["pending_id"])
+                        except Exception:
+                            pass
+                    continue
+
+                # No longer in orders_get(): check if filled into an open position
+                open_positions = mt5_raw.positions_get() or ()
+                matched_pos = None
+                for p in open_positions:
+                    if int(getattr(p, "ticket", 0) or 0) == order_ticket or int(getattr(p, "identifier", 0) or 0) == order_ticket:
+                        matched_pos = p
+                        break
+                if matched_pos is not None:
+                    fill_px = float(getattr(matched_pos, "price_open", 0.0) or po.get("limit_price") or 0.0)
+                    fill_vol = float(getattr(matched_pos, "volume", 0.0) or po.get("lot_size") or 0.0)
+                    pos_ticket = int(getattr(matched_pos, "ticket", order_ticket))
+                    new_tid = positions.promote_pending(
+                        po["pending_id"], fill_price=fill_px, mt5_ticket=pos_ticket, volume=fill_vol
+                    )
+                    if new_tid:
+                        try:
+                            from core.database_manager import db
+                            exp_px = float(po.get("limit_price") or fill_px)
+                            sl_px = float(po.get("stop_loss") or 0.0)
+                            db.record_tca(
+                                symbol=po["symbol"], direction=po["direction"],
+                                expected_price=exp_px, fill_price=fill_px, side="entry",
+                                trade_id=new_tid, signal_id=po.get("signal_id"),
+                                strategy_id=po.get("strategy_id"),
+                                risk_dist=abs(exp_px - sl_px) if sl_px > 0 else None,
+                                exchange="mt5",
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            from interfaces.telegram_interface import tg
+                            pos_obj = positions.get(new_tid)
+                            if pos_obj:
+                                tg.send_trade_open(pos_obj)
+                        except Exception:
+                            pass
+                    continue
+
+                # Check if it filled and already closed inside the same scan interval
+                deals = mt5_agent.get_closed_trades(days=7) or []
+                closed_match = None
+                for d in deals:
+                    if int(d.get("position_id", 0) or 0) == order_ticket or int(d.get("ticket", 0) or 0) == order_ticket:
+                        closed_match = d
+                        break
+                if closed_match is not None:
+                    entry_px = float(closed_match.get("entry_price") or po.get("limit_price") or 0.0)
+                    exit_px = float(closed_match.get("exit_price") or entry_px)
+                    new_tid = positions.promote_pending(
+                        po["pending_id"], fill_price=entry_px,
+                        mt5_ticket=int(closed_match.get("position_id") or order_ticket),
+                        volume=float(closed_match.get("volume") or po.get("lot_size") or 0.0),
+                    )
+                    if new_tid:
+                        pos_rec = positions.get(new_tid)
+                        if pos_rec:
+                            sl_d = positions.risk_distance(pos_rec) or (entry_px * 0.001)
+                            r_m = ((exit_px - entry_px) / sl_d) if pos_rec["direction"] in ("buy", "long") else ((entry_px - exit_px) / sl_d)
+                            cc = str(closed_match.get("close_comment", "")).lower()
+                            outc = "take_profit" if "[tp" in cc else ("stop_loss" if "[sl" in cc else ("win" if (closed_match.get("profit", 0) or 0) > 0 else "loss"))
+                            positions.close(new_tid, exit_px, round(r_m, 4), outc)
+                            self._record_closed_trade_risk(pos_rec, r_m)
+                    continue
+
+                # Neither open nor in deals -> cancelled/expired externally
+                positions.remove_pending(po["pending_id"])
+        except Exception as e:
+            logger.debug(f"[TradingLoop] MT5 pending reconcile skip: {e}")
+
+    def _process_exit_signals(self):
+        try:
+            self._reconcile_mt5_pending()
+            from core.position_tracker import positions
             
             open_pos = positions.get_all()
             for pos in open_pos:
@@ -505,23 +803,14 @@ class TradingLoop:
                     df_fb = _get_ohlcv_with_ws_fallback(symbol, "1m", 2) or _get_ohlcv_with_ws_fallback(symbol, "1h", 2)
                     exit_px = float(df_fb['close'].iloc[-1]) if (df_fb is not None and not df_fb.empty) else float(entry)
                     logger.info(f"[TradingLoop] Executing exit signal for {symbol} ({trade_id}) @ {exit_px} ({reason})")
-                    try:
-                        from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
-                    except Exception as e:
-                        logger.error(f"[TradingLoop] Exit signal live close error: {e}")
-                    positions.close(
-                        trade_id=trade_id,
-                        exit_price=exit_px,
-                        r_multiple=pos.get("exit_signal_r", 0.0),
-                        outcome="exit_signal",
+                    self._close_broker_and_record(
+                        pos, exit_px, pos.get("exit_signal_r", 0.0), "exit_signal"
                     )
                     continue
 
                 df_1m = _get_ohlcv_with_ws_fallback(symbol, "1m", 2)
                 if df_1m is None or df_1m.empty:
                     try:
-                        from datetime import datetime, timezone
                         last_upd = datetime.fromisoformat(pos["last_updated"])
                         if (datetime.now(timezone.utc) - last_upd).total_seconds() > 7200:
                             logger.warning(f"[TradingLoop] {symbol} stale for >2h, forcing close.")
@@ -533,17 +822,7 @@ class TradingLoop:
                             
                             sl_dist = positions.risk_distance(pos) or (entry * 0.001)
                             r_multiple = (hit_price - entry) / sl_dist if direction in ("buy", "long") else (entry - hit_price) / sl_dist
-                            
-                            try:
-                                from brokers.broker_router import get_router
-                                get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
-                            except Exception as e:
-                                logger.error(f"[TradingLoop] Stale position live close error: {e}")
-                            
-                            positions.close(
-                                trade_id=trade_id, exit_price=hit_price,
-                                r_multiple=r_multiple, outcome="stale_force_close"
-                            )
+                            self._close_broker_and_record(pos, hit_price, r_multiple, "stale_force_close")
                     except Exception as e:
                         logger.error(f"[TradingLoop] Stale position check error: {e}")
                     continue
@@ -558,15 +837,7 @@ class TradingLoop:
                     sl_dist_ex = positions.risk_distance(pos) or (entry * 0.001)
                     r_mult_ex = (exit_px - entry) / sl_dist_ex if direction in ("buy", "long") else (entry - exit_px) / sl_dist_ex
                     logger.info(f"[TradingLoop] Strategy EXIT ({exit_reason}) for {symbol} @ {exit_px}")
-                    try:
-                        from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
-                    except Exception as e:
-                        logger.error(f"[TradingLoop] Strategy exit live close error: {e}")
-                    positions.close(
-                        trade_id=trade_id, exit_price=exit_px,
-                        r_multiple=r_mult_ex, outcome=exit_reason,
-                    )
+                    self._close_broker_and_record(pos, exit_px, r_mult_ex, exit_reason)
                     continue
 
                 sl_dist = positions.risk_distance(pos)
@@ -596,29 +867,13 @@ class TradingLoop:
                 if sl_hit:
                     r_multiple = (hit_price - entry) / sl_dist if direction in ("buy", "long") else (entry - hit_price) / sl_dist
                     logger.info(f"[TradingLoop] SL HIT for {symbol} @ {hit_price}")
-                    try:
-                        from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
-                    except Exception as e:
-                        logger.error(f"[TradingLoop] SL hit live close error: {e}")
-                    positions.close(
-                        trade_id=trade_id, exit_price=hit_price,
-                        r_multiple=r_multiple, outcome="stop_loss"
-                    )
+                    self._close_broker_and_record(pos, hit_price, r_multiple, "stop_loss")
                     continue
                     
                 if tp_hit:
                     r_multiple = (hit_price - entry) / sl_dist if direction in ("buy", "long") else (entry - hit_price) / sl_dist
                     logger.info(f"[TradingLoop] TP HIT for {symbol} @ {hit_price}")
-                    try:
-                        from brokers.broker_router import get_router
-                        get_router().close_position(symbol, pos.get("exchange", ""), ticket=pos.get("mt5_ticket"))
-                    except Exception as e:
-                        logger.error(f"[TradingLoop] TP hit live close error: {e}")
-                    positions.close(
-                        trade_id=trade_id, exit_price=hit_price,
-                        r_multiple=r_multiple, outcome="take_profit"
-                    )
+                    self._close_broker_and_record(pos, hit_price, r_multiple, "take_profit")
                     continue
         except Exception as e:
             logger.error(f"[TradingLoop] Error processing exit signals: {e}")
@@ -665,17 +920,15 @@ class TradingLoop:
         )
 
         if is_forex_closed:
-            # Only log once per hour to avoid spam
+            # Only log once per hour to avoid spam — pause non-crypto, keep 24/7 crypto active!
             if not hasattr(self, '_last_weekend_log') or \
                (now_utc - self._last_weekend_log).total_seconds() > 3600:
                 logger.info(
-                    f"[TradingLoop] 🚫 Markets closed (weekend). "
+                    f"[TradingLoop] 🚫 Forex/Gold markets closed (weekend). "
                     f"Day={now_utc.strftime('%A')} {hour}:00 UTC. "
-                    f"Forex/Gold/Commodities paused. Crypto still active."
+                    f"Forex/Gold/Commodities paused; 24/7 crypto active."
                 )
                 self._last_weekend_log = now_utc
-            # Skip the entire scan — no point running bias/scanner on stale data
-            return
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if today != self._last_trade_date:
@@ -697,10 +950,15 @@ class TradingLoop:
             except Exception as e:
                 logger.warning(f"[TradingLoop] Startup bias run failed (non-fatal): {e}")
 
+        self._sync_prop_firm_guard_from_live()
         equity = self._get_current_equity()
         self.prop_firm_guard.update_equity(equity)
+        from core.position_tracker import positions
+        positions.update_equity(equity)
 
         from core.streak_state import streak
+        if equity > 0:
+            streak.update_daily_pnl(equity)
         can_trade, reason = streak.can_trade()
         if not can_trade:
             logger.debug(f"[TradingLoop] Gate blocked: {reason}")
@@ -784,6 +1042,11 @@ class TradingLoop:
         if not scan_symbols:
             return
 
+        if is_forex_closed:
+            scan_symbols = [(s, d) for (s, d) in scan_symbols if self._is_crypto_symbol(s)]
+            if not scan_symbols:
+                return
+
         # Periodic strategy live health check & auto-demotion (hourly)
         now_w = time.time()
         if now_w - self._last_health_check_wall >= 3600.0:
@@ -812,9 +1075,30 @@ class TradingLoop:
                 from core.strategy_registry import get_strategies_for_symbol
                 cand_strats = get_strategies_for_symbol(symbol, only_active=True)
                 if cand_strats:
-                    if all(positions.has_open_position(symbol, strategy_id=s["id"]) for s in cand_strats):
-                        continue
-                elif positions.has_open_position(symbol):
+                    if all(
+                        positions.has_pending_order(symbol, strategy_id=s["id"])
+                        or (positions.has_open_position(symbol, strategy_id=s["id"]) and not bool(s.get("allow_reversal", False)))
+                        for s in cand_strats
+                    ):
+                        # Only fast-skip if none of the strategies could reverse; strategies with
+                        # ALLOW_REVERSAL=True on the class are still checked inside _prepare_trade_candidate.
+                        # To handle class-level ALLOW_REVERSAL without config flag, only fast-skip when
+                        # all strategies have open positions AND none of their open positions have allow_reversal=True.
+                        if all(
+                            positions.has_pending_order(symbol, strategy_id=s["id"])
+                            or (
+                                positions.has_open_position(symbol, strategy_id=s["id"])
+                                and not any(
+                                    p["symbol"] == symbol and p.get("strategy_id") == s["id"] and p.get("allow_reversal")
+                                    for p in positions.get_all()
+                                )
+                            )
+                            for s in cand_strats
+                        ):
+                            continue
+                elif positions.has_open_position(symbol) and not any(
+                    p["symbol"] == symbol and p.get("allow_reversal") for p in positions.get_all()
+                ):
                     continue
             except Exception:
                 if positions.has_open_position(symbol):
@@ -1001,11 +1285,21 @@ class TradingLoop:
             mt5_raw = mt5_agent._mt5
             if not mt5_raw:
                 return False
+            expected_login = pos.get("account_login")
+            if expected_login:
+                acc_info = mt5_raw.account_info()
+                if not acc_info or str(getattr(acc_info, "login", "")) != str(expected_login):
+                    return False
             ticket = int(pos["mt5_ticket"])
             open_on_broker = mt5_raw.positions_get(ticket=ticket)
             # Only act if MT5 returned an empty tuple/list (not None on IPC error)
             if open_on_broker is None or len(open_on_broker) > 0:
                 return False
+            # Ensure this ticket isn't simply a resting pending order
+            if hasattr(mt5_raw, "orders_get"):
+                pending_on_broker = mt5_raw.orders_get(ticket=ticket)
+                if pending_on_broker and len(pending_on_broker) > 0:
+                    return False
             # Look up closing OUT deal for this position in MT5 history
             from core.position_tracker import positions
             exit_px = float(pos.get("entry_price", 0.0) or 0.0)
@@ -1043,6 +1337,7 @@ class TradingLoop:
                 r_multiple=round(r_mult, 4),
                 outcome=outcome,
             )
+            self._record_closed_trade_risk(pos, r_mult)
             try:
                 from core.database_manager import db
                 db.record_tca(
@@ -1113,26 +1408,31 @@ class TradingLoop:
             logger.info(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' disabled or not live-ready for {symbol} — skipping")
             return None
 
-        # Per-(strategy, symbol) uniqueness + per-strategy max_positions check
-        try:
-            from core.position_tracker import positions
-            if positions.has_open_position(symbol, strategy_id=strategy_id_for_signal):
-                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' already has open position — skipping")
-                return None
-            max_pos = int(active_strat.get("max_positions") or 1)
-            if max_pos > 0 and positions.count(strategy_id=strategy_id_for_signal) >= max_pos:
-                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' reached max_positions={max_pos} — skipping")
-                return None
-        except Exception as e:
-            logger.error(f"[TradingLoop] Position uniqueness check failed: {e!r}")
-            return None
-
         # Resolve strategy object FIRST so its own timeframe, rules, TP/SL, and gates drive everything
         try:
             from backtesting.pipeline.strategies import resolve as _resolve_strat
             strat_obj, _ = _resolve_strat(strategy_id_for_signal, symbol)
         except Exception as _re:
             logger.warning(f"[TradingLoop] {symbol}: Strategy '{strategy_id_for_signal}' resolve failed: {_re}")
+            return None
+
+        allow_reversal = bool(getattr(strat_obj, "ALLOW_REVERSAL", active_strat.get("allow_reversal", False)))
+
+        # Per-(strategy, symbol) uniqueness + per-strategy max_positions check
+        try:
+            from core.position_tracker import positions
+            if positions.has_pending_order(symbol, strategy_id=strategy_id_for_signal):
+                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' already has pending order — skipping")
+                return None
+            if not allow_reversal and positions.has_open_position(symbol, strategy_id=strategy_id_for_signal):
+                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' already has open position — skipping")
+                return None
+            max_pos = int(active_strat.get("max_positions") or 1)
+            if not allow_reversal and max_pos > 0 and positions.count(strategy_id=strategy_id_for_signal) >= max_pos:
+                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' reached max_positions={max_pos} — skipping")
+                return None
+        except Exception as e:
+            logger.error(f"[TradingLoop] Position uniqueness check failed: {e!r}")
             return None
 
         raw_tf = get_symbol_timeframe(active_strat, symbol, getattr(strat_obj, "TIMEFRAME", "15m"))
@@ -1142,14 +1442,13 @@ class TradingLoop:
             logger.warning(f"[TradingLoop] Insufficient {strat_tf} data for {symbol}")
             return None
 
-        # Bar-close deduplication watermark: do not re-score the same closed bar repeatedly
+        # Bar-close deduplication watermark: do not re-score an already-completed bar.
+        # Updated ONLY after clean evaluation/execution (never before signal/WAIT/error checks).
         last_bar_time = df_primary["time"].iloc[-1] if "time" in df_primary.columns else None
         wm_key = (strategy_id_for_signal, symbol, strat_tf)
         if last_bar_time is not None and self._last_bar_ts.get(wm_key) == str(last_bar_time):
             logger.debug(f"[TradingLoop] {symbol} {strat_tf}: bar {last_bar_time} already evaluated — skipping")
             return None
-        if last_bar_time is not None:
-            self._last_bar_ts[wm_key] = str(last_bar_time)
 
         gate_policy = getattr(strat_obj, "GATE_POLICY", active_strat.get("gate_policy", "legacy"))
         is_agnostic = (str(gate_policy).lower() == "agnostic")
@@ -1172,6 +1471,8 @@ class TradingLoop:
             )
             last_dir = int(sigs.direction[-1]) if len(sigs.direction) else 0
             if last_dir == 0:
+                if last_bar_time is not None:
+                    self._last_bar_ts[wm_key] = str(last_bar_time)
                 return None
 
             def _opt_pos(arr):
@@ -1197,6 +1498,7 @@ class TradingLoop:
             sig_otype_code = int(sig_otype_arr[-1]) if (sig_otype_arr is not None and len(sig_otype_arr)) else 0
             sig_order_type = {0: "market", 1: "limit", 2: "stop"}.get(sig_otype_code, "market")
             sig_limit_px = _opt_pos(getattr(sigs, "limit_price", None))
+            sig_pending_ttl = int(getattr(strat_obj, "PENDING_TTL_BARS", 10) or 10)
             sig_size_mult = _opt_pos(getattr(sigs, "size_mult", None)) or 1.0
             if exec_rules.get("use_meta_labeler", False):
                 try:
@@ -1235,6 +1537,45 @@ class TradingLoop:
         macro_trend   = context.get("Macro_Trend", "Unknown")
         current_price = context.get("Current_Price", df_primary['close'].iloc[-1])
         direction     = "buy" if macro_trend == "Bullish" else "sell"
+
+        # Reject missing/NaN limit_price for pending order_type rather than falling back to market
+        if sig_order_type in ("limit", "stop") and not (sig_limit_px and sig_limit_px > 0):
+            logger.warning(f"[TradingLoop] {symbol}: Pending {sig_order_type} order missing valid limit_price — rejecting")
+            self._log_signal(symbol, "skip", f"Invalid {sig_order_type} order: missing/invalid limit_price",
+                             confidence, grade_str, context, df_1h=df_primary)
+            return None
+
+        # Check ALLOW_REVERSAL / same-direction duplicate positions
+        reversal_trade_ids: List[str] = []
+        try:
+            from core.position_tracker import positions
+            strat_open = [
+                p for p in positions.get_all()
+                if p.get("strategy_id") == strategy_id_for_signal
+            ]
+            sym_open = [p for p in strat_open if p.get("symbol") == symbol]
+            if sym_open:
+                same_dir = [
+                    p for p in sym_open
+                    if ("buy" if p.get("direction") in ("buy", "long") else "sell") == direction
+                ]
+                opp_dir = [
+                    p for p in sym_open
+                    if ("buy" if p.get("direction") in ("buy", "long") else "sell") != direction
+                ]
+                if allow_reversal and opp_dir:
+                    reversal_trade_ids = [p["trade_id"] for p in opp_dir]
+                if same_dir or (not reversal_trade_ids):
+                    logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' already has open same-direction position — skipping")
+                    return None
+            max_pos = int(active_strat.get("max_positions") or 1)
+            eff_open = len(strat_open) - len(reversal_trade_ids)
+            if max_pos > 0 and eff_open >= max_pos:
+                logger.info(f"[TradingLoop] {symbol}: strategy '{strategy_id_for_signal}' reached max_positions={max_pos} — skipping")
+                return None
+        except Exception as e:
+            logger.error(f"[TradingLoop] Reversal/position check failed: {e!r}")
+            return None
 
         # ── Gate Enforcement Strictly Respects Strategy GATE_POLICY & EXECUTION_RULES ──
         use_bias = bool(exec_rules.get("use_bias", not is_agnostic))
@@ -1278,6 +1619,8 @@ class TradingLoop:
             allowed_grades = {"A+": ["A+"], "A": ["A+", "A"], "B+": ["A+", "A", "B+"]}
             if grade not in allowed_grades.get(asset_min_grade, ["A+", "A", "B+"]):
                 logger.info(f"[TradingLoop] {symbol}: Grade {grade} rejected (min required: {asset_min_grade})")
+                self._log_signal(symbol, "skip", f"Grade {grade} rejected (min {asset_min_grade})",
+                                 confidence, grade_str, context, df_1h=df_primary)
                 return None
 
             asset_min_conf = asset_p.get("min_conf", 50)
@@ -1285,11 +1628,15 @@ class TradingLoop:
             min_conf = float(exec_rules.get("min_confidence", max(asset_min_conf, inst_conf_gate)))
             if confidence < min_conf:
                 logger.info(f"[TradingLoop] {symbol}: Confidence {confidence}% below gate {min_conf}%")
+                self._log_signal(symbol, "skip", f"Confidence {confidence}% below gate {min_conf}%",
+                                 confidence, grade_str, context, df_1h=df_primary)
                 return None
         elif exec_rules.get("min_confidence") is not None:
             strat_min_conf = float(exec_rules["min_confidence"])
             if confidence < strat_min_conf:
                 logger.info(f"[TradingLoop] {symbol}: Confidence {confidence}% below strategy min {strat_min_conf}%")
+                self._log_signal(symbol, "skip", f"Confidence {confidence}% below strategy min {strat_min_conf}%",
+                                 confidence, grade_str, context, df_1h=df_primary)
                 return None
 
         if use_mtf and df_1h is not None and df_4h is not None:
@@ -1316,6 +1663,8 @@ class TradingLoop:
                     df_5m = _get_ohlcv_with_ws_fallback(symbol, "5m", 50)
                     if df_5m is None or len(df_5m) < 10:
                         logger.info(f"[TradingLoop] {symbol}: Delta gate WAIT — no usable 5m feed")
+                        self._log_signal(symbol, "skip", "Delta gate WAIT: no usable 5m feed",
+                                         confidence, grade_str, context, df_1h=df_primary)
                         return None
                     delta_check = check_delta_confirmation(
                         df_5m, ob_zone, direction
@@ -1325,12 +1674,14 @@ class TradingLoop:
                             f"[TradingLoop] {symbol}: "
                             f"Delta gate ({delta_check.get('signal')}) — {delta_check['reason']}"
                         )
-                        # No real/confirmed delta means no entry. The
-                        # OHLCV approximation is evidence, not a substitute
-                        # for an unavailable footprint feed.
+                        self._log_signal(symbol, "skip",
+                                         f"Delta gate ({delta_check.get('signal')}): {delta_check['reason']}",
+                                         confidence, grade_str, context, df_1h=df_primary)
                         return None
         except Exception as e:
             logger.warning(f"[TradingLoop] Delta gate error — rejecting signal: {e}")
+            self._log_signal(symbol, "skip", f"Delta gate error: {e}",
+                             confidence, grade_str, context, df_1h=df_primary)
             return None
 
         # ── Zone 2: Jarvis Sentiment Override ────────────────────────────
@@ -1347,6 +1698,8 @@ class TradingLoop:
                         logger.info(
                             f"[TradingLoop] {symbol}: Jarvis veto — {override['reason']}"
                         )
+                        self._log_signal(symbol, "skip", f"Jarvis veto: {override['reason']}",
+                                         confidence, grade_str, context, df_1h=df_primary)
                         return None
                     elif action == "HALF_SIZE":
                         self._jarvis_half_size = True
@@ -1359,7 +1712,6 @@ class TradingLoop:
                 self._jarvis_half_size = False
 
         # Pre-calculate risk % honoring strategy's stored risk_per_trade + Signals.size_mult
-        from core.risk_agent import RiskAgent
         from core.streak_state import streak
 
         _sym_preset = get_symbol_preset(active_strat, symbol)
@@ -1431,7 +1783,7 @@ class TradingLoop:
                              confidence, grade_str, context, df_1h=df_primary)
             return None
 
-        risk_agent = RiskAgent()
+        risk_agent = self._get_risk_agent("default")
 
         equity = self._get_current_equity()
 
@@ -1544,9 +1896,10 @@ class TradingLoop:
         validated["exit_stop_px"]         = sig_exit_stop_px
         validated["max_hold_bars"]        = int(sig_max_hold) if sig_max_hold else None
         validated["eod_flatten"]          = sig_eod
-        validated["allow_reversal"]       = bool(getattr(strat_obj, "ALLOW_REVERSAL", False))
+        validated["allow_reversal"]       = allow_reversal
         validated["order_type"]           = sig_order_type
         validated["limit_price"]          = round(sig_limit_px, 5) if sig_limit_px else None
+        validated["pending_ttl_bars"]     = sig_pending_ttl
         validated["max_minlot_risk_mult"] = float(exec_rules.get("max_minlot_risk_mult", _RISK_CFG.get("max_minlot_risk_multiplier", 1.5)))
 
         # Derived reason for MT5 execution tab
@@ -1575,7 +1928,10 @@ class TradingLoop:
         node_name = self._get_node_name()
         is_cloud = node_name in ("aws", "gcp", "oracle")
 
-        if validated.get("order_type") in ("limit", "stop") and validated.get("limit_price"):
+        if validated.get("order_type") in ("limit", "stop"):
+            if not validated.get("limit_price"):
+                logger.warning(f"[TradingLoop] {symbol}: {validated.get('order_type')} missing limit_price — rejecting")
+                return None
             validated["strict_post_only"] = False
         elif ob_limit_price and ob_limit_price > 0:
             validated["order_type"]       = "limit"
@@ -1624,6 +1980,9 @@ class TradingLoop:
             "df_primary": df_primary,
             "df_1h": df_1h,
             "signal_id": signal_id,
+            "bar_time": last_bar_time,
+            "wm_key": wm_key,
+            "reversal_trade_ids": reversal_trade_ids,
         }
 
     def _execute_prepared_candidate(self, cand: dict) -> Optional[dict]:
@@ -1748,6 +2107,12 @@ class TradingLoop:
                                 f"[TradingLoop] {symbol}: Council adjustment produced "
                                 f"RR {_tp_dist / _sl_dist:.2f}:1 < 1.5 minimum — rejecting trade."
                             )
+                            self._log_signal(
+                                symbol, "council_rejected",
+                                f"Council RR {_tp_dist / _sl_dist:.2f}:1 < 1.5",
+                                confidence, grade_str, context if isinstance(context, dict) else {},
+                                df_1h=df_1h, signal_id=signal_id,
+                            )
                             return None
             except Exception as e:
                 logger.warning(f"[TradingLoop] Council gate error — rejecting signal: {e}")
@@ -1760,6 +2125,24 @@ class TradingLoop:
         else:
             logger.debug(f"[TradingLoop] {symbol}: Pre-trade AI council bypassed (ENABLE_PRETRADE_COUNCIL=false)")
 
+        # If ALLOW_REVERSAL flagged opposing open position(s), close them first
+        reversal_ids = cand.get("reversal_trade_ids") or []
+        if reversal_ids:
+            from core.position_tracker import positions, PositionTracker as _PT
+            rev_exit_px = float(entry_ref or current_price)
+            for rev_tid in reversal_ids:
+                rev_pos = positions.get(rev_tid)
+                if not rev_pos:
+                    continue
+                rev_entry = float(rev_pos.get("entry_price") or rev_exit_px)
+                rev_sl_dist = _PT.risk_distance(rev_pos) or (rev_entry * 0.001)
+                rev_r = ((rev_exit_px - rev_entry) / rev_sl_dist) if rev_pos.get("direction") in ("buy", "long") else ((rev_entry - rev_exit_px) / rev_sl_dist)
+                if not self._close_broker_and_record(rev_pos, rev_exit_px, rev_r, "reversal"):
+                    logger.warning(f"[TradingLoop] {symbol}: Reversal close of {rev_tid} failed — aborting reverse entry")
+                    self._log_signal(symbol, "failed", f"Reversal close failed ({rev_tid})",
+                                     confidence, grade_str, context, df_1h=df_1h, signal_id=signal_id)
+                    return None
+
         validated["expected_price"]       = entry_ref
         validated["expected_spread"]      = live_spread
         exec_t0 = time.perf_counter()
@@ -1768,47 +2151,65 @@ class TradingLoop:
 
         if result and result.get("status") in ("filled", "paper_filled"):
             self._trades_today += 1
-            try:
-                from core.database_manager import db
-                fill_px = float(result.get("fill_price") or entry_ref or current_price)
-                sl_px = float(validated.get("stop_loss") or 0.0)
-                rd_val = abs(float(entry_ref) - sl_px) if sl_px > 0 else None
-                db.record_tca(
-                    symbol=symbol,
-                    direction=direction,
-                    expected_price=float(entry_ref),
-                    fill_price=fill_px,
-                    side="entry",
-                    trade_id=result.get("trade_id"),
-                    signal_id=signal_id,
-                    strategy_id=strategy_id_for_signal,
-                    expected_spread=live_spread,
-                    risk_dist=rd_val,
-                    latency_ms=exec_latency_ms,
-                    exchange=exchange_name,
-                )
-            except Exception:
-                pass
+            if cand.get("wm_key") is not None and cand.get("bar_time") is not None:
+                self._last_bar_ts[cand["wm_key"]] = str(cand["bar_time"])
+            fills = result.get("fills") or [{
+                "trade_id":   result.get("trade_id"),
+                "fill_price": result.get("fill_price") or entry_ref or current_price,
+            }]
+            sl_px = float(validated.get("stop_loss") or 0.0)
+            rd_val = abs(float(entry_ref) - sl_px) if sl_px > 0 else None
+            for f_item in fills:
+                try:
+                    from core.database_manager import db
+                    fill_px = float(f_item.get("fill_price") or entry_ref or current_price)
+                    db.record_tca(
+                        symbol=symbol,
+                        direction=direction,
+                        expected_price=float(entry_ref),
+                        fill_price=fill_px,
+                        side="entry",
+                        trade_id=f_item.get("trade_id"),
+                        signal_id=signal_id,
+                        strategy_id=strategy_id_for_signal,
+                        expected_spread=live_spread,
+                        risk_dist=rd_val,
+                        latency_ms=exec_latency_ms,
+                        exchange=exchange_name,
+                    )
+                except Exception:
+                    pass
             self._log_signal(symbol, "traded", "Executed",
                              confidence, grade_str, context,
                              validated=validated, df_1h=df_1h,
                              signal_id=signal_id)
-                             
-            # Notify Telegram
+
+            # Notify Telegram for each opened fill
             try:
                 from core.position_tracker import positions
                 from interfaces.telegram_interface import tg
-                pos = positions.get(result.get("trade_id"))
-                if pos:
-                    tg.send_trade_open(pos)
+                for f_item in fills:
+                    pos = positions.get(f_item.get("trade_id"))
+                    if pos:
+                        tg.send_trade_open(pos)
             except Exception as e:
                 logger.error(f"[TradingLoop] Failed to send Telegram trade open: {e}")
-                
-            return {"executed": True, "trade_id": result.get("trade_id")}
+
+            return {"executed": True, "trade_id": result.get("trade_id"), "fills": fills}
+
+        if result and result.get("status") == "pending":
+            if cand.get("wm_key") is not None and cand.get("bar_time") is not None:
+                self._last_bar_ts[cand["wm_key"]] = str(cand["bar_time"])
+            self._log_signal(symbol, "pending", "Pending order placed",
+                             confidence, grade_str, context,
+                             validated=validated, df_1h=df_1h,
+                             signal_id=signal_id)
+            return {"executed": True, "pending": True, "trade_id": result.get("pending_id")}
 
         self._log_signal(symbol, "failed",
                          result.get("reason", "execution failed") if result else "no result",
-                         confidence, grade_str, context, df_1h=df_1h)
+                         confidence, grade_str, context, df_1h=df_1h,
+                         signal_id=signal_id)
         return None
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -2083,15 +2484,16 @@ class TradingLoop:
         return _get_session_name(h)
 
     def _get_drawdown_pct(self) -> float:
-        """Get current drawdown percentage."""
-        try:
-            from core.position_tracker import positions
-            equity = positions.get_current_equity()
-            peak   = positions.get_peak_equity()
-            if peak and peak > 0:
-                return round((peak - equity) / peak * 100, 2)
-        except Exception:
-            pass
+        """Get current drawdown percentage from tracked peak equity (falling back to PropFirmGuard)."""
+        from core.position_tracker import positions
+        equity = positions.get_current_equity()
+        peak   = positions.get_peak_equity()
+        if equity and peak and peak > 0:
+            return round(max(0.0, (peak - equity) / peak * 100.0), 2)
+        if self.prop_firm_guard and getattr(self.prop_firm_guard, "peak_equity", 0) > 0:
+            p_eq = float(self.prop_firm_guard.peak_equity)
+            c_eq = float(self.prop_firm_guard.current_equity or p_eq)
+            return round(max(0.0, (p_eq - c_eq) / p_eq * 100.0), 2)
         return 0.0
 
 

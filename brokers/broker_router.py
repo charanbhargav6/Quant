@@ -170,9 +170,9 @@ class BrokerRouter:
                 agent = self._get_zerodha()
                 return agent.close_position(symbol)
             elif exchange == "binance":
-                from core.database_manager import DatabaseManager
+                from core import database_manager as _dbm
                 from core.multi_tenant_broker_manager import get_multi_tenant_manager
-                db = DatabaseManager()
+                db = _dbm.db if getattr(_dbm, "db", None) is not None else _dbm.get_db()
                 mgr = get_multi_tenant_manager(db)
                 closed_any = False
                 for acc in db.get_accounts():
@@ -196,7 +196,8 @@ class BrokerRouter:
     # EXECUTION PATHS
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _active_broker_accounts(self, db, broker: str, strategy_id: str) -> list:
+    def _active_broker_accounts(self, db, broker: str, strategy_id: str,
+                                symbol: Optional[str] = None) -> list:
         """
         Shared multi-account filter for Zerodha/Binance, mirroring the
         pattern _execute_mt5 already uses: only 'connected' accounts of
@@ -218,7 +219,11 @@ class BrokerRouter:
         import json
         from core.strategy_registry import is_live_ready
 
-        if not is_live_ready(strategy_id):
+        try:
+            _live_ok = is_live_ready(strategy_id, symbol=symbol)
+        except TypeError:
+            _live_ok = is_live_ready(strategy_id)
+        if not _live_ok:
             logger.warning(
                 f"[Router] Strategy '{strategy_id}' is not live_ready "
                 f"(failed or pending walk-forward validation) — refusing "
@@ -283,10 +288,10 @@ class BrokerRouter:
         "verified" and "trading" are guaranteed to mean the same connection.
         """
         try:
-            from core.database_manager import DatabaseManager
+            from core import database_manager as _dbm
             from core.multi_tenant_broker_manager import get_multi_tenant_manager
 
-            db = DatabaseManager()
+            db = _dbm.db if getattr(_dbm, "db", None) is not None else _dbm.get_db()
             mgr = get_multi_tenant_manager(db)
             strategy_id = validated.get("strategy_id", "")
             # BUGFIX: this used to read validated["node"], which is the
@@ -294,7 +299,7 @@ class BrokerRouter:
             # strategy identifier. That meant is_live_ready() never matched
             # anything and silently blocked 100% of live trades for a week.
             # See core/strategy_registry.py's module docstring (INCIDENT).
-            active_accounts = self._active_broker_accounts(db, "binance", strategy_id)
+            active_accounts = self._active_broker_accounts(db, "binance", strategy_id, symbol=validated.get("symbol"))
 
             if not active_accounts:
                 return {"status": "failed", "reason": "No connected Binance accounts have this strategy enabled"}
@@ -407,22 +412,43 @@ class BrokerRouter:
                 "qty": lot_size,
                 "side": side,
                 "time_in_force": "gtc",
-                "order_class": "bracket",
-                "stop_loss": {"stop_price": str(round(float(sl_price), 4))},
-                "take_profit": {"limit_price": str(round(float(tp2_price), 4))},
             }
+            if sl_price is not None and float(sl_price) > 0:
+                order_kwargs["stop_loss"] = {"stop_price": str(round(float(sl_price), 4))}
+            if tp2_price is not None and float(tp2_price) > 0:
+                order_kwargs["take_profit"] = {"limit_price": str(round(float(tp2_price), 4))}
+            if "stop_loss" in order_kwargs and "take_profit" in order_kwargs:
+                order_kwargs["order_class"] = "bracket"
+            elif "stop_loss" in order_kwargs:
+                order_kwargs["order_class"] = "oto"
+
             if order_type == "limit" and limit_px:
                 order = alpaca.submit_order(type="limit", limit_price=str(round(float(limit_px), 4)), **order_kwargs)
-                fill_price = limit_px
+                fill_price = float(limit_px)
             else:
                 order = alpaca.submit_order(type="market", **order_kwargs)
-                fill_price = current_price
+                fill_price = float(current_price)
+
+            from core.position_tracker import positions
+            import uuid
+            trade_id = str(getattr(order, "id", "") or "") or str(uuid.uuid4())[:8].upper()
+            positions.open({
+                **validated,
+                "trade_id": trade_id,
+                "lot_size": lot_size,
+                "entry": fill_price,
+                "entry_price": fill_price,
+                "is_paper": False,
+                "exchange": "alpaca",
+                "signal_id": validated.get("signal_id"),
+            })
 
             return {
                 "id": order.id,
-                "trade_id": order.id,
+                "trade_id": trade_id,
                 "platform": "alpaca",
                 "status": "filled",
+                "fill_price": fill_price,
                 "symbol": symbol,
                 "direction": direction,
                 "entry": fill_price,
@@ -499,10 +525,10 @@ class BrokerRouter:
         """
         try:
             from config.config import get_lot_size
-            from core.database_manager import DatabaseManager
+            from core import database_manager as _dbm
             from core.multi_tenant_broker_manager import get_multi_tenant_manager
 
-            db = DatabaseManager()
+            db = _dbm.db if getattr(_dbm, "db", None) is not None else _dbm.get_db()
             mgr = get_multi_tenant_manager(db)
             strategy_id = validated.get("strategy_id", "")
             # BUGFIX: this used to read validated["node"], which is the
@@ -510,7 +536,7 @@ class BrokerRouter:
             # strategy identifier. That meant is_live_ready() never matched
             # anything and silently blocked 100% of live trades for a week.
             # See core/strategy_registry.py's module docstring (INCIDENT).
-            active_accounts = self._active_broker_accounts(db, "zerodha", strategy_id)
+            active_accounts = self._active_broker_accounts(db, "zerodha", strategy_id, symbol=validated.get("symbol"))
 
             if not active_accounts:
                 return {"status": "failed", "reason": "No connected Zerodha accounts have this strategy enabled"}
@@ -596,8 +622,8 @@ class BrokerRouter:
         try:
             agent = self._get_mt5()
             
-            from core.database_manager import DatabaseManager
-            db = DatabaseManager()
+            from core import database_manager as _dbm
+            db = _dbm.db if getattr(_dbm, "db", None) is not None else _dbm.get_db()
             accounts = db.get_accounts()
             # BUG FIX: previously filtered only by status=="connected", which
             # meant a Zerodha/Binance account sharing this table would have
@@ -625,7 +651,11 @@ class BrokerRouter:
             # walk-forward validation. Refuse the whole batch up front if
             # it hasn't, same as the Zerodha/Binance path.
             from core.strategy_registry import is_live_ready
-            if not is_live_ready(strategy_id):
+            try:
+                _live_ok = is_live_ready(strategy_id, symbol=validated.get("symbol"))
+            except TypeError:
+                _live_ok = is_live_ready(strategy_id)
+            if not _live_ok:
                 logger.warning(
                     f"[Router] Strategy '{strategy_id}' is not live_ready — "
                     f"refusing MT5 execution for ANY account regardless of "
@@ -634,7 +664,12 @@ class BrokerRouter:
                 return {"status": "failed", "reason": f"Strategy '{strategy_id}' has not passed walk-forward validation"}
 
             first_success_trade_id = None
+            first_fill_price = None
+            first_ticket = None
+            fills = []
+            pending_orders = []
             any_success = False
+            any_pending = False
             last_error = "MT5 not connected"
 
             for acc in active_accounts:
@@ -739,6 +774,7 @@ class BrokerRouter:
                     limit_price=validated.get("limit_price"),
                 )
 
+                _cap_risked = round(float(eq_value) * (float(risk_pct) / 100.0), 2)
                 if result.get("status") == "filled":
                     import uuid
                     trade_id = str(uuid.uuid4())[:8].upper()
@@ -746,15 +782,17 @@ class BrokerRouter:
                     from core.position_tracker import positions
                     positions.open({
                         **validated,
-                        "trade_id":     trade_id,
-                        "entry":        result["fill_price"],
-                        "entry_price":  result["fill_price"],
-                        "lot_size":     result["volume"],
-                        "is_paper":     False,
-                        "exchange":     "mt5",
-                        "mt5_ticket":   result["ticket"],
-                        "signal_id":    validated.get("signal_id"),
-                        "account_login": acc.get("login")
+                        "trade_id":       trade_id,
+                        "entry":          result["fill_price"],
+                        "entry_price":    result["fill_price"],
+                        "lot_size":       result["volume"],
+                        "capital_risked": _cap_risked,
+                        "is_paper":       False,
+                        "exchange":       "mt5",
+                        "mt5_ticket":     result["ticket"],
+                        "signal_id":      validated.get("signal_id"),
+                        "account_login":  acc.get("login"),
+                        "account_id":     acc.get("id"),
                     })
 
                     logger.info(
@@ -763,18 +801,69 @@ class BrokerRouter:
                         f"| Price: {result['fill_price']} | Ticket: {result['ticket']}"
                     )
                     any_success = True
+                    fills.append({
+                        "trade_id":       trade_id,
+                        "fill_price":     result["fill_price"],
+                        "volume":         result["volume"],
+                        "ticket":         result["ticket"],
+                        "account_login":  acc.get("login"),
+                        "capital_risked": _cap_risked,
+                    })
                     if not first_success_trade_id:
                         first_success_trade_id = trade_id
                         first_fill_price = result["fill_price"]
                         first_ticket = result["ticket"]
+                elif result.get("status") == "pending":
+                    from core.position_tracker import positions
+                    pending_id = positions.add_pending({
+                        **validated,
+                        "order_type":     result.get("order_type", validated.get("order_type", "limit")),
+                        "limit_price":    result.get("price", validated.get("limit_price")),
+                        "lot_size":       result.get("volume", lot_size),
+                        "capital_risked": _cap_risked,
+                        "is_paper":       False,
+                        "exchange":       "mt5",
+                        "mt5_ticket":     result["ticket"],
+                        "order_ticket":   result["ticket"],
+                        "signal_id":      validated.get("signal_id"),
+                        "account_login":  acc.get("login"),
+                        "account_id":     acc.get("id"),
+                    })
+                    logger.info(
+                        f"[Router] MT5 PENDING ⏳ | {symbol} {direction.upper()} "
+                        f"| Acc: {acc.get('login')} | Lot: {result.get('volume', lot_size)} "
+                        f"| Price: {result.get('price')} | OrderTicket: {result['ticket']}"
+                    )
+                    any_pending = True
+                    pending_orders.append({
+                        "pending_id":    pending_id,
+                        "ticket":        result["ticket"],
+                        "price":         result.get("price"),
+                        "volume":        result.get("volume", lot_size),
+                        "account_login": acc.get("login"),
+                    })
                 else:
                     last_error = result.get("reason", "unknown error")
                     logger.warning(f"[Router] MT5 order failed on acc {acc.get('login')}: {last_error}")
 
             if any_success:
-                return {"status": "filled", "trade_id": first_success_trade_id,
-                        "fill_price": first_fill_price,
-                        "mt5_ticket": first_ticket}
+                out = {
+                    "status":     "filled",
+                    "trade_id":   first_success_trade_id,
+                    "fill_price": first_fill_price,
+                    "mt5_ticket": first_ticket,
+                    "fills":      fills,
+                }
+                if pending_orders:
+                    out["pending_orders"] = pending_orders
+                return out
+            elif any_pending:
+                return {
+                    "status":         "pending",
+                    "pending_id":     pending_orders[0]["pending_id"],
+                    "mt5_ticket":     pending_orders[0]["ticket"],
+                    "pending_orders": pending_orders,
+                }
             else:
                 return {"status": "failed", "reason": last_error}
 
