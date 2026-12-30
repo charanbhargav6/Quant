@@ -436,3 +436,43 @@ def test_job_manager_tick_500_cancel_and_clone_backtest_error(tmp_path, monkeypa
         force=True,
     )
     assert code == 422 and res["ok"] is False and "backtest queue failed" in res["error"].lower()
+
+
+def test_dashboard_injects_local_ui_token_for_delete_and_mutations(tmp_path, monkeypatch):
+    import quant_server as qs
+    from core import backtest_endpoints as be, strategy_registry as sr
+
+    monkeypatch.setenv("CRAVE_API_TOKEN", "real-admin-secret-xyz")
+    monkeypatch.setattr(sr, "STRATEGIES_FILE", tmp_path / "strategies.json")
+    monkeypatch.setattr(sr, "LEGACY_CANDIDATES_FILE", tmp_path / "candidates.json")
+    sr.add_strategy({"id": "del_me_1", "name": "DelMe", "adapter": "adapter:ema_cross", "instruments": ["EURUSD=X"], "timeframe": "15m"})
+
+    client = qs.app.test_client()
+    # Localhost /dashboard gets ephemeral UI token (never the .env CRAVE_API_TOKEN!)
+    dash = client.get("/dashboard", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+    assert dash.status_code == 200
+    body = dash.get_data(as_text=True)
+    ui_tok = be.get_local_ui_token()
+    assert ui_tok in body
+    assert "real-admin-secret-xyz" not in body
+
+    # Remote IP must NOT receive local UI token
+    rem_dash = client.get("/dashboard", environ_base={"REMOTE_ADDR": "203.0.113.5"})
+    assert rem_dash.status_code == 200
+    assert ui_tok not in rem_dash.get_data(as_text=True)
+
+    # Localhost DELETE strategy succeeds with local UI token, even when CRAVE_API_TOKEN is set
+    r_del = client.delete(
+        "/api/strategies/del_me_1",
+        headers={"Origin": "http://127.0.0.1:8765", "X-CRAVE-Token": ui_tok},
+        environ_base={"REMOTE_ADDR": "127.0.0.1"},
+    )
+    assert r_del.status_code == 200 and r_del.get_json()["ok"] is True
+
+    # Untrusted Origin with UI token STILL returns 403, and remote IP with UI token STILL returns 403
+    assert client.post("/api/backtests/run", json={}, headers={"Origin": "https://evil.example", "X-CRAVE-Token": ui_tok}, environ_base={"REMOTE_ADDR": "127.0.0.1"}).status_code == 403
+    assert client.post("/api/backtests/run", json={}, headers={"X-CRAVE-Token": ui_tok}, environ_base={"REMOTE_ADDR": "203.0.113.5"}).status_code == 403
+
+    # Admin-only endpoints NEVER accept the ephemeral local UI token
+    assert client.post("/api/admin/emergency_stop", json={}, headers={"X-CRAVE-Token": ui_tok}, environ_base={"REMOTE_ADDR": "127.0.0.1"}).status_code == 403
+

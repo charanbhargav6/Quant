@@ -13,7 +13,7 @@ Security: this module does NOT add CRAVE-wide auth, but its mutating routes (run
 The heavy work runs in a SEPARATE PROCESS (backtesting.pipeline.runner) so it can never block Flask,
 the GIL, the trading loop, or the live MT5 session.
 """
-import hashlib, hmac, inspect, json, logging, math, os, re, subprocess, sys, threading, time
+import hashlib, hmac, inspect, json, logging, math, os, re, secrets, subprocess, sys, threading, time
 from urllib.parse import urlparse
 from flask import Response, abort, jsonify, make_response, request, send_file
 from backtesting.pipeline import settings as S, store
@@ -21,6 +21,20 @@ from backtesting.pipeline import strategies as strat_mod
 
 _mgr = None
 _PROMO_LOCK = threading.Lock()
+_LOCAL_UI_CSRF_TOKEN = secrets.token_urlsafe(32)
+
+
+def get_local_ui_token() -> str:
+    """Return the per-process ephemeral UI CSRF token (never the admin .env CRAVE_API_TOKEN)."""
+    return _LOCAL_UI_CSRF_TOKEN
+
+
+def is_valid_local_ui_token(tok: str, remote_addr: str = "") -> bool:
+    """Accept the ephemeral UI token strictly for localhost browser requests."""
+    remote = (remote_addr or "").split(":")[0].lower()
+    if remote not in {"127.0.0.1", "::1", "localhost"}:
+        return False
+    return bool(tok) and hmac.compare_digest(str(tok), _LOCAL_UI_CSRF_TOKEN)
 
 # Security: validate job IDs before any filesystem operation to prevent path traversal.
 # Format: bt_YYYYMMDD_HHMMSS_xxxx  (4 lowercase hex chars)
@@ -158,7 +172,9 @@ def _guard():
     expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
     tok = str(request.headers.get("X-CRAVE-Token", "") or "")
     if expected:
-        if not (tok and hmac.compare_digest(tok, expected)):
+        ok_env = bool(tok) and hmac.compare_digest(tok, expected)
+        ok_ui = is_valid_local_ui_token(tok, request.remote_addr or "")
+        if not (ok_env or ok_ui):
             abort(403)
 
     allowed = _allowed_hosts()

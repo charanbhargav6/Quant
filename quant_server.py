@@ -86,10 +86,13 @@ def _enforce_api_mutation_guard():
         return None
     import hmac
     from urllib.parse import urlparse
+    from core.backtest_endpoints import is_valid_local_ui_token
     expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
     tok = str(request.headers.get("X-CRAVE-Token", "") or "")
     if expected:
-        if not (tok and hmac.compare_digest(tok, expected)):
+        ok_env = bool(tok) and hmac.compare_digest(tok, expected)
+        ok_ui = is_valid_local_ui_token(tok, request.remote_addr or "")
+        if not (ok_env or ok_ui):
             return jsonify({"ok": False, "error": "Forbidden: invalid or missing X-CRAVE-Token"}), 403
 
     allowed = _allowed_origin_hosts()
@@ -296,17 +299,32 @@ def index():
     from flask import redirect
     return redirect("/dashboard", code=302)
 
+def _serve_ui_html(ui_path: Path):
+    """Serve dashboard HTML, injecting a localhost-only ephemeral CSRF token (never .env CRAVE_API_TOKEN)."""
+    html = ui_path.read_text(encoding="utf-8")
+    remote = (request.remote_addr or "").split(":")[0].lower()
+    if remote in {"127.0.0.1", "::1", "localhost"}:
+        from core.backtest_endpoints import get_local_ui_token
+        tok_js = json.dumps(get_local_ui_token())
+        tag = f"<script>window.CRAVE_API_TOKEN = window.CRAVE_API_TOKEN || {tok_js};</script>"
+        if re.search(r"<head\b[^>]*>", html, re.I):
+            html = re.sub(r"(<head\b[^>]*>)", rf"\1\n{tag}", html, count=1, flags=re.I)
+        else:
+            html = tag + "\n" + html
+    r = make_response(html)
+    r.mimetype = "text/html; charset=utf-8"
+    r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    r.headers["Pragma"] = "no-cache"
+    r.headers["Expires"] = "0"
+    return r
+
 @app.route("/legacy")
 def index_legacy():
     """Old quant_engine_ui.html — kept for reference."""
     ui = Path(__file__).parent / "quant_engine_ui.html"
     if not ui.exists():
         abort(404)
-    r = make_response(send_file(str(ui)))
-    r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    r.headers["Pragma"] = "no-cache"
-    r.headers["Expires"] = "0"
-    return r
+    return _serve_ui_html(ui)
 
 @app.route("/favicon.ico")
 def favicon():
@@ -324,11 +342,7 @@ def new_dashboard():
     ui = Path(__file__).parent / "dashboard" / "index.html"
     if not ui.exists():
         abort(404, description="Dashboard not found — run the dashboard build first.")
-    r = make_response(send_file(str(ui)))
-    r.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-    r.headers["Pragma"]        = "no-cache"
-    r.headers["Expires"]       = "0"
-    return r
+    return _serve_ui_html(ui)
 
 @app.route("/dashboard/<path:filename>")
 def dashboard_static(filename):
