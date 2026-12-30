@@ -426,6 +426,7 @@ def test_delete_account_passes_db_to_get_supervisor(monkeypatch, tmp_path):
     import quant_server
     from core.database_manager import DatabaseManager
     import core.multi_tenant_broker_manager as mtbm
+    import core.process_supervisor as psm
 
     db = DatabaseManager(db_path=str(tmp_path / "del_acc.db"))
     db.add_account("demo", "777888", "enc", "DemoSrv", 10000.0, "connected", '["all"]')
@@ -435,8 +436,12 @@ def test_delete_account_passes_db_to_get_supervisor(monkeypatch, tmp_path):
 
     monkeypatch.setattr(quant_server, "_db", db)
     monkeypatch.setattr(quant_server, "get_db_agent", lambda: db)
+    passed_mgr_dbs = []
+    passed_sup_dbs = []
     fake_mgr = MagicMock()
-    monkeypatch.setattr(mtbm, "get_multi_tenant_manager", lambda _db: fake_mgr)
+    fake_sup = MagicMock()
+    monkeypatch.setattr(mtbm, "get_multi_tenant_manager", lambda _db: (passed_mgr_dbs.append(_db), fake_mgr)[1])
+    monkeypatch.setattr(psm, "get_supervisor", lambda _db: (passed_sup_dbs.append(_db), fake_sup)[1])
 
     try:
         client = quant_server.app.test_client()
@@ -446,14 +451,24 @@ def test_delete_account_passes_db_to_get_supervisor(monkeypatch, tmp_path):
         )
         assert resp.status_code == 200
         assert db.get_account(acc_id) is None
+        assert passed_sup_dbs == [db]
+        assert passed_mgr_dbs == [db]
+        fake_sup.stop.assert_called_once_with(acc_id, reason="account_deleted")
+        fake_mgr.remove_agent.assert_called_once_with(acc_id)
 
         # Also verify string login deletion works
         db.add_account("demo", "str_login_777", "enc", "DemoSrv2", 10000.0, "connected", '["all"]')
+        row2 = db.query_one("SELECT id FROM accounts WHERE login='str_login_777'")
+        acc_id2 = row2["id"]
         resp2 = client.delete(
             "/api/accounts/str_login_777",
             headers={"Origin": "http://127.0.0.1:8765"},
         )
         assert resp2.status_code == 200
         assert db.get_account("str_login_777") is None
+        assert passed_sup_dbs == [db, db]
+        assert passed_mgr_dbs == [db, db]
+        fake_sup.stop.assert_any_call(acc_id2, reason="account_deleted")
+        fake_mgr.remove_agent.assert_any_call(acc_id2)
     finally:
         _close_db(db)

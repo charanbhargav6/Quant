@@ -13,13 +13,14 @@ Security: this module does NOT add CRAVE-wide auth, but its mutating routes (run
 The heavy work runs in a SEPARATE PROCESS (backtesting.pipeline.runner) so it can never block Flask,
 the GIL, the trading loop, or the live MT5 session.
 """
-import json, logging, os, re, subprocess, sys, threading, time
+import hashlib, hmac, inspect, json, logging, math, os, re, subprocess, sys, threading, time
 from urllib.parse import urlparse
 from flask import Response, abort, jsonify, make_response, request, send_file
 from backtesting.pipeline import settings as S, store
 from backtesting.pipeline import strategies as strat_mod
 
 _mgr = None
+_PROMO_LOCK = threading.Lock()
 
 # Security: validate job IDs before any filesystem operation to prevent path traversal.
 # Format: bt_YYYYMMDD_HHMMSS_xxxx  (4 lowercase hex chars)
@@ -57,19 +58,19 @@ class JobManager:
                 j = store.get_job(jid)
                 if j and j["status"] in ("running", "queued"):
                     store.update_job(jid, status="failed", verdict="ERROR", finished_at=store.now(), error=f"runner exited with code {rc} (see State/backtests/{jid}/runner.log)")
-            for j in store.list_jobs(50):                      # runners spawned by another process that died
+            for j in store.list_jobs(500):                      # runners spawned by another process that died
                 if j["status"] == "running" and j["id"] not in self.procs and store.job_age_s(j) > 120:
-                    store.update_job(j["id"], status="failed", verdict="ERROR", finished_at=store.now(), error="runner stopped unexpectedly")
-            queued = sorted([j for j in store.list_jobs(50) if j["status"] == "queued"], key=lambda j: j["created_at"])
+                    store.update_job(jid=j["id"], status="failed", verdict="ERROR", finished_at=store.now(), error="runner stopped unexpectedly")
+            queued = sorted([j for j in store.list_jobs(500) if j["status"] == "queued"], key=lambda j: j["created_at"])
             if queued and store.claim_job(queued[0]["id"]):    # atomic: at most one runner system-wide
                 self._spawn(queued[0]["id"])
 
     def _spawn(self, jid):
-        logf = open(store.job_dir(jid) / "runner.log", "a", encoding="utf-8")
         kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": str(S.ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")}
-        p = subprocess.Popen([sys.executable, "-m", "backtesting.pipeline.runner", "--job-id", jid], cwd=str(S.ROOT),
-                             stdout=logf, stderr=subprocess.STDOUT, env=env, **kw)
+        with open(store.job_dir(jid) / "runner.log", "a", encoding="utf-8") as logf:
+            p = subprocess.Popen([sys.executable, "-m", "backtesting.pipeline.runner", "--job-id", jid], cwd=str(S.ROOT),
+                                 stdout=logf, stderr=subprocess.STDOUT, env=env, **kw)
         self.procs[jid] = p; store.update_job(jid, pid=p.pid)
         self.log.info("backtest job %s started (pid %s)", jid, p.pid)
 
@@ -81,9 +82,13 @@ class JobManager:
         store.request_cancel(jid)
         def _kill():
             time.sleep(30)
-            p = self.procs.get(jid)
-            if p and p.poll() is None:
-                p.terminate(); store.update_job(jid, status="cancelled", verdict="CANCELLED", finished_at=store.now())
+            with self.lock:
+                p = self.procs.get(jid)
+                if p and p.poll() is None:
+                    p.terminate()
+                    j_cur = store.get_job(jid)
+                    if j_cur and j_cur.get("status") not in store.TERMINAL:
+                        store.update_job(jid, status="cancelled", verdict="CANCELLED", finished_at=store.now())
         threading.Thread(target=_kill, daemon=True).start(); return True
 
 def get_manager(log=None):
@@ -134,21 +139,51 @@ def submit_backtest(strategy_ref, symbol=None, days=None, **opts):
     get_manager()
     return jid
 
+def _allowed_hosts() -> set[str]:
+    allowed = {"127.0.0.1", "localhost", "::1"}
+    req_host = (request.host or "").split(":")[0].lower()
+    if req_host:
+        allowed.add(req_host)
+    for o in os.environ.get("CRAVE_ALLOWED_ORIGINS", "").split(","):
+        s = o.strip()
+        if not s:
+            continue
+        parsed_host = (urlparse(s).hostname or s.split(":")[0]).strip().lower()
+        if parsed_host:
+            allowed.add(parsed_host)
+    return allowed
+
+
 def _guard():
-    # NOTE: CRAVE_API_TOKEN is intentionally NOT checked here.
-    # The backtest run endpoint is called from the local dashboard (127.0.0.1)
-    # which cannot attach custom auth headers. The Origin check below is the
-    # correct protection — it already restricts to localhost only.
-    # CRAVE_API_TOKEN is only used by the destructive /api/admin/emergency_stop.
+    expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
+    tok = str(request.headers.get("X-CRAVE-Token", "") or "")
+    if expected:
+        if not (tok and hmac.compare_digest(tok, expected)):
+            abort(403)
+
+    allowed = _allowed_hosts()
     origin = request.headers.get("Origin")
     if origin:
         if origin == "null":
-            if os.environ.get("CRAVE_ALLOW_NULL_ORIGIN") != "1": abort(403)
+            if os.environ.get("CRAVE_ALLOW_NULL_ORIGIN") != "1":
+                abort(403)
             return
         host = (urlparse(origin).hostname or "").lower()
-        allowed = {"127.0.0.1", "localhost", "::1", request.host.split(":")[0].lower()}
-        extra = {urlparse(o.strip()).hostname for o in os.environ.get("CRAVE_ALLOWED_ORIGINS", "").split(",") if o.strip()}
-        if host not in allowed | extra: abort(403)
+        if not host or host not in allowed:
+            abort(403)
+        return
+
+    referer = request.headers.get("Referer")
+    if referer:
+        ref_host = (urlparse(referer).hostname or "").lower()
+        if not ref_host or ref_host not in allowed:
+            abort(403)
+        return
+
+    remote = (request.remote_addr or "").split(":")[0].lower()
+    if remote not in {"127.0.0.1", "::1", "localhost"}:
+        if not (expected and tok and hmac.compare_digest(tok, expected)):
+            abort(403)
 
 def _public(j):
     return {"job_id": j["id"], "created_at": j["created_at"], "started_at": j["started_at"], "finished_at": j["finished_at"],
@@ -242,6 +277,8 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 except ValueError as ve: return jsonify({"error": f"Invalid date: {ve}"}), 400
             # Optional account, cost, IS/OOS & MT5 tester parameters
             deposit = float(b.get("deposit") or 10000.0)
+            if not math.isfinite(deposit) or deposit <= 0:
+                return jsonify({"error": "deposit must be a positive finite number"}), 400
             leverage = max(1, int(b.get("leverage") or 100))
             is_pct = max(10.0, min(95.0, float(b.get("is_pct") or 70.0)))
             comm_raw = b.get("commission_per_lot")
@@ -289,7 +326,7 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             except strat_mod.StrategyNotBacktestable:
                 raise
             except Exception as _pf_exc:
-                log.debug("WFO preflight skipped: %s", _pf_exc)
+                log.warning("WFO preflight failed: %s", _pf_exc)
 
             jid = submit_backtest(
                 ref, (b.get("symbol") or None), days,
@@ -391,20 +428,56 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
     def bt_stream(job_id):
         _validate_job_id(job_id)
         if not store.get_job(job_id): return jsonify({"error": "not found"}), 404
+        try:
+            since_seq = int(request.args.get("since") or request.headers.get("Last-Event-ID") or 0)
+        except (TypeError, ValueError):
+            since_seq = 0
         def gen():
-            last_m, last_hb, deadline = 0.0, time.time(), time.time() + 24 * 3600
+            last_sig, last_hb, deadline = None, time.time(), time.time() + 24 * 3600
+            ev_offset = 0
+            last_seq = since_seq
+            sent_pending = False
+            ev_path = S.RUNS_DIR / job_id / "events.jsonl"
+            snap_path = S.RUNS_DIR / job_id / "snapshot.json"
             while time.time() < deadline:
-                p = S.RUNS_DIR / job_id / "snapshot.json"
-                try: m = p.stat().st_mtime
-                except OSError: m = 0.0
+                if ev_path.exists():
+                    try:
+                        with open(ev_path, "r", encoding="utf-8", errors="ignore") as ef:
+                            ef.seek(ev_offset)
+                            chunk = ef.read()
+                            ev_offset = ef.tell()
+                        for ln in chunk.splitlines():
+                            if not ln.strip():
+                                continue
+                            try:
+                                ev_obj = json.loads(ln)
+                                seq = int(ev_obj.get("seq") or 0)
+                            except Exception:
+                                continue
+                            if seq > last_seq:
+                                last_seq = seq
+                                ev_type = str(ev_obj.get("type") or "event")
+                                yield f"id: {seq}\nevent: {ev_type}\ndata: {json.dumps(ev_obj, default=str)}\n\n"
+                    except OSError:
+                        pass
+                try:
+                    st_stat = snap_path.stat()
+                    sig = (getattr(st_stat, "st_mtime_ns", int(st_stat.st_mtime * 1e9)), st_stat.st_size)
+                except OSError:
+                    sig = None
                 j = store.get_job(job_id)
-                if m and m != last_m:
-                    last_m = m; snap = store.read_snapshot(job_id)
-                    if snap: yield f"event: snapshot\ndata: {json.dumps(snap, default=str)}\n\n"
-                elif not m and last_m == 0.0 and j:
-                    last_m = -1; yield f"event: snapshot\ndata: {json.dumps(_pending_snapshot(j), default=str)}\n\n"
+                if sig is not None and sig != last_sig:
+                    last_sig = sig; snap = store.read_snapshot(job_id)
+                    if snap:
+                        if j and j["status"] in store.TERMINAL and snap.get("status") not in store.TERMINAL:
+                            snap.update(status=j["status"], verdict=j["verdict"], error=j["error"])
+                        yield f"event: snapshot\ndata: {json.dumps(snap, default=str)}\n\n"
+                elif sig is None and not sent_pending and j:
+                    sent_pending = True; yield f"event: snapshot\ndata: {json.dumps(_pending_snapshot(j), default=str)}\n\n"
                 if j and j["status"] in store.TERMINAL:
                     snap = store.read_snapshot(job_id) or _pending_snapshot(j)
+                    if snap.get("status") not in store.TERMINAL:
+                        snap.update(status=j["status"], verdict=j["verdict"], error=j["error"])
                     yield f"event: snapshot\ndata: {json.dumps(snap, default=str)}\n\nevent: end\ndata: {{}}\n\n"; return
                 if time.time() - last_hb > 15: last_hb = time.time(); yield ": hb\n\n"
                 time.sleep(0.4)
@@ -418,30 +491,67 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
 
     @app.route("/api/backtests/<job_id>/promote_symbol", methods=["POST"])
     def bt_promote_symbol(job_id):
-        """Add the backtest's symbol to the strategy's instruments list in strategy_registry.py.
-        Only allowed when verdict == 'ROBUST'. Human still has to set live_ready=True manually."""
+        """Add the backtest's symbol to the strategy's instruments list and optionally mark live_ready.
+        Requires completed status, verdict == 'ROBUST', live_parity == True, holdout_status == 'PASS',
+        and matching current code_hash + resolved params.
+        """
         _guard()
         _validate_job_id(job_id)
         j = store.get_job(job_id)
         if not j: return jsonify({"error": "not found"}), 404
-        if j.get("verdict") != "ROBUST": return jsonify({"error": "Only ROBUST backtests can suggest a symbol promotion"}), 422
+        if j.get("status") != "completed" or j.get("verdict") != "ROBUST":
+            return jsonify({"error": "Only completed ROBUST backtests can suggest a symbol promotion"}), 422
         _sum = j.get("summary") or {}
-        _prov = j.get("provenance") or {}
+        snap = store.read_snapshot(job_id) or {}
+        _prov = j.get("provenance") or snap.get("provenance") or {}
+        if not _prov:
+            _prov_path = store.job_dir(job_id) / "provenance.json"
+            if _prov_path.exists():
+                try:
+                    _prov = json.loads(_prov_path.read_text(encoding="utf-8"))
+                except Exception:
+                    _prov = {}
         if _sum.get("backtest_only") or _prov.get("backtest_only") or (_sum.get("live_parity") is False) or (_prov.get("live_parity") is False):
             feats = _sum.get("unsupported_live_features") or _prov.get("unsupported_live_features") or ["non-legacy execution"]
             return jsonify({"error": f"Backtest-only strategy (live_parity=False: {', '.join(feats)}) cannot be promoted to live without live engine support."}), 422
+        if _sum.get("validation_level") == "portfolio_partial":
+            return jsonify({"error": "Portfolio partial backtests cannot be promoted directly; run full single-asset validation."}), 422
+        ho_status = _sum.get("holdout_status") or (snap.get("holdout") or {}).get("status") or ((snap.get("metrics") or {}).get("holdout_status"))
+        if ho_status != "PASS":
+            return jsonify({"error": f"Frozen holdout must PASS before live promotion (holdout_status={ho_status or 'MISSING'})."}), 422
         sym = j.get("symbol", "")
         ref = j.get("strategy_ref", "")
         if not sym or not ref: return jsonify({"error": "missing symbol or strategy_ref"}), 400
-        from core.strategy_registry import get_strategy, list_strategies, update_strategy
+        from core.strategy_registry import get_strategy, get_symbol_preset, get_symbol_preset_key, list_strategies, update_strategy, upsert_symbol_preset
         s = get_strategy(ref)
         if not s:
             for item in list_strategies():
-                if item.get("adapter") == ref or f"custom:{item.get('id')}" == ref:
+                if item.get("adapter") == ref or f"custom:{item.get('id')}" == ref or f"custom:{item.get('id')}" == f"custom:{ref}":
                     s = item
                     break
         if not s:
             return jsonify({"error": f"Strategy {ref} not found in registry"}), 404
+
+        # Verify strategy code_hash + resolved params match the backtest provenance
+        try:
+            resolve_ref = s.get("adapter") or ref
+            strat_obj, _ = strat_mod.resolve(resolve_ref, sym)
+            try:
+                src = inspect.getsource(type(strat_obj))
+                cur_code_hash = hashlib.sha256(src.encode("utf-8", errors="replace")).hexdigest()[:16]
+            except Exception:
+                cur_code_hash = hashlib.sha256(type(strat_obj).__qualname__.encode("utf-8")).hexdigest()[:16]
+            cur_params = dict(getattr(strat_obj, "params", {}) or {})
+        except Exception as exc:
+            return jsonify({"error": f"Strategy resolution failed for promotion check: {exc}"}), 422
+
+        prov_ch = _prov.get("code_hash")
+        if not prov_ch or prov_ch != cur_code_hash:
+            return jsonify({"error": "Strategy code changed since backtest job (code_hash mismatch); re-run backtest before promoting."}), 422
+        prov_params = _prov.get("resolved_strategy_params")
+        if prov_params is None or store._hash_obj(prov_params) != store._hash_obj(cur_params):
+            return jsonify({"error": "Strategy parameters changed since backtest job; re-run backtest before promoting."}), 422
+
         sid = s["id"]
         ins = list(s.get("instruments") or [])
         already = sym in ins
@@ -452,23 +562,40 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         approve_live = bool(body.get("approve_live", True))
         if approve_live:
             import datetime as _dt
-            update_strategy(
-                sid,
-                live_ready=True,
-                enabled=True,
-                status="live_ready",
-                promoted_job_id=job_id,
-                promoted_at=_dt.datetime.utcnow().isoformat(),
-            )
+            now_iso = _dt.datetime.utcnow().isoformat()
+            pbs = s.get("params_by_symbol") if isinstance(s.get("params_by_symbol"), dict) else None
+            if pbs:
+                pkey = get_symbol_preset_key(s, sym) or sym
+                preset = get_symbol_preset(s, sym) or {}
+                preset_tf = str(preset.get("timeframe") or "").strip().lower()
+                prov_tf = str(_prov.get("timeframe") or "").strip().lower()
+                if preset_tf and prov_tf and preset_tf != prov_tf:
+                    return jsonify({"error": f"Job timeframe '{prov_tf}' does not match preset timeframe '{preset_tf}' for {sym}."}), 422
+                upsert_symbol_preset(sid, pkey, {
+                    "live_ready": True, "enabled": True, "status": "live_ready",
+                    "promoted_job_id": job_id, "promoted_at": now_iso,
+                })
+            else:
+                update_strategy(
+                    sid,
+                    live_ready=True,
+                    enabled=True,
+                    status="live_ready",
+                    promoted_job_id=job_id,
+                    promoted_at=now_iso,
+                )
         note_path = S.ROOT / "State" / "promotion_suggestions.json"
-        try:
-            notes = json.loads(note_path.read_text(encoding="utf-8")) if note_path.exists() else []
-        except Exception:
-            notes = []
         import datetime as _dt
-        notes.append({"job_id": job_id, "strategy_ref": ref, "strategy_id": sid, "symbol": sym,
-                      "verdict": "ROBUST", "live_ready": approve_live, "suggested_at": _dt.datetime.utcnow().isoformat()})
-        tmp = note_path.with_suffix(".tmp"); tmp.write_text(json.dumps(notes, indent=2), encoding="utf-8"); tmp.replace(note_path)
+        with _PROMO_LOCK:
+            try:
+                notes = json.loads(note_path.read_text(encoding="utf-8")) if note_path.exists() else []
+            except Exception:
+                notes = []
+            notes.append({"job_id": job_id, "strategy_ref": ref, "strategy_id": sid, "symbol": sym,
+                          "verdict": "ROBUST", "holdout_status": ho_status, "live_ready": approve_live,
+                          "suggested_at": _dt.datetime.utcnow().isoformat()})
+            note_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = note_path.with_suffix(".tmp"); tmp.write_text(json.dumps(notes, indent=2), encoding="utf-8"); tmp.replace(note_path)
         msg = (f"Strategy '{s.get('name', sid)}' promoted to LIVE READY for {sym}." if approve_live
                else f"Symbol {sym} added to {sid} (paper only until promoted).")
         return jsonify({"ok": True, "already_present": already, "live_ready": approve_live, "note": msg, "instruments": ins}), 200

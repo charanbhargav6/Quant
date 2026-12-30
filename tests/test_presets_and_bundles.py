@@ -211,31 +211,20 @@ class DummyPresetStrat(Strategy):
     })
 
     monkeypatch.setattr(strat_mod, "_registry_def", lambda sid: strategy_registry.get_strategy(sid))
-    # Point strategies.py custom path lookup at tmp_path via Path patching
-    orig_resolve = strat_mod.resolve
-
-    def _patched_resolve(ref, symbol=None, params=None):
-        cid = ref.split(":", 1)[1] if ref.startswith("custom:") else ref
-        py_file = custom_dir / f"{cid}.py"
-        sdef = strategy_registry.get_strategy(cid)
-        preset = strategy_registry.get_symbol_preset(sdef, symbol)
-        eff_params = params if params is not None else {**(sdef.get("params") or {}), **((preset or {}).get("params") or {})}
-        inst, meta = strat_mod.build_sandboxed_strategy_from_source(
-            py_file.read_text(encoding="utf-8"), symbol=symbol, params=eff_params, filename=str(py_file), fallback_key=cid
-        )
-        info = {"name": sdef["name"], "symbol": symbol, "kind": "custom"}
-        if preset and preset.get("timeframe"):
-            info["timeframe"] = preset["timeframe"]
-            inst.TIMEFRAME = preset["timeframe"]
-        return inst, info
-
-    assert orig_resolve is not None
-    st_gold, inf_gold = _patched_resolve("custom:custom_res1", "XAUUSD=X")
-    st_gbp, inf_gbp = _patched_resolve("custom:custom_res1", "GBPUSD=X")
-    assert st_gold.params["period"] == 14
-    assert inf_gold["timeframe"] == "15m"
-    assert st_gbp.params["period"] == 30
-    assert inf_gbp["timeframe"] == "5m"
+    # Place temporary file in strategies_custom/ (cleaned in finally) so real strat_mod.resolve() executes end-to-end
+    custom_file = Path(__file__).resolve().parents[1] / "backtesting" / "strategies_custom" / "custom_res1.py"
+    custom_file.write_text(strat_code, encoding="utf-8")
+    try:
+        st_gold, inf_gold = strat_mod.resolve("custom:custom_res1", "XAUUSD=X")
+        st_gbp, inf_gbp = strat_mod.resolve("custom:custom_res1", "GBPUSD=X")
+        assert st_gold.params["period"] == 14
+        assert inf_gold["timeframe"] == "15m"
+        assert st_gold.TIMEFRAME == "15m"
+        assert st_gbp.params["period"] == 30
+        assert inf_gbp["timeframe"] == "5m"
+        assert st_gbp.TIMEFRAME == "5m"
+    finally:
+        custom_file.unlink(missing_ok=True)
 
 
 # ── 5. Flask API Endpoint Tests ───────────────────────────────────────────────
@@ -300,25 +289,48 @@ class ApiPresetStrat(Strategy):
     assert r_g.status_code == 200
     assert r_g.get_json()["counts"]["presets"] == 2
 
-    # Per-asset promote_live: ONLY XAUUSD=X has ROBUST 15m job; GBPUSD=X (5m) must be blocked!
+    # Per-asset promote_live: ONLY XAUUSD=X has completed ROBUST + holdout PASS + matching code_hash/params 15m job
+    import hashlib as _hl
+    from backtesting.pipeline import strategies as _bt_strat
+    st_gold_inst, _ = _bt_strat.build_sandboxed_strategy_from_source(
+        strat_code, symbol="XAUUSD=X", params={"period": 14, "mult": 2.0}, filename=str(py_path), fallback_key="custom_api1"
+    )
+    gold_code_hash = _hl.sha256(type(st_gold_inst).__qualname__.encode("utf-8")).hexdigest()[:16]
     fake_jobs = [
         {
             "id": "job_gold_15m",
             "strategy_ref": "custom_api1",
             "symbol": "XAUUSD=X",
+            "status": "completed",
             "verdict": "ROBUST",
             "params": {"timeframe": "15m"},
-            "summary": {"live_parity": True},
-            "provenance": {"live_parity": True},
+            "summary": {"live_parity": True, "holdout_status": "PASS"},
+            "provenance": {
+                "live_parity": True,
+                "timeframe": "15m",
+                "code_hash": gold_code_hash,
+                "resolved_strategy_params": dict(st_gold_inst.params),
+            },
         }
     ]
-    with patch("backtesting.pipeline.store.list_jobs", return_value=fake_jobs):
-        rg = client.post("/api/strategies/custom_api1/promote_live", json={"symbol": "XAUUSD=X"})
-        assert rg.status_code == 200
-        assert rg.get_json()["live_ready"] is True
+    # Also ensure promote_live checks real custom_api1 file in strategies_custom/ when resolving code_hash
+    real_custom_file = Path(__file__).resolve().parents[1] / "backtesting" / "strategies_custom" / "custom_api1.py"
+    real_custom_file.write_text(strat_code, encoding="utf-8")
+    try:
+        with patch("backtesting.pipeline.store.list_jobs", return_value=fake_jobs):
+            rg = client.post("/api/strategies/custom_api1/promote_live", json={"symbol": "XAUUSD=X"})
+            assert rg.status_code == 200
+            assert rg.get_json()["live_ready"] is True
 
-        rb = client.post("/api/strategies/custom_api1/promote_live", json={"symbol": "GBPUSD=X"})
-        assert rb.status_code == 422
+            rb = client.post("/api/strategies/custom_api1/promote_live", json={"symbol": "GBPUSD=X"})
+            assert rb.status_code == 422
+
+        # Job missing holdout_status == "PASS" must be blocked (422)
+        fake_no_ho = [{**fake_jobs[0], "summary": {"live_parity": True, "holdout_status": "NOT_EVALUATED"}}]
+        with patch("backtesting.pipeline.store.list_jobs", return_value=fake_no_ho):
+            assert client.post("/api/strategies/custom_api1/promote_live", json={"symbol": "XAUUSD=X"}).status_code == 422
+    finally:
+        real_custom_file.unlink(missing_ok=True)
 
     assert strategy_registry.is_live_ready("custom_api1", "XAUUSD=X") is True
     assert strategy_registry.is_live_ready("custom_api1", "GBPUSD=X") is False

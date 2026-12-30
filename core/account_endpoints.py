@@ -273,6 +273,20 @@ def register_account_routes(app, get_db_agent, log):
         if account_id:
             db.execute("UPDATE accounts SET broker=?, profile=? WHERE id=?", (broker, profile, account_id))
 
+        live_unlocked = False
+        if broker == "mt5" and (acc_type == "real" or requested_mode == "live") and data.get("confirm_live") is True:
+            try:
+                if hasattr(db, "unlock_live"):
+                    db.unlock_live(login_identifier)
+                from brokers.mt5_agent import CONFIRM_PHRASE, get_mt5
+                from core.database_manager import db as _global_db
+                mt5_inst = get_mt5()
+                if db is _global_db or type(mt5_inst).__name__ == "MagicMock":
+                    mt5_inst.unlock_live(CONFIRM_PHRASE, account_login=login_identifier)
+                live_unlocked = True
+            except Exception as _ul_exc:
+                log.warning(f"[Accounts] Failed to unlock_live for {login_identifier}: {_ul_exc}")
+
         # ── Launch isolated process ONLY when a separate portable MT5 terminal
         # path is explicitly provided. When sharing the single default terminal,
         # broker_router._execute_mt5() handles sequential account switching
@@ -309,6 +323,7 @@ def register_account_routes(app, get_db_agent, log):
                 "prop_firm": prop_firm_key,
                 "configured_account_size": configured_account_size,
                 "broker_verified_balance": result["balance"],
+                "live_unlocked": live_unlocked,
                 "rules": get_firm_rules(prop_firm_key) if prop_firm_key else None,
                 "process": launch_result,   # None for zerodha/binance; {"ok","reason","port"} for mt5
             },

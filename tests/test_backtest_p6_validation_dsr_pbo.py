@@ -237,7 +237,11 @@ def test_full_runner_pipeline_under_new_strict_defaults_and_low_freq_inconclusiv
     assert st_snap["WFO"]["PURGE_BARS"] >= 5
     assert st_snap["WFO"]["EMBARGO_BARS"] >= 5
     assert snap["phases"]["backtest"]["detail"]["is_oos"]["holdout_plan"]["holdout_start"]
-    assert snap["holdout"]["status"] in ("PASS", "FAIL", "NOT_EVALUATED", "INCONCLUSIVE")
+    assert snap["holdout"]["status"] in ("PASS", "FAIL", "NOT_EVALUATED")
+    if snap["holdout"]["status"] == "NOT_EVALUATED":
+        assert "did not all pass" in (snap["holdout"].get("reason") or "")
+    else:
+        assert snap["holdout"]["audit"]["isolated"] is True
     assert snap["phases"]["sensitivity"]["detail"]["multiple_testing"]["dsr"] is not None
     assert job["summary"]["dsr"] is not None
 
@@ -255,5 +259,5 @@ def test_full_runner_pipeline_under_new_strict_defaults_and_low_freq_inconclusiv
                                name="LowFreqD1", lineage_id="lin_d1")
     runner.run_job(jid_low)
     job_low = store.get_job(jid_low)
-    assert job_low["status"] in ("inconclusive", "completed")
-    assert "INCONCLUSIVE" in (job_low["verdict"] or "")
+    assert job_low["status"] == "inconclusive"
+    assert job_low["verdict"] == "INCONCLUSIVE_LOW_SAMPLE"

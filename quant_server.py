@@ -56,7 +56,7 @@ def _allowed_origin_hosts() -> set:
     for item in os.environ.get("CRAVE_ALLOWED_ORIGINS", "").split(","):
         s = item.strip()
         if s:
-            h = (urlparse(s).hostname or "").lower()
+            h = (urlparse(s).hostname or s.split(":")[0]).strip().lower()
             if h:
                 allowed.add(h)
     return allowed
@@ -79,12 +79,19 @@ def _require_admin_token():
 
 @app.before_request
 def _enforce_api_mutation_guard():
-    """Centralized Origin/Referer/localhost CSRF guard for all mutating /api/* routes."""
+    """Centralized Origin/Referer/localhost + optional CRAVE_API_TOKEN guard for all mutating /api/* routes."""
     if request.method not in ("POST", "PUT", "DELETE", "PATCH"):
         return None
     if not request.path.startswith("/api/"):
         return None
+    import hmac
     from urllib.parse import urlparse
+    expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
+    tok = str(request.headers.get("X-CRAVE-Token", "") or "")
+    if expected:
+        if not (tok and hmac.compare_digest(tok, expected)):
+            return jsonify({"ok": False, "error": "Forbidden: invalid or missing X-CRAVE-Token"}), 403
+
     allowed = _allowed_origin_hosts()
     origin = request.headers.get("Origin")
     if origin:
@@ -93,19 +100,16 @@ def _enforce_api_mutation_guard():
                 return jsonify({"ok": False, "error": "Forbidden origin"}), 403
         else:
             host = (urlparse(origin).hostname or "").lower()
-            if host not in allowed:
+            if not host or host not in allowed:
                 return jsonify({"ok": False, "error": "Forbidden origin"}), 403
     else:
         referer = request.headers.get("Referer")
         if referer:
             ref_host = (urlparse(referer).hostname or "").lower()
-            if ref_host not in allowed:
+            if not ref_host or ref_host not in allowed:
                 return jsonify({"ok": False, "error": "Forbidden referer"}), 403
         remote = (request.remote_addr or "").split(":")[0].lower()
-        if remote and remote not in {"127.0.0.1", "::1", "localhost"}:
-            import hmac
-            expected = os.environ.get("CRAVE_API_TOKEN", "").strip()
-            tok = str(request.headers.get("X-CRAVE-Token", "") or "")
+        if remote not in {"127.0.0.1", "::1", "localhost"}:
             if not (expected and tok and hmac.compare_digest(tok, expected)):
                 return jsonify({"ok": False, "error": "Forbidden remote client"}), 403
     return None
@@ -188,9 +192,11 @@ def check_conn():
 
 # ── Price cache (3s TTL) ─────────────────────────────────────────────────────
 _px = {}
+_px_lock = threading.Lock()
 
 def live_price(mt5_agent, sym: str) -> float:
-    c = _px.get(sym)
+    with _px_lock:
+        c = _px.get(sym)
     if c and time.time() - c["ts"] < 0.8:   # reduced from 3s → 0.8s for near-realtime ticks
         return c["p"]
     try:
@@ -202,10 +208,11 @@ def live_price(mt5_agent, sym: str) -> float:
         t  = mt5lib.symbol_info_tick(ms)
         if t:
             p = (t.bid + t.ask) / 2
-            _px[sym] = {"p": p, "ts": time.time()}
+            with _px_lock:
+                _px[sym] = {"p": p, "ts": time.time()}
             return p
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug(f"[live_price] {sym}: {exc}")
     return c["p"] if c else 0.0
 
 # ── Council ring buffer ───────────────────────────────────────────────────────
@@ -1004,39 +1011,89 @@ def api_strategy_promote_live(sid: str):
             updated = _update_strategy(sid, live_ready=False, status="backtest_only")
         return jsonify({"ok": True, "live_ready": False, "strategy": updated})
 
-    # Verify passing ROBUST + live_parity backtest exists for this strategy (and target symbol if given)
+    # Verify passing completed ROBUST + holdout PASS + live_parity + matching code_hash/params job
+    import hashlib as _hl, inspect as _insp
+    from backtesting.pipeline import store as _bt_store, strategies as _bt_strat
+    from core.set_parser import normalize_symbol_key as _norm_sym
+
     adapter = str(s.get("adapter") or "")
     match_refs = {sid, f"custom:{sid}", f"candidate:{sid}"}
     if adapter:
         match_refs.add(adapter)
-    sym_equiv = _symbol_equiv_set(target_sym) if target_sym else None
+    sym_equiv = set(_symbol_equiv_set(target_sym)) if target_sym else None
+    if target_sym and _norm_sym(target_sym):
+        sym_equiv.add(_norm_sym(target_sym))
     preset_tf = str((pbs.get(get_symbol_preset_key(s, target_sym)) or {}).get("timeframe") or "").strip().lower() if (target_sym and pbs) else ""
+
+    # Resolve current strategy code_hash & effective params to reject stale backtests
+    cur_code_hash = None
+    cur_params = None
+    resolve_sym = target_sym or ((s.get("instruments") or [None])[0])
+    try:
+        resolve_ref = adapter or sid
+        strat_obj, _ = _bt_strat.resolve(resolve_ref, resolve_sym)
+        try:
+            cur_code_hash = _hl.sha256(_insp.getsource(type(strat_obj)).encode("utf-8", errors="replace")).hexdigest()[:16]
+        except Exception:
+            cur_code_hash = _hl.sha256(type(strat_obj).__qualname__.encode("utf-8")).hexdigest()[:16]
+        cur_params = dict(getattr(strat_obj, "params", {}) or {})
+    except Exception as _res_exc:
+        log.debug("promote_live strategy resolve skipped (%s): %s", sid, _res_exc)
 
     robust_jobs = []
     parity_blocked = []
+    holdout_blocked = []
+    stale_blocked = []
     try:
-        from backtesting.pipeline import store as _bt_store
-        for j in _bt_store.list_jobs(200):
+        all_jobs = _bt_store.list_jobs(10000)
+        for j in all_jobs:
             if str(j.get("strategy_ref") or "") not in match_refs:
                 continue
+            j_sym = str(j.get("symbol") or "").strip()
+            j_syms = [x.strip() for x in j_sym.split(",") if x.strip()]
+            snap = None
+            prov = j.get("provenance") or {}
+            if not prov:
+                snap = _bt_store.read_snapshot(j["id"]) or {}
+                prov = snap.get("provenance") or {}
             if target_sym:
-                j_sym = str(j.get("symbol") or "").strip()
-                j_syms = [x.strip() for x in j_sym.split(",") if x.strip()]
-                if not any((x in sym_equiv or (_symbol_equiv_set(x) & sym_equiv)) for x in j_syms):
+                matched_sym = any(
+                    (x in sym_equiv or (_symbol_equiv_set(x) & sym_equiv) or (_norm_sym(x) in sym_equiv))
+                    for x in j_syms
+                )
+                if not matched_sym:
                     continue
                 if preset_tf:
                     j_opts = j.get("params") or {}
-                    j_tf = str(j_opts.get("timeframe") or "").strip().lower()
+                    j_tf = str(prov.get("timeframe") or j_opts.get("timeframe") or "").strip().lower()
                     if j_tf and j_tf != "auto" and j_tf != preset_tf:
                         continue
-            if j.get("verdict") == "ROBUST":
-                summ = j.get("summary") or {}
-                prov = j.get("provenance") or {}
-                if summ.get("backtest_only") or prov.get("backtest_only") or (summ.get("live_parity") is False) or (prov.get("live_parity") is False):
-                    feats = summ.get("unsupported_live_features") or prov.get("unsupported_live_features") or []
-                    parity_blocked.append(f"{j.get('id')} ({', '.join(feats)})")
-                else:
-                    robust_jobs.append(j)
+            if j.get("status") != "completed" or j.get("verdict") != "ROBUST":
+                continue
+            summ = j.get("summary") or {}
+            if summ.get("backtest_only") or prov.get("backtest_only") or (summ.get("live_parity") is False) or (prov.get("live_parity") is False):
+                feats = summ.get("unsupported_live_features") or prov.get("unsupported_live_features") or []
+                parity_blocked.append(f"{j.get('id')} ({', '.join(feats)})")
+                continue
+            if summ.get("validation_level") == "portfolio_partial":
+                parity_blocked.append(f"{j.get('id')} (portfolio_partial)")
+                continue
+            if snap is None:
+                snap = _bt_store.read_snapshot(j["id"]) or {}
+            ho_status = summ.get("holdout_status") or (snap.get("holdout") or {}).get("status") or ((snap.get("metrics") or {}).get("holdout_status"))
+            if ho_status != "PASS":
+                holdout_blocked.append(f"{j.get('id')} (holdout={ho_status or 'MISSING'})")
+                continue
+            if cur_code_hash is not None:
+                if not prov.get("code_hash") or prov.get("code_hash") != cur_code_hash:
+                    stale_blocked.append(f"{j.get('id')} (code_hash mismatch)")
+                    continue
+            if cur_params is not None:
+                j_params = prov.get("resolved_strategy_params")
+                if j_params is None or _bt_store._hash_obj(j_params) != _bt_store._hash_obj(cur_params):
+                    stale_blocked.append(f"{j.get('id')} (params mismatch)")
+                    continue
+            robust_jobs.append(j)
     except Exception as exc:
         return jsonify({"ok": False, "error": f"Backtest store lookup failed: {exc}"}), 500
 
@@ -1047,9 +1104,19 @@ def api_strategy_promote_live(sid: str):
                 "ok": False,
                 "error": f"Found ROBUST job(s){scope} {'; '.join(parity_blocked)}, but live_parity is False.",
             }), 422
+        if holdout_blocked:
+            return jsonify({
+                "ok": False,
+                "error": f"Found ROBUST job(s){scope} {'; '.join(holdout_blocked)}, but frozen holdout did not PASS.",
+            }), 422
+        if stale_blocked:
+            return jsonify({
+                "ok": False,
+                "error": f"Found ROBUST job(s){scope} {'; '.join(stale_blocked)}, but strategy code/params changed since that run.",
+            }), 422
         return jsonify({
             "ok": False,
-            "error": f"Strategy must pass a full ROBUST backtest{scope} with live_parity=True before live promotion.",
+            "error": f"Strategy must pass a completed ROBUST backtest{scope} with holdout PASS, live_parity=True, and matching code/params before live promotion.",
         }), 422
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -1219,6 +1286,14 @@ def api_strategy_preset_add(sid: str):
             job_id = submit_backtest(sid, symbol=canon_sym, days=days, timeframe=eff_tf, deposit=10000, leverage=100)
         except Exception as exc:
             log.warning("Preset auto-backtest submit failed (%s %s): %s", sid, canon_sym, exc)
+            code_err = 422 if type(exc).__name__ in ("StrategyNotBacktestable", "ValueError") else 500
+            return jsonify({
+                "ok": False,
+                "error": f"Preset saved, but backtest submission failed: {exc}",
+                "symbol": canon_sym,
+                "timeframe": eff_tf,
+                "strategy": updated,
+            }), code_err
 
     return jsonify({
         "ok": True,
@@ -1269,7 +1344,17 @@ def api_strategy_preset_modify(sid: str, sym: str):
         updates["params"] = dict(body["params"])
     if "risk_per_trade" in body:
         v = body["risk_per_trade"]
-        updates["risk_per_trade"] = None if v in (None, "") else round(max(0.05, min(5.0, float(v))), 4)
+        if v in (None, ""):
+            updates["risk_per_trade"] = None
+        else:
+            import math as _math
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                return jsonify({"ok": False, "error": "risk_per_trade must be numeric"}), 400
+            if not _math.isfinite(fv):
+                return jsonify({"ok": False, "error": "risk_per_trade must be finite"}), 400
+            updates["risk_per_trade"] = round(max(0.05, min(5.0, fv)), 4)
     if reset_live and cur_p.get("live_ready"):
         updates["live_ready"] = False
         updates["status"] = "needs_retest"
@@ -1754,7 +1839,33 @@ def api_strategies_forge_async():
         return jsonify({"ok": False, "error": "Field 'source' is required"}), 400
 
     run_id = "frg_" + _uuid.uuid4().hex[:10]
-    ev_q = _q.Queue()
+
+    def _broadcast_forge(ev: Optional[dict]):
+        with _forge_lock:
+            rec = _forge_runs.get(run_id)
+            if rec is None:
+                return
+            if ev is not None:
+                rec["events"].append(ev)
+                stage = ev.get("stage", "")
+                rec["stage"] = stage
+                if stage in ("architect_start", "research_start", "build_start", "audit_start"):
+                    rec["active_agent"] = ev.get("agent")
+                elif stage == "architect_done":
+                    rec["architect"] = ev.get("plan")
+                    rec["active_agent"] = None
+                elif stage == "research_done":
+                    rec["research"] = ev.get("research")
+                    rec["telemetry"] = ev.get("telemetry")
+                    rec["active_agent"] = None
+                elif stage in ("test_done", "audit_done"):
+                    rec["active_agent"] = None
+            subs = list(rec.get("_subs") or [])
+        for sq in subs:
+            try:
+                sq.put_nowait(ev)
+            except _q.Full:
+                pass
 
     def _on_event(stage: str, payload: dict):
         ev = {
@@ -1763,23 +1874,7 @@ def api_strategies_forge_async():
             "ts": datetime.now(timezone.utc).isoformat(),
             **payload,
         }
-        with _forge_lock:
-            rec = _forge_runs.get(run_id)
-            if rec is not None:
-                rec["events"].append(ev)
-                rec["stage"] = stage
-                if stage in ("architect_start", "research_start", "build_start", "audit_start"):
-                    rec["active_agent"] = payload.get("agent")
-                elif stage == "architect_done":
-                    rec["architect"] = payload.get("plan")
-                    rec["active_agent"] = None
-                elif stage == "research_done":
-                    rec["research"] = payload.get("research")
-                    rec["telemetry"] = payload.get("telemetry")
-                    rec["active_agent"] = None
-                elif stage in ("test_done", "audit_done"):
-                    rec["active_agent"] = None
-        ev_q.put(ev)
+        _broadcast_forge(ev)
 
     def _worker():
         from intelligence.strategy_forge import get_strategy_forge
@@ -1791,7 +1886,7 @@ def api_strategies_forge_async():
                     rec["status"] = "completed" if res.get("ok") else "failed"
                     rec["result"] = res
                     rec["error"] = res.get("error")
-            ev_q.put({"run_id": run_id, "stage": "completed", "result": res})
+            _broadcast_forge({"run_id": run_id, "stage": "completed", "result": res})
         except Exception as exc:
             log.error(f"[StrategyForge] Async run {run_id} failed: {exc}", exc_info=True)
             with _forge_lock:
@@ -1799,9 +1894,9 @@ def api_strategies_forge_async():
                 if rec is not None:
                     rec["status"] = "failed"
                     rec["error"] = str(exc)
-            ev_q.put({"run_id": run_id, "stage": "error", "error": str(exc)})
+            _broadcast_forge({"run_id": run_id, "stage": "error", "error": str(exc)})
         finally:
-            ev_q.put(None)
+            _broadcast_forge(None)
 
     with _forge_lock:
         if len(_forge_runs) > 12:
@@ -1819,7 +1914,7 @@ def api_strategies_forge_async():
             "events": [],
             "result": None,
             "error": None,
-            "_queue": ev_q,
+            "_subs": [],
         }
     threading.Thread(target=_worker, daemon=True, name=f"StratForge-{run_id}").start()
     return jsonify({"ok": True, "run_id": run_id, "status": "running"}), 202
@@ -1832,31 +1927,51 @@ def api_strategies_forge_status(run_id: str):
         rec = _forge_runs.get(run_id)
         if not rec:
             return jsonify({"ok": False, "error": "run_id not found"}), 404
-        return jsonify({"ok": True, **{k: v for k, v in rec.items() if k != "_queue"}})
+        return jsonify({"ok": True, **{k: v for k, v in rec.items() if k not in ("_queue", "_subs")}})
 
 
 @app.route("/api/strategies/forge_stream/<run_id>", methods=["GET"])
 def api_strategies_forge_stream(run_id: str):
-    """Server-Sent Events stream for live 4-agent Strategy Forge progress."""
+    """Server-Sent Events stream for live 4-agent Strategy Forge progress (per-client queue + replay)."""
     import queue as _q
     with _forge_lock:
         rec = _forge_runs.get(run_id)
         if not rec:
             return jsonify({"ok": False, "error": "run_id not found"}), 404
-        ev_q = rec["_queue"]
+        backlog = list(rec.get("events") or [])
+        done = rec.get("status") in ("completed", "failed")
+        sub_q = None if done else _q.Queue(maxsize=256)
+        if sub_q is not None:
+            rec.setdefault("_subs", []).append(sub_q)
 
     def _gen():
-        while True:
-            try:
-                ev = ev_q.get(timeout=20)
-            except _q.Empty:
-                yield ": keepalive\n\n"
-                continue
-            if ev is None:
-                break
-            yield f"data: {json.dumps(ev, default=str)}\n\n"
-            if ev.get("stage") in ("completed", "error"):
-                break
+        try:
+            for ev in backlog:
+                yield f"data: {json.dumps(ev, default=str)}\n\n"
+                if ev.get("stage") in ("completed", "error"):
+                    return
+            if sub_q is None:
+                return
+            while True:
+                try:
+                    ev = sub_q.get(timeout=20)
+                except _q.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if ev is None:
+                    break
+                yield f"data: {json.dumps(ev, default=str)}\n\n"
+                if ev.get("stage") in ("completed", "error"):
+                    break
+        finally:
+            if sub_q is not None:
+                with _forge_lock:
+                    rec_cur = _forge_runs.get(run_id)
+                    if rec_cur is not None:
+                        try:
+                            rec_cur.get("_subs", []).remove(sub_q)
+                        except ValueError:
+                            pass
 
     return Response(_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
 
@@ -1888,9 +2003,10 @@ def api_strategies_upload_code():
     if not code:
         return jsonify({"error": "Field 'code' is required"}), 400
 
-    # ── Layer 1: AST safety gate ──────────────────────────────────────────────
+    # ── Layer 1: AST safety gate + temporal lint ──────────────────────────────
     try:
         from backtesting.pipeline.code_validator import validate_strategy_code, ai_review_strategy_code
+        from backtesting.pipeline.strategy_lint import lint_strategy_source, has_blocking_issues
         vr = validate_strategy_code(code)
     except Exception as exc:
         return jsonify({"error": f"Validator internal error: {exc}"}), 500
@@ -1901,6 +2017,17 @@ def api_strategies_upload_code():
             "errors": vr.errors,
             "warnings": vr.warnings,
         }), 422
+
+    lint_issues = lint_strategy_source(code)
+    if has_blocking_issues(lint_issues):
+        err_msgs = [f"Line {it.get('line', 0)}: {it.get('msg', '')}" for it in lint_issues if it.get("severity") == "error"]
+        return jsonify({
+            "error": "Temporal safety lint failed",
+            "errors": err_msgs,
+            "warnings": vr.warnings,
+        }), 422
+    lint_warnings = [f"Line {it.get('line', 0)}: {it.get('msg', '')}" for it in lint_issues if it.get("severity") != "error"]
+    vr = vr._replace(warnings=[*vr.warnings, *lint_warnings]) if lint_warnings else vr
 
     class_name = vr.class_name
 
@@ -2141,7 +2268,11 @@ def api_markets_mt5_legacy():
                     bid    = tick.bid
                     ask    = tick.ask
                     price  = (bid + ask) / 2
-                    spread = round((ask - bid) / 0.0001, 1)
+                    pip_sz = float(inst.get("pip_size") or 0) or (
+                        0.01 if ("JPY" in sym.upper() or "XAU" in sym.upper()) else
+                        (0.1 if "BTC" in sym.upper() else 0.0001)
+                    )
+                    spread = round((ask - bid) / pip_sz, 1)
                 bars = mt5lib.copy_rates_from_pos(ms, mt5lib.TIMEFRAME_D1, 0, 2)
                 if bars is not None and len(bars) >= 2:
                     prev = bars[-2]["close"]
@@ -2326,16 +2457,23 @@ def api_close_position():
     data   = request.get_json(silent=True) or {}
     ticket = data.get("ticket")
     reason = data.get("reason", "Manual override via UI")
-    if not ticket:
-        return jsonify({"ok": False, "error": "ticket required"}), 400
+    if ticket is None or isinstance(ticket, bool):
+        return jsonify({"ok": False, "error": "valid ticket required"}), 400
+    try:
+        ticket_int = int(ticket)
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "ticket must be an integer"}), 400
+    if ticket_int <= 0:
+        return jsonify({"ok": False, "error": "ticket must be positive"}), 400
     conn = check_conn()
     mt5  = get_broker_agent()
     if not conn["mt5"] or not mt5:
         return jsonify({"ok": False, "error": "MT5 not connected"}), 503
-    result = mt5.close_position(ticket=int(ticket))
-    if result:
-        push_council("Manual", f"Override close ticket #{ticket} — {reason}")
-    return jsonify({"ok": bool(result), "ticket": ticket})
+    result = mt5.close_position(ticket=ticket_int)
+    if not result:
+        return jsonify({"ok": False, "ticket": ticket_int, "error": "Broker failed to close position"}), 502
+    push_council("Manual", f"Override close ticket #{ticket_int} — {reason}")
+    return jsonify({"ok": True, "ticket": ticket_int})
 
 # ─────────────────────────────────────────────────────────────────────────────
 # /api/positions  — live + paper open positions (alias of execution subset)
@@ -3156,6 +3294,8 @@ register_backtest_routes(app, get_db_agent, log)
 from core.prop_eval_endpoints import register_prop_eval_routes
 register_prop_eval_routes(app, log)
 
+_account_strategies_lock = threading.Lock()
+
 @app.route("/api/accounts/<acc_id>/strategies", methods=["POST"])
 def api_account_strategies(acc_id):
     from core.backtest_endpoints import _guard
@@ -3165,33 +3305,34 @@ def api_account_strategies(acc_id):
     if not db:
         return jsonify({"status": "error", "reason": "Database not available"}), 500
 
-    account = db.get_account(acc_id)
-    if not account:
-        return jsonify({"status": "error", "reason": "Account not found"}), 404
+    with _account_strategies_lock:
+        account = db.get_account(acc_id)
+        if not account:
+            return jsonify({"status": "error", "reason": "Account not found"}), 404
 
-    import json
-    if isinstance(data.get("strategies_enabled"), list):
-        enabled = [str(x).strip() for x in data["strategies_enabled"] if str(x).strip()]
-    else:
-        try:
-            enabled = json.loads(account.get("strategies_enabled", '["all"]'))
-        except Exception:
-            enabled = ["all"]
+        import json
+        if isinstance(data.get("strategies_enabled"), list):
+            enabled = [str(x).strip() for x in data["strategies_enabled"] if str(x).strip()]
+        else:
+            try:
+                enabled = json.loads(account.get("strategies_enabled", '["all"]'))
+            except Exception:
+                enabled = ["all"]
 
-        strategy_id = data.get("strategy_id")
-        is_enabled = bool(data.get("enabled"))
+            strategy_id = data.get("strategy_id")
+            is_enabled = bool(data.get("enabled"))
 
-        if strategy_id == "all":
-            enabled = ["all"] if is_enabled else []
-        elif strategy_id:
-            if "all" in enabled:
-                enabled = [s["id"] for s in _list_strategies()]
-            if is_enabled and strategy_id not in enabled:
-                enabled.append(strategy_id)
-            elif (not is_enabled) and strategy_id in enabled:
-                enabled.remove(strategy_id)
+            if strategy_id == "all":
+                enabled = ["all"] if is_enabled else []
+            elif strategy_id:
+                if "all" in enabled:
+                    enabled = [s["id"] for s in _list_strategies()]
+                if is_enabled and strategy_id not in enabled:
+                    enabled.append(strategy_id)
+                elif (not is_enabled) and strategy_id in enabled:
+                    enabled.remove(strategy_id)
 
-    db.update_account_strategies(account["id"], json.dumps(enabled))
+        db.update_account_strategies(account["id"], json.dumps(enabled))
     return jsonify({"status": "success", "strategies_enabled": enabled})
 
 
@@ -3924,10 +4065,20 @@ def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
             p, v = ch["param"], ch["value"]
             if p in specs:
                 pat = re.compile(rf'(ParamSpec\(\s*["\']{re.escape(p)}["\']\s*,\s*)([-+]?\d*\.?\d+)')
-                code = pat.sub(lambda m: f"{m.group(1)}{v}", code, count=1)
+                new_code = pat.sub(lambda m: f"{m.group(1)}{v}", code, count=1)
+                if new_code == code:
+                    pat_kw = re.compile(
+                        rf'(ParamSpec\(\s*(?:name\s*=\s*)?["\']{re.escape(p)}["\']\s*,[^)]*?default\s*=\s*)([-+]?\d*\.?\d+)'
+                    )
+                    new_code = pat_kw.sub(lambda m: f"{m.group(1)}{v}", code, count=1)
+                code = new_code
         vr = validate_strategy_code(code)
         if not vr.ok:
             return {"ok": False, "error": f"Child code failed AST validation: {'; '.join(vr.errors)}"}, 422
+        from backtesting.pipeline.strategy_lint import lint_strategy_source, has_blocking_issues
+        lint_issues = lint_strategy_source(code)
+        if has_blocking_issues(lint_issues):
+            return {"ok": False, "error": "Child code failed temporal safety lint"}, 422
         child_py_path = custom_dir / f"{child_id}.py"
         child_py_path.write_text(code, encoding="utf-8")
         child_adapter = f"custom:{child_id}"
@@ -3969,7 +4120,6 @@ def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
     _tf_map = {"m1": "1m", "1m": "1m", "m5": "5m", "5m": "5m", "m15": "15m", "15m": "15m",
                "m30": "30m", "30m": "30m", "h1": "1h", "1h": "1h", "h4": "4h", "4h": "4h", "d1": "1d", "1d": "1d"}
     bt_tf = _tf_map.get(child_tf.lower(), "15m")
-    queued_jid = None
     try:
         queued_jid = submit_backtest(
             child_adapter if child_adapter.startswith("custom:") else child_id,
@@ -3979,6 +4129,13 @@ def _clone_and_backtest_from_suggestions(parent_strat: Optional[dict],
         )
     except Exception as exc:
         log.warning(f"[Optimizer] Child backtest queue failed for {child_id}: {exc}")
+        code_err = 422 if type(exc).__name__ in ("StrategyNotBacktestable", "ValueError") else 500
+        return {
+            "ok": False,
+            "error": f"Child strategy created ({child_id}), but backtest queue failed: {exc}",
+            "child_strategy": saved,
+            "applied": applied,
+        }, code_err
 
     push_council("Optimizer", f"Created child strategy '{saved['name']}' ({child_id}) & queued backtest {queued_jid}.")
     return {"ok": True, "child_strategy": saved, "applied": applied, "job_id": queued_jid}, 201
@@ -4580,7 +4737,7 @@ def _sse_remove_client(q: queue.Queue):
             pass
 
 def _sse_broadcast(event: str, data: dict):
-    """Push an SSE event to all connected dashboard clients."""
+    """Push an SSE event to all connected dashboard clients; disconnect stalled clients cleanly."""
     msg = f"event: {event}\ndata: {json.dumps(data)}\n\n"
     dead = []
     with _sse_lock:
@@ -4591,6 +4748,14 @@ def _sse_broadcast(event: str, data: dict):
                 dead.append(q)
     for q in dead:
         _sse_remove_client(q)
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(None)  # wake & terminate stalled generator instead of leaking forever
+        except queue.Full:
+            pass
 
 # ── State snapshot for diff detection ───────────────────────────────────────
 _sse_state = {
@@ -4875,7 +5040,7 @@ def _sse_push_loop():
                     _sse_broadcast("market", {"ticks": changed, "ts": now})
 
         except Exception as e:
-            log.debug(f"[SSE heartbeat loop] {e}")
+            log.warning(f"[SSE heartbeat loop] {e}")
 
         _time.sleep(1)
 
@@ -4903,11 +5068,12 @@ def _mt5_tick_poll_loop():
                     try:
                         tk = _mt5.symbol_info_tick(ms)
                         if tk and tk.bid > 0:
-                            _px[sym] = {"p": (tk.bid + tk.ask) / 2, "ts": _t.time()}
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                            with _px_lock:
+                                _px[sym] = {"p": (tk.bid + tk.ask) / 2, "ts": _t.time()}
+                    except Exception as exc:
+                        log.debug(f"[mt5-tick-poll] {sym}: {exc}")
+        except Exception as exc:
+            log.debug(f"[mt5-tick-poll] loop error: {exc}")
         _t.sleep(1)
 
 
@@ -4918,6 +5084,23 @@ def api_stream():
     Each connected browser gets its own queue.
     Flask yields chunks as the queue fills.
     """
+    from urllib.parse import urlparse
+    origin = request.headers.get("Origin")
+    resp_headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",       # disable Nginx buffering
+    }
+    if origin:
+        if origin == "null":
+            if os.environ.get("CRAVE_ALLOW_NULL_ORIGIN") != "1":
+                return jsonify({"ok": False, "error": "Forbidden origin"}), 403
+        else:
+            host = (urlparse(origin).hostname or "").lower()
+            if not host or host not in _allowed_origin_hosts():
+                return jsonify({"ok": False, "error": "Forbidden origin"}), 403
+        resp_headers["Access-Control-Allow-Origin"] = origin
+        resp_headers["Vary"] = "Origin"
+
     q = _sse_add_client()
 
     def generate():
@@ -4927,6 +5110,8 @@ def api_stream():
             while True:
                 try:
                     msg = q.get(timeout=25)   # 25 s timeout → client will see a stale gap
+                    if msg is None:
+                        break
                     yield msg
                 except queue.Empty:
                     # SSE comment ping — keeps connection alive through proxies / Nginx
@@ -4939,11 +5124,7 @@ def api_stream():
     return Response(
         stream_with_context(generate()),
         mimetype="text/event-stream",
-        headers={
-            "Cache-Control":   "no-cache",
-            "X-Accel-Buffering": "no",       # disable Nginx buffering
-            "Access-Control-Allow-Origin": "*",
-        },
+        headers=resp_headers,
     )
 
 
@@ -6011,19 +6192,18 @@ def api_options():
     except Exception:
         pass
 
-    # Open options positions from DB
+    # Open options positions from DB (using real schema columns)
     open_options = []
     try:
         db = get_db_agent()
         if db:
             rows = db.query(
-                "SELECT * FROM trades WHERE is_open=1 AND symbol LIKE '%CE' OR symbol LIKE '%PE' "
-                "UNION SELECT * FROM trades WHERE is_open=1 AND option_type IS NOT NULL "
-                "LIMIT 50", ()
+                "SELECT * FROM trades WHERE (close_time IS NULL OR close_time = '') "
+                "AND (symbol LIKE '%CE' OR symbol LIKE '%PE') LIMIT 50", ()
             )
             open_options = rows or []
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug(f"[Options API] DB open options query failed: {exc}")
 
     result = {
         "ts":              now_ts,
@@ -6278,26 +6458,40 @@ def api_council_assess_status_proxy(run_id: str):
 
 @app.route("/api/council/stream/<run_id>", methods=["GET"])
 def api_council_stream_proxy(run_id: str):
-    """SSE stream proxy/fallback for live Council assessment."""
-    import queue as _q
+    """SSE stream proxy/fallback for live Council assessment (cursor-based, safe for concurrent clients)."""
+    import time as _t
     from intelligence.council_v2 import council_server as _cs
     with _cs._assess_lock:
-        local_rec = _cs._assess_runs.get(run_id)
-        local_q = local_rec["_queue"] if local_rec else None
+        has_local = run_id in _cs._assess_runs
 
-    if local_q is not None:
+    if has_local:
         def _local_gen():
+            cursor = 0
+            last_hb = _t.time()
             while True:
-                try:
-                    ev = local_q.get(timeout=20)
-                except _q.Empty:
+                with _cs._assess_lock:
+                    rec = _cs._assess_runs.get(run_id)
+                    if rec is None:
+                        return
+                    ev_list = rec.get("events") or []
+                    batch = list(ev_list[cursor:])
+                    cursor += len(batch)
+                    st_val = rec.get("status")
+                    res_val = rec.get("result")
+                    err_val = rec.get("error")
+                for ev in batch:
+                    yield f"data: {json.dumps(ev, default=str)}\n\n"
+                    last_hb = _t.time()
+                if st_val == "completed":
+                    yield f"data: {json.dumps({'run_id': run_id, 'stage': 'completed', 'result': res_val}, default=str)}\n\n"
+                    return
+                if st_val == "failed":
+                    yield f"data: {json.dumps({'run_id': run_id, 'stage': 'error', 'error': err_val}, default=str)}\n\n"
+                    return
+                if _t.time() - last_hb >= 20:
+                    last_hb = _t.time()
                     yield ": keepalive\n\n"
-                    continue
-                if ev is None:
-                    break
-                yield f"data: {json.dumps(ev, default=str)}\n\n"
-                if ev.get("stage") in ("completed", "error"):
-                    break
+                _t.sleep(0.1)
         return Response(_local_gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache"})
 
     port = int(os.environ.get("COUNCIL_PORT", "8766"))

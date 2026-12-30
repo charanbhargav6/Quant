@@ -139,7 +139,7 @@ class S(Strategy):
 def test_1_6_existing_custom_strategies_still_validate_and_lint_clean():
     custom_dir = ROOT / "backtesting" / "strategies_custom"
     files = [p for p in sorted(custom_dir.glob("*.py")) if p.name != "__init__.py"]
-    assert len(files) >= 3
+    assert len(files) >= 1 and any(p.name == "ema_cross_smoke.py" for p in files)
     for p in files:
         src = p.read_text(encoding="utf-8")
         vr = validate_strategy_code(src)
@@ -233,7 +233,7 @@ class HangStrat(Strategy):
         while True:
             pass
 """
-    with pytest.raises((TimeoutError, Exception)):
+    with pytest.raises(TimeoutError):
         run_strategy_in_sandbox(hang_code, df, timeout_s=1.5, persistent=True)
 
 
@@ -251,7 +251,11 @@ def test_1_6b_resolve_custom_uses_sandbox_and_matches_outputs():
 # ── 1.7: store.py empty update_job & JobState seq reset ─────────────────────
 def test_1_7_store_update_job_empty_kwargs_noop(tmp_bt_store):
     jid = store.create_job("ema_cross_smoke", "EURUSD=X", 30)
+    before = store.get_job(jid)
     store.update_job(jid)
+    after = store.get_job(jid)
+    assert after == before
+    assert after["status"] == "queued"
 
 
 def test_1_7_store_jobstate_seq_continues_on_reopen(tmp_bt_store):

@@ -29,7 +29,7 @@ def test_p8_permutation_cost_sizing_price_path_and_scorecard():
     assert cs["rows"]["3x"]["expectancy_r"] == 0.0
 
     # 3) Extended MC metrics + WFO plateau selection + price-path MC + scorecard
-    n = 3600
+    n = 13000
     times = pd.date_range("2025-01-01", periods=n, freq="15min", tz="UTC")
     rets = 0.00025 * np.sin(np.linspace(0, 10 * np.pi, n)) + rng.normal(0.0, 0.0007, n)
     c = 1.10 * np.exp(np.cumsum(rets))
@@ -66,9 +66,9 @@ def test_p8_permutation_cost_sizing_price_path_and_scorecard():
     assert len(mm["equity_fan"]["block"]["p50"]) >= 5
 
     wf = P.run_wfo(ctx, plateau_selection=True)
-    if wf.get("windows"):
-        assert 0.0 <= wf["metrics"]["param_stability"] <= 1.0
-        assert wf["metrics"]["plateau_selection"] is True
+    assert len(wf.get("windows", [])) >= 1
+    assert 0.0 <= wf["metrics"]["param_stability"] <= 1.0
+    assert wf["metrics"]["plateau_selection"] is True
 
     se = P.run_sensitivity(ctx)
     mt = P.run_multiple_testing_audit(ctx, res["trades"], n_candidates=4)

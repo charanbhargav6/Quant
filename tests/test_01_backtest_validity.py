@@ -66,15 +66,21 @@ class Test01BacktestValidity:
         assert t["c"] > 0.0
         assert t["r"] < t["rg"]
 
-        # With compounding + volume participation cap on tiny volume, margin/vol cap skips or caps lots
+        # With compounding + volume participation cap on tiny volume, margin/vol cap skips trade
         res_cap = ctx.run(sizing_mode="compounding", max_vol_participation=0.1)
-        assert res_cap["trades"] == [] or res_cap["trades"][0]["size"] <= 0.01
+        assert res_cap["trades"] == []
+        assert res_cap["skipped"]["margin"] == 1
 
     def test_shared_signal_logic(self):
-        """TrendPAParam indicator primitives match _wilder_atr deterministically."""
+        """TrendPAParam indicator primitives match pipeline wilder_atr deterministically."""
+        from backtesting.pipeline.strategies import wilder_atr
         df = _synth_bars(300)
-        sig = TrendPAParam().generate(df)
-        assert len(sig.direction) == len(df)
-        atr_live = _wilder_atr(df, 14)
-        assert len(atr_live) == len(df)
-        assert np.isfinite(atr_live.iloc[-1])
+        sig1 = TrendPAParam().generate(df)
+        sig2 = TrendPAParam().generate(df)
+        assert len(sig1.direction) == len(df)
+        assert np.array_equal(sig1.direction, sig2.direction)
+        atr_reg = _wilder_atr(df, 14).to_numpy()
+        atr_pipe = wilder_atr(df["high"], df["low"], df["close"], 14)
+        assert len(atr_reg) == len(df)
+        assert np.isfinite(atr_reg[-1])
+        assert np.allclose(atr_reg[14:], atr_pipe[14:], equal_nan=True)

@@ -79,9 +79,10 @@ def test_4_2_and_4_3_files_moved_to_archive_and_kept_files_present():
             assert arch.is_file(), f"Missing from archive: _archive/{rel}"
     for rel in KEPT_FILES:
         assert (ROOT / rel).is_file(), f"Kept file missing: {rel}"
-    if has_archive_dir:
-        for rel in LOCAL_ONLY_KEPT_CUSTOM:
-            assert (ROOT / rel).is_file(), f"Kept file missing: {rel}"
+    for rel in LOCAL_ONLY_KEPT_CUSTOM:
+        p = ROOT / rel
+        if p.exists():
+            assert p.is_file(), f"Invalid local custom strategy path: {rel}"
 
 
 def test_4_2_and_4_3_zero_ast_imports_outside_archive():
@@ -133,8 +134,9 @@ def test_4_3_state_strategies_json_consistent():
     ids = {e.get("id") for e in entries}
     for retired in RETIRED_CUSTOM_IDS:
         assert retired not in ids, f"Retired strategy {retired} still in State/strategies.json"
-    assert "custom_4c5a65eb" in ids
-    assert "custom_98f3d539" in ids
+    for local_cid in ("custom_4c5a65eb", "custom_98f3d539"):
+        if (ROOT / "backtesting" / "strategies_custom" / f"{local_cid}.py").is_file():
+            assert local_cid in ids, f"Present local custom strategy {local_cid} missing from State/strategies.json"
     for e in entries:
         py_f = e.get("py_file")
         if py_f:

@@ -17,11 +17,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 DASH = ROOT / "dashboard"
 
 
-def _import_quant_server():
+def _import_quant_server(monkeypatch=None):
     import pandas as pd
     import yfinance as yf
 
-    yf.download = lambda *a, **kw: pd.DataFrame()
+    if monkeypatch is not None:
+        monkeypatch.setattr(yf, "download", lambda *a, **kw: pd.DataFrame())
     import quant_server as qs
 
     return qs
@@ -103,8 +104,8 @@ vm.runInNewContext(fs.readFileSync('dashboard/js/connection/conn-mgr.js', 'utf8'
 console.log(JSON.stringify({ keys: Object.keys(ctx.ConnMgr || {}), hasHeartbeat: typeof (ctx.ConnMgr && ctx.ConnMgr._onSupabaseHeartbeat) === 'function' }));
 """
     res = _run_node(script)
-    if "_onSupabaseHeartbeat" in sb_src:
-        assert res["hasHeartbeat"] is True, f"ConnMgr exports {res['keys']} but lacks _onSupabaseHeartbeat"
+    assert "_onSupabaseHeartbeat" in sb_src
+    assert res["hasHeartbeat"] is True, f"ConnMgr exports {res['keys']} but lacks _onSupabaseHeartbeat"
 
 
 # ── 3.7c data-service.js defaults DATA_MODE to 'mock' ────────────────────────
@@ -136,7 +137,7 @@ def test_3_7_account_wizard_mt5_terminal_path_and_prop_demo_payload_contract(tmp
     import core.account_endpoints as aep
     import core.process_supervisor as ps_mod
     from core.database_manager import DatabaseManager
-    qs = _import_quant_server()
+    qs = _import_quant_server(monkeypatch)
 
     # Extract submitAccountWizard payload construction from index.html
     html = (DASH / "index.html").read_text(encoding="utf-8")
@@ -221,9 +222,9 @@ submitAccountWizard().then(() => console.log(JSON.stringify({{ payloads: sentPay
             db._local.conn = None
 
 
-def test_3_7_strategy_pnl_units_match_between_api_and_ui(tmp_path):
+def test_3_7_strategy_pnl_units_match_between_api_and_ui(tmp_path, monkeypatch):
     from core.database_manager import DatabaseManager
-    qs = _import_quant_server()
+    qs = _import_quant_server(monkeypatch)
 
     db = DatabaseManager(db_path=str(tmp_path / "pnl_3_7.db"))
     try:
@@ -270,7 +271,7 @@ def test_3_7_strategy_pnl_units_match_between_api_and_ui(tmp_path):
 
 def test_3_7_api_risk_and_execution_respect_account_query_param(tmp_path, monkeypatch):
     from core.database_manager import DatabaseManager
-    qs = _import_quant_server()
+    qs = _import_quant_server(monkeypatch)
 
     db = DatabaseManager(db_path=str(tmp_path / "acct_scope.db"))
     try:
@@ -317,15 +318,15 @@ def test_3_7_api_risk_and_execution_respect_account_query_param(tmp_path, monkey
             db._local.conn = None
 
 
-def test_3_7_prop_eval_jobs_invalid_limit_returns_400_not_500():
-    qs = _import_quant_server()
+def test_3_7_prop_eval_jobs_invalid_limit_returns_400_not_500(monkeypatch):
+    qs = _import_quant_server(monkeypatch)
 
     client = qs.app.test_client()
     orig_testing = client.application.config.get("TESTING", False)
     client.application.config["TESTING"] = False  # observe real HTTP status instead of uncaught raise
     try:
         resp = client.get("/api/prop_eval/jobs?limit=abc")
-        assert resp.status_code in (200, 400), f"Expected clean 400/200, got {resp.status_code}"
+        assert resp.status_code == 400, f"Expected clean 400, got {resp.status_code}"
     finally:
         client.application.config["TESTING"] = orig_testing
 

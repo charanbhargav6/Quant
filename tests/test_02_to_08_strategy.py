@@ -47,15 +47,16 @@ class TestStrategyArchitecture:
         df = _trending_bars(13000)
         ctx = BacktestContext(df, "EURUSD=X", EmaCrossSmoke(), contract_size=100_000.0)
         wf = P.run_wfo(ctx, clip_is_exits=True, purge_bars=5, embargo_bars=5)
-        assert wf["status"] in ("PASS", "FAIL", "INCONCLUSIVE")
+        assert wf["status"] == "PASS"
         assert len(wf["windows"]) >= 3
 
     def test_04_overfitting_sensitivity(self):
         """Sensitivity classifies parameters and DSR penalizes higher trial counts."""
-        df = _trending_bars(3000)
+        df = _trending_bars(6000)
         ctx = BacktestContext(df, "EURUSD=X", EmaCrossSmoke(), contract_size=100_000.0)
         se = P.run_sensitivity(ctx)
-        assert se["status"] in ("PASS", "FAIL", "INCONCLUSIVE")
+        assert se["status"] in ("PASS", "FAIL")
+        assert len(se.get("params", [])) == 5
         rets = [t["r"] for t in ctx.run()["trades"]]
         dsr_1 = P.compute_deflated_sharpe(rets, n_trials=1)["dsr"]
         dsr_500 = P.compute_deflated_sharpe(rets, n_trials=500, var_sharpe_trials=0.05)["dsr"]

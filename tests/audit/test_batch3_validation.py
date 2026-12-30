@@ -1,7 +1,7 @@
-"""Batch 3 Step 1 audit proof tests for validation/portfolio/report/runner (3.2, 3.3, 3.6, 3.8).
+"""Batch 3 Step 1 audit verification tests for validation/portfolio/report/runner (3.2, 3.3, 3.6, 3.8).
 
-Items 3.2, 3.3, 3.6, and 3.8(a)-(b) are @pytest.mark.xfail(strict=True) on the unfixed baseline.
-Item 3.8(c) verifies that K>=150 diverse mined noise trials are already rejected by DSR when registered.
+Verifies CSCV PBO, WFO purge/embargo, portfolio correlation/annualization, firm report rendering,
+and per-leg / WFO preflight validation gates.
 """
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ def test_3_2_skip_noise_divides_by_kept_count_not_total_n():
 def test_3_2_pbo_cscv_tied_and_zero_columns_not_zero():
     pbo_zero = P.compute_pbo_cscv(np.zeros((100, 10)))
     pbo_same = P.compute_pbo_cscv(np.tile(np.linspace(-0.01, 0.02, 100)[:, None], (1, 10)))
-    assert pbo_zero["pbo"] is None or pbo_zero["pbo"] >= 0.45, pbo_zero
-    assert pbo_same["pbo"] is None or pbo_same["pbo"] >= 0.45, pbo_same
+    assert pbo_zero["pbo"] is None and "zero-variance" in pbo_zero.get("reason", ""), pbo_zero
+    assert pbo_same["pbo"] is not None and pbo_same["pbo"] >= 0.45, pbo_same
 
 
 def test_3_2_wfo_1d_embargo_does_not_drop_oos_bars_when_clip_is_exits():
@@ -459,8 +459,20 @@ def test_3_8a_legs_individually_validated_requires_matching_code_hash_params_tf(
 
 def test_3_8b_preflight_warns_or_rejects_insufficient_days_for_wfo_timeframe():
     assert hasattr(RN, "preflight_wfo_days"), "runner.preflight_wfo_days missing"
-    pf = RN.preflight_wfo_days(days=180, bar_minutes=60)
-    assert pf["ok"] is False and pf["min_days_needed"] > 180, pf
+    pf_bad = RN.preflight_wfo_days(days=180, bar_minutes=60)
+    assert pf_bad["ok"] is False and pf_bad["min_days_needed"] > 180, pf_bad
+    pf_ok = RN.preflight_wfo_days(days=240, bar_minutes=60)
+    assert pf_ok["ok"] is True, pf_ok
+    from flask import Flask
+    from core.backtest_endpoints import register_backtest_routes
+    app = Flask(__name__)
+    register_backtest_routes(app)
+    resp = app.test_client().post("/api/backtests/run", json={
+        "strategy_ref": "custom:ema_cross_smoke", "symbol": "EURUSD=X",
+        "timeframe": "1h", "days": 120, "strict_preflight": True,
+    })
+    assert resp.status_code == 400
+    assert resp.get_json()["preflight"]["ok"] is False
 
 
 def test_3_8c_heavy_mining_k150_diverse_strategies_rejected_by_dsr():

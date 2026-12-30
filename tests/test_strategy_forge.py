@@ -397,14 +397,24 @@ class LongHoldSwapForge(Strategy):
     finally:
         saved_py.unlink(missing_ok=True)
 
-    # 4) Subprocess sandbox isolation check: forge evaluation runs without in-process exec() leaking parent env secrets
+    # 4) Subprocess sandbox isolation check: AST gate rejects import os, AND real runtime subprocess strips CRAVE_API_TOKEN
     monkeypatch.setenv("CRAVE_API_TOKEN", "forge-sandbox-secret")
     leak_probe = _LOOP1_CODE.replace(
         "def generate(self, df: pd.DataFrame) -> Signals:",
         "def generate(self, df: pd.DataFrame) -> Signals:\n        import os\n        assert os.environ.get('CRAVE_API_TOKEN') is None",
     )
-    from backtesting.pipeline.code_validator import validate_strategy_code
+    from backtesting.pipeline.code_validator import validate_strategy_code, run_strategy_in_sandbox
     assert not validate_strategy_code(leak_probe).ok
+    env_runtime_probe = _LOOP1_CODE.replace(
+        "def generate(self, df: pd.DataFrame) -> Signals:",
+        "def generate(self, df: pd.DataFrame) -> Signals:\n        import os\n"
+        "        if os.environ.get('CRAVE_API_TOKEN') is not None:\n"
+        "            raise RuntimeError('CRAVE_API_TOKEN leaked into sandbox')\n"
+        "        try:\n            open('should_not_write.txt', 'w').write('x')\n            raise RuntimeError('write allowed')\n"
+        "        except PermissionError:\n            pass",
+    )
+    sbx_out = run_strategy_in_sandbox(env_runtime_probe, bars.iloc[:80].reset_index(drop=True), timeout_s=20.0)
+    assert len(sbx_out["direction"]) == 80
 
     # 5) sensHeatmap XSS escaping verification
     bt_js = (pathlib.Path(__file__).resolve().parents[1] / "dashboard" / "js" / "pages" / "backtest-page.js").read_text(encoding="utf-8")

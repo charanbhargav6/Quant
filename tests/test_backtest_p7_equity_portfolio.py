@@ -54,7 +54,8 @@ def test_compounding_equity_lot_rounding_margin_cap_and_strict_contract_size():
 
     assert res_cmp["live_parity"] is False
     assert "sizing_mode:compounding" in res_cmp["unsupported_live_features"]
-    assert res_cmp["compounded_return_pct"] > res_add["trades"][-1]["r"] * 4 * 0  # strictly positive
+    additive_return_pct = sum(t["r"] for t in res_add["trades"]) * 0.05 * 100.0
+    assert res_cmp["compounded_return_pct"] > additive_return_pct
     # 4 sequential +10% gains compound to ~+46.4% vs +40.0% additive
     assert res_cmp["ending_equity"] > 14_300.0
     assert all("equity_after" in t and "pnl_usd" in t for t in res_cmp["trades"])

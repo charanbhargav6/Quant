@@ -18,6 +18,7 @@ from backtesting.pipeline.strategies import ParamSpec, Signals, Strategy
 
 class _DummyBoundaryStrategy(Strategy):
     key = "dummy_boundary"
+    GATE_POLICY = "agnostic"
     PARAMS = (ParamSpec("period", 5, 3, 10, 1, "int"),)
 
     def generate(self, df: pd.DataFrame) -> Signals:
@@ -146,7 +147,9 @@ def test_wfo_exit_clipping_and_purge_prevent_oos_bar_leakage():
     r_strict = ctx_poison.run(start=0, end=6995, exit_end=6995, use_mtf=False, use_bias=False)
     assert r_strict["trades"] == r_clean["trades"]
 
-    # Also test run_wfo with purge/embargo/clip_is_exits parameters directly
-    ctx_dummy = BacktestContext(df, "EURUSD=X", _DummyBoundaryStrategy(), contract_size=100_000.0)
+    # Also test run_wfo with purge/embargo/clip_is_exits parameters directly (with enough bars for >=3 windows)
+    df_wfo = _flat_bars(13000, freq="15min")
+    ctx_dummy = BacktestContext(df_wfo, "EURUSD=X", _DummyBoundaryStrategy(), contract_size=100_000.0)
     wf_strict = run_wfo(ctx_dummy, clip_is_exits=True, purge_bars=10, embargo_bars=10)
-    assert wf_strict["status"] in ("PASS", "FAIL", "INCONCLUSIVE")
+    assert len(wf_strict["windows"]) >= 3
+    assert wf_strict["status"] == "FAIL"
