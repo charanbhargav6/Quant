@@ -336,6 +336,16 @@ def favicon():
 # All API routes are shared — the dashboard calls the same /api/* endpoints.
 # ─────────────────────────────────────────────────────────────────────────────
 
+@app.route("/api/ui_token", methods=["GET"])
+def api_local_ui_token():
+    """Return localhost-only UI CSRF token so stale tabs can refresh cleanly after server restart."""
+    remote = (request.remote_addr or "").split(":")[0].lower()
+    if remote not in {"127.0.0.1", "::1", "localhost"}:
+        abort(403)
+    from core.backtest_endpoints import get_local_ui_token
+    return jsonify({"ok": True, "token": get_local_ui_token()})
+
+
 @app.route("/dashboard")
 @app.route("/dashboard/")
 def new_dashboard():
@@ -2138,6 +2148,18 @@ def api_strategies_upload_code():
     except Exception as exc:
         return jsonify({"error": f"File write failed: {exc}"}), 500
 
+    raw_mql5 = (data.get("mql5_source") or "").strip()
+    mql5_file_path = None
+    if raw_mql5:
+        try:
+            mq_dir = Path(__file__).parent / "State" / "mql5_sources"
+            mq_dir.mkdir(parents=True, exist_ok=True)
+            mq_p = mq_dir / f"{cid}.mq5"
+            mq_p.write_text(raw_mql5, encoding="utf-8")
+            mql5_file_path = str(mq_p)
+        except Exception as exc:
+            log.warning("Could not persist mql5_source: %s", exc)
+
     raw_lin = re.sub(r"[^A-Za-z0-9_-]", "", str(data.get("lineage_id") or "").strip())[:64]
 
     # Optional per-asset presets (e.g. from 4 uploaded .set files)
@@ -2193,6 +2215,8 @@ def api_strategies_upload_code():
         "source":          "upload",
         "ast_warnings":    vr.warnings,
         "ai_review":       ai_review,
+        **({"mql5_file": mql5_file_path} if mql5_file_path else {}),
+        **({"mt5_ea": str(data["mt5_ea"]).strip()} if data.get("mt5_ea") else {}),
     }
     if isinstance(data.get("params"), dict) and data["params"]:
         saved_entry["params"] = dict(data["params"])

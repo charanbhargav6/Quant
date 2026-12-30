@@ -135,7 +135,8 @@ def run_holdout(ctx_full, plan: dict, *, job: dict, code_hash: str, symbol: str,
     tainted = idx > int(_cfg("HOLDOUT_MAX_EVALS", 1))
     req = required_t(peeks)
     g = gate(keep, req, min_tr, tainted)
-    g.update(metrics=keep, audit={"isolated": True, "holdout_hash": plan["key"], "eval_index": idx, "max_evals": int(_cfg("HOLDOUT_MAX_EVALS", 1)),
-                                 "tainted": tainted, "global_peeks": peeks, "required_t": round(req, 3),
-                                 "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]})
+    g.update(metrics=keep, trades=res.get("trades") or [],
+             audit={"isolated": True, "holdout_hash": plan["key"], "eval_index": idx, "max_evals": int(_cfg("HOLDOUT_MAX_EVALS", 1)),
+                    "tainted": tainted, "global_peeks": peeks, "required_t": round(req, 3),
+                    "holdout_start": plan["holdout_start"], "holdout_end": plan["holdout_end"]})
     return g

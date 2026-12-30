@@ -19,6 +19,7 @@ try:
 except Exception:
     pass
 import numpy as np
+import pandas as pd
 from . import settings as S, store, notify
 from . import PHASES
 from .store import JobState, Cancelled
@@ -716,6 +717,97 @@ def run_job(jid):
         if not _wfo_pre["ok"]:
             st.log(_wfo_pre["message"], "warn")
 
+        # ── Native MT5 Strategy Tester Execution Mode (100% MT5 tick parity) ──
+        if str(opts.get("engine_mode") or "crave").strip().lower() == "mt5_native":
+            from datetime import timedelta as _td
+            from backtesting import mt5_tester as _mt5t
+            st.phase_start("data", "preparing MT5 terminal & EA preset")
+            _cid_mt5 = job["strategy_ref"].split(":", 1)[1] if ":" in job["strategy_ref"] else job["strategy_ref"]
+            _sdef_mt5 = None
+            try:
+                from core.strategy_registry import get_strategy
+                _sdef_mt5 = get_strategy(_cid_mt5)
+            except Exception:
+                _sdef_mt5 = None
+            _ea_name = _mt5_ea or (_sdef_mt5 or {}).get("mt5_ea")
+            _mq5_file = (_sdef_mt5 or {}).get("mql5_file")
+            if not _ea_name and _mq5_file and Path(str(_mq5_file)).exists():
+                _comp = _mt5t.compile_and_deploy_ea(str(_mq5_file), f"crave_{_cid_mt5}", terminal_path=_mt5_terminal)
+                if not _comp.get("ok"):
+                    for p in PHASES[1:]: st.phase_done(p, "skipped")
+                    st.finish("failed", "MT5_NATIVE_ERROR", f"MQL5 compile failed: {_comp.get('error')}", error=_comp.get("error"))
+                    return
+                _ea_name = _comp["ea_name"]
+            if not _ea_name:
+                for p in PHASES[1:]: st.phase_done(p, "skipped")
+                st.finish("failed", "MT5_NATIVE_UNAVAILABLE", "No compiled .ex5 EA or .mq5 source attached to this strategy for MT5 Native mode.", error="missing_ex5")
+                return
+            _set_res = _mt5t.write_tester_set_file(dict(strat.params), f"crave_{jid}", terminal_path=_mt5_terminal)
+            if not _set_res.get("ok"):
+                for p in PHASES[1:]: st.phase_done(p, "skipped")
+                st.finish("failed", "MT5_NATIVE_UNAVAILABLE", _set_res.get("error", "Could not write MT5 .set file"), error=_set_res.get("error"))
+                return
+            _end_d = _end_date or datetime.now(timezone.utc).date()
+            _start_d = _start_date or (_end_d - _td(days=days))
+            _tf_mt5 = _mt5t.TIMEFRAME_MAP.get(tf_label, "M15")
+            _risk_over = opts.get("risk_per_trade")
+            _rf = (float(_risk_over) / 100.0 if (_risk_over and float(_risk_over) > 1.0) else float(_risk_over or S.RISK_PER_TRADE))
+            if _risk_over is None and (getattr(strat, "params", {}) or {}).get("RiskPercent"):
+                _rf = max(0.001, float(strat.params["RiskPercent"]) / 100.0)
+            st.phase_done("data", "pass", checks=[{"name": "MT5 EA compiled/ready", "value": 1, "op": "==", "threshold": 1, "ok": True, "note": _ea_name}])
+            cancel(); st.phase_start("backtest", f"running MT5 Strategy Tester ({_ea_name} · {symbol} {_tf_mt5})")
+            _mt5_run = _mt5t.run_mt5_native_backtest(
+                symbol, _ea_name, _start_d.isoformat(), _end_d.isoformat(),
+                deposit=_deposit, leverage=_leverage, timeframe=_tf_mt5,
+                data_mode=opts.get("data_mode", "ticks"),
+                expert_parameters=_set_res["set_filename"],
+                terminal_path=_mt5_terminal, relaunch=_mt5_relaunch,
+                job_id=jid, risk_frac=_rf, cancel=cancel,
+            )
+            if not _mt5_run.get("ok"):
+                for p in PHASES[2:]: st.phase_done(p, "skipped")
+                st.finish("failed", "MT5_NATIVE_ERROR", f"MT5 Strategy Tester error: {_mt5_run.get('error')}", error=_mt5_run.get("error"))
+                return
+            _trades = _mt5_run.get("trades") or []
+            _msum = _mt5_run.get("summary") or {}
+            m = summarize(_trades)
+            m["deposit"] = _deposit
+            m["leverage"] = _leverage
+            m["return_pct"] = _msum.get("return_pct", m["return_pct"])
+            m["net_profit_usd"] = _msum.get("net_profit_usd", round(_deposit * m["return_pct"] / 100.0, 2))
+            m["ending_balance_usd"] = _msum.get("ending_balance", round(_deposit + m["net_profit_usd"], 2))
+            if _msum.get("mt5_profit_factor"):
+                m["profit_factor"] = round(float(_msum["mt5_profit_factor"]), 3)
+            m["engine_mode"] = "mt5_native"
+            provenance = {
+                "job_id": jid, "strategy_ref": job["strategy_ref"], "strategy_name": info["name"],
+                "lineage_id": job["lineage_id"], "symbol": symbol, "timeframe": tf_label,
+                "declared_timeframe": decl_tf, "timeframe_mismatch": tf_mismatch,
+                "bar_minutes": bar_minutes, "engine_mode": "mt5_native",
+                "mt5_ea": _ea_name, "mt5_report_path": _mt5_run.get("report_path"),
+                "resolved_strategy_params": dict(strat.params),
+                "deposit": _deposit, "leverage": _leverage,
+            }
+            jdir = store.job_dir(jid)
+            (jdir / "provenance.json").write_text(json.dumps(provenance, indent=2, default=str), encoding="utf-8")
+            (jdir / "trades.json").write_text(json.dumps(_trades, default=str), encoding="utf-8")
+            st.snap["provenance"] = provenance; store.update_job(jid, provenance=provenance)
+            checks = _gate_backtest(m)
+            st.phase_done("backtest", "pass" if all(c["ok"] for c in checks) else "fail", checks=checks, metrics=m,
+                          detail={"mt5_native": _msum, "report_path": _mt5_run.get("report_path"), "deposit": _deposit, "leverage": _leverage})
+            cancel(); st.phase_start("monte_carlo", "bootstrap on exact MT5 trade sequence")
+            mc = P.run_monte_carlo(_trades, lambda f, msg="": st.phase_progress("monte_carlo", f, msg), cancel, risk=_rf)
+            st.phase_done("monte_carlo", mc["status"].lower(), checks=mc["checks"], metrics=mc.get("metrics", {}))
+            st.phase_done("wfo", "skipped", reason="MT5 Native mode replays Strategy Tester directly; run CRAVE engine for Python WFO/Sensitivity.")
+            st.phase_done("sensitivity", "skipped", reason="MT5 Native mode replays Strategy Tester directly.")
+            summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r", "win_rate", "sharpe", "total_r") if k in m}
+            summary["engine_mode"] = "mt5_native"
+            summary["validation_level"] = "mt5_native"
+            summary["period_first"] = _start_d.isoformat(); summary["period_last"] = _end_d.isoformat()
+            verdict = "MT5_NATIVE_PASS" if (m["trades"] >= S.MIN_TRADES and all(c["ok"] for c in checks) and mc["status"] == "PASS") else "MT5_NATIVE_REVIEW"
+            st.finish("completed", verdict, f"MT5 Strategy Tester executed ({len(_trades)} trades, {m['return_pct']:+.2f}%, PF {m['profit_factor']}).", summary)
+            return
+
         # ── Phase 0 · data ────────────────────────────────────────────────
         _data_path = (opts.get("data_path") or "").strip() or None
         _d1_mode = opts.get("d1_mode") or S.D1_ROLLOVER_MODE
@@ -754,6 +846,43 @@ def run_job(jid):
             _fric = _resolve_friction(symbol, opts, eff_csize is not None and float(eff_csize) > 0)
             _commission_lot = _fric["commission_per_lot"]
             _slippage_frac = _fric["slippage_frac"]
+            # Auto-align broker DST / UTC offset from MT5 cache meta unless explicitly overridden by preset/opts
+            _param_names = {getattr(sp, "name", "") for sp in (getattr(strat, "PARAMS", ()) or ())}
+            _dst_rule_map = {"none": 0.0, "eu": 1.0, "us": 2.0}
+            _meta_dst = _dst_rule_map.get(str(meta.get("server_dst_rule") or "").strip().lower())
+            _meta_off = meta.get("server_utc_offset_winter")
+            _explicit_params = set((opts.get("params") or {}).keys())
+            try:
+                from core.strategy_registry import get_strategy, get_symbol_preset
+                _cid_meta = job["strategy_ref"].split(":", 1)[1] if ":" in job["strategy_ref"] else job["strategy_ref"]
+                _sdef_meta = get_strategy(_cid_meta)
+                if _sdef_meta:
+                    _ep_meta = (_sdef_meta.get("params") or {})
+                    _explicit_params.update(_ep_meta.keys())
+                    _pbs_meta = get_symbol_preset(_sdef_meta, symbol)
+                    if _pbs_meta and isinstance(_pbs_meta.get("params"), dict):
+                        _explicit_params.update(_pbs_meta["params"].keys())
+            except Exception:
+                pass
+            _meta_updates = {}
+            if "server_dst_mode" in _param_names and _meta_dst is not None and "server_dst_mode" not in _explicit_params:
+                _meta_updates["server_dst_mode"] = _meta_dst
+            if "server_utc_offset_h" in _param_names and _meta_off is not None and "server_utc_offset_h" not in _explicit_params:
+                _meta_updates["server_utc_offset_h"] = float(_meta_off)
+            if _meta_updates:
+                strat = strat.with_params(**_meta_updates)
+            _sizing_mode = str(opts.get("sizing_mode") or "additive_r").strip()
+            if _sizing_mode not in ("additive_r", "compounding"):
+                _sizing_mode = "additive_r"
+            _risk_over = opts.get("risk_per_trade")
+            if _risk_over is not None:
+                _risk_over = float(_risk_over)
+                if _risk_over > 1.0:
+                    _risk_over = _risk_over / 100.0
+            elif _sizing_mode == "compounding":
+                _sp = getattr(strat, "params", {}) or {}
+                if _sp.get("RiskPercent") is not None and float(_sp.get("RiskPercent") or 0) > 0:
+                    _risk_over = min(0.25, max(0.001, float(_sp["RiskPercent"]) / 100.0))
             aux_data = _load_aux_data_for_strategy(
                 symbol, strat, days, opts, bar_minutes, _d1_mode, _contract_override, _start_date, _end_date, cancel, st=st
             )
@@ -761,9 +890,12 @@ def run_job(jid):
                                  deposit=_deposit, leverage=_leverage,
                                  commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                                  bar_minutes=bar_minutes, d1_mode=_d1_mode,
-                                 aux_data=aux_data or None)
+                                 aux_data=aux_data or None, meta=meta)
             _econ_over = {"enforce_econ_blackout": bool(opts["enforce_econ_blackout"])} if "enforce_econ_blackout" in opts else {}
-            ctx.base_cfg = ctx.config(**_swap_cost_kwargs(_fric), **_econ_over)
+            _run_over = {"sizing_mode": _sizing_mode}
+            if _risk_over is not None:
+                _run_over["risk_per_trade"] = _risk_over
+            ctx.base_cfg = ctx.config(**_swap_cost_kwargs(_fric), **_econ_over, **_run_over)
         except ValueError as _cex:
             st.phase_done("data", "fail", metrics={"quality": q, "download": dsum},
                           checks=[{"name": "contract metadata", "value": 0, "op": "==", "threshold": 1, "ok": False, "note": str(_cex)}])
@@ -823,13 +955,23 @@ def run_job(jid):
                 deposit=_deposit, leverage=_leverage,
                 commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
                 bar_minutes=bar_minutes, d1_mode=_d1_mode,
-                aux_data=aux_data or None,
+                aux_data=aux_data or None, meta=meta,
             )
-            _is_ctx.base_cfg = _is_ctx.config(**_swap_cost_kwargs(_fric), **_econ_over)
+            _is_ctx.base_cfg = _is_ctx.config(**_swap_cost_kwargs(_fric), **_econ_over, **_run_over)
 
         cancel(); st.phase_start("backtest", f"{len(_is_ctx.df):,} bars · real spread costs" + (" · isolated IS" if _holdout_bars is not None else ""))
         def onp(frac, ntr, cum): st.phase_progress("backtest", frac, f"{ntr} trades so far"); st.set_live(trades=ntr, cum_r=round(cum, 2), progress=round(frac, 3))
         res = _is_ctx.run(on_progress=onp, cancel=cancel); m = summarize(res["trades"], ctx=_is_ctx)
+        try:
+            _res_nc = _is_ctx.run(
+                apply_costs=False, commission_px=0.0, slippage_frac=0.0,
+                ask_short_triggers=False, use_exit_spread=False, use_spread_max=False,
+                swap_long_per_day_r=0.0, swap_short_per_day_r=0.0,
+            )
+            _trades_nc = _res_nc.get("trades") or []
+        except Exception as _ncex:
+            log.warning("Zero-cost comparison pass failed: %s", _ncex)
+            _trades_nc = []
         if cz.get("vacuous") and m["trades"] > 0 and len(bars) > cz_tail:
             # Re-verify causality on the earlier IS window containing actual trades so lookahead outside cz_tail cannot slip past
             cz_is = causality_check(strat, _is_ctx.df.iloc[-min(len(_is_ctx.df), max(cz_tail, 3000)):].reset_index(drop=True),
@@ -880,6 +1022,8 @@ def run_job(jid):
         jdir = store.job_dir(jid)
         (jdir / "provenance.json").write_text(json.dumps(provenance, indent=2, default=str), encoding="utf-8")
         (jdir / "trades.json").write_text(json.dumps(res["trades"], default=str), encoding="utf-8")
+        if _trades_nc:
+            (jdir / "trades_nocost.json").write_text(json.dumps(_trades_nc, default=str), encoding="utf-8")
         st.snap["provenance"] = provenance
         store.update_job(jid, provenance=provenance)
         try:
@@ -946,8 +1090,22 @@ def run_job(jid):
                 st.snap["mt5_trigger"] = mt5_trigger_result; st.flush(True)
 
         # ── In-sample descriptive block only. The frozen holdout is evaluated ONCE, after Phases 2-4 pass (see below). ──
+        from .report import build_equity_timeline
         _holdout_audit = None; _holdout_res = None
-        is_oos = {"is_pct": _is_pct, "split_idx": split_idx,
+        _split_ts_ns = (
+            int(_is_ctx.t[split_idx]) if (not _holdout_isolate and split_idx < len(_is_ctx.t))
+            else (int(pd.Timestamp(str(_ho_plan["holdout_start"]), tz="UTC").as_unit("ns").value)
+                  if (_ho_plan and _ho_plan.get("available") and _ho_plan.get("holdout_start")) else None)
+        )
+        _eq_timeline = build_equity_timeline(
+            res["trades"], _trades_nc or None,
+            deposit=_deposit, risk=_is_ctx.base_cfg.risk_per_trade,
+            split_ts_ns=_split_ts_ns,
+            oos_source=("chronological_split" if not _holdout_isolate else "holdout_untouched"),
+            oos_reason=("Holdout untouched until In-Sample phases pass" if _holdout_isolate else None),
+            is_pct=_is_pct,
+        )
+        is_oos = {"is_pct": _is_pct, "split_idx": split_idx, "split_ts_ns": _split_ts_ns,
                   "is_metrics": {k: m[k] for k in ("trades", "expectancy_r", "profit_factor", "win_rate", "return_pct", "max_dd_pct") if k in m}}
         if _holdout_isolate:
             is_oos["holdout_plan"] = ({k: _ho_plan[k] for k in ("holdout_start", "holdout_end", "frozen_now", "key")}
@@ -956,6 +1114,7 @@ def run_job(jid):
         st.phase_done("backtest", bt_status, checks=checks, metrics=m,
                       detail={"skipped": res["skipped"], "data_period": [q["first"], q["last"]],
                               "is_oos": is_oos, "deposit": _deposit, "leverage": _leverage,
+                              "equity_timeline": _eq_timeline,
                               "mt5_trigger": mt5_trigger_result, "replay_export": replay_export_result})
         summary = {k: m[k] for k in ("trades", "return_pct", "max_dd_pct", "profit_factor", "expectancy_r", "expectancy_gross_r",
                                      "avg_cost_r", "win_rate", "sharpe", "t_stat", "total_r",
@@ -1011,7 +1170,14 @@ def run_job(jid):
         except Exception as _hex:
             log.warning("Sensitivity heatmap failed: %s", _hex)
             heatmap = {"ok": False, "error": str(_hex)}
-        _mt_audit = P.run_multiple_testing_audit(_is_ctx, res["trades"], lineage_trials=store.get_lineage_trials(job["lineage_id"]), code_hash=_code_hash)
+        _all_lin_trials = store.get_lineage_trials(job["lineage_id"])
+        _filtered_lin = [
+            tr for tr in _all_lin_trials
+            if (not tr.get("symbol") or tr.get("symbol") == symbol)
+            and (not tr.get("timeframe") or tr.get("timeframe") == tf_label)
+            and (bool(opts.get("include_wfo_in_dsr")) or tr.get("split") != "is")
+        ]
+        _mt_audit = P.run_multiple_testing_audit(_is_ctx, res["trades"], lineage_trials=_filtered_lin, code_hash=_code_hash)
         _price_path = None
         if opts.get("price_path_mc", True):
             try:
@@ -1045,12 +1211,34 @@ def run_job(jid):
                 _full_ctx = BacktestContext(
                     bars.iloc[:_ho_plan["ho_end_idx"]].reset_index(drop=True), symbol, strat, contract_size=ctx.contract_size,
                     deposit=_deposit, leverage=_leverage, commission_per_lot=_commission_lot, slippage_frac=_slippage_frac,
-                    bar_minutes=bar_minutes, d1_mode=_d1_mode, aux_data=aux_data or None)
-                _full_ctx.base_cfg = _full_ctx.config(**_swap_cost_kwargs(_fric), **_econ_over)
+                    bar_minutes=bar_minutes, d1_mode=_d1_mode, aux_data=aux_data or None, meta=meta)
+                _full_ctx.base_cfg = _full_ctx.config(**_swap_cost_kwargs(_fric), **_econ_over, **_run_over)
                 _holdout_res = HO.run_holdout(_full_ctx, _ho_plan, job=job, code_hash=_code_hash, symbol=symbol, timeframe=tf_label)
                 _holdout_audit = _holdout_res["audit"]
                 stat["holdout"] = _holdout_res["status"]
                 st.snap["holdout"] = {k: _holdout_res[k] for k in ("status", "checks", "metrics", "audit", "reason")}
+                _ho_trades = _holdout_res.get("trades") or []
+                if _holdout_res["status"] in ("PASS", "FAIL") and _ho_trades:
+                    try:
+                        _ho_nc_res = _full_ctx.run(
+                            apply_costs=False, commission_px=0.0, slippage_frac=0.0,
+                            ask_short_triggers=False, use_exit_spread=False, use_spread_max=False,
+                            swap_long_per_day_r=0.0, swap_short_per_day_r=0.0,
+                            start=_ho_plan["ho_start_idx"], end=_ho_plan["ho_end_idx"], exit_end=_ho_plan["ho_end_idx"],
+                        )
+                        _ho_trades_nc = _ho_nc_res.get("trades") or []
+                    except Exception:
+                        _ho_trades_nc = []
+                    (jdir / "trades_oos.json").write_text(json.dumps(_ho_trades, default=str), encoding="utf-8")
+                    if _ho_trades_nc:
+                        (jdir / "trades_oos_nocost.json").write_text(json.dumps(_ho_trades_nc, default=str), encoding="utf-8")
+                    st.snap["phases"]["backtest"]["detail"]["equity_timeline"] = build_equity_timeline(
+                        res["trades"], _trades_nc or None,
+                        oos_trades_cost=_ho_trades, oos_trades_nocost=_ho_trades_nc or None,
+                        deposit=_deposit, risk=_is_ctx.base_cfg.risk_per_trade,
+                        split_ts_ns=_split_ts_ns, oos_source="holdout",
+                        oos_reason=_holdout_res.get("reason"), is_pct=_is_pct,
+                    )
                 if _holdout_audit and _holdout_audit.get("holdout_hash"):
                     provenance["holdout_hash"] = _holdout_audit["holdout_hash"]
                     store.update_job(jid, provenance=provenance)

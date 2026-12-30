@@ -43,6 +43,9 @@
     /* Restore previously selected */
     var sel = document.getElementById("account-selector");
     if(sel && _active.id) sel.value = _active.id;
+    if(sel && window.CraveSelect && typeof window.CraveSelect.enhance === "function") {
+      window.CraveSelect.enhance(sel, { compact: true });
+    }
     _updateDot();
   }
 

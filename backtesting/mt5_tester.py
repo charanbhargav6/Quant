@@ -342,6 +342,239 @@ def resolve_mt5_symbol(crave_symbol: str) -> str:
     )
 
 
+def parse_mt5_html_report(
+    report_path,
+    *,
+    risk_frac: float = 0.01,
+    deposit: float = None,
+    symbol: str = "",
+) -> dict:
+    """
+    Parse a MetaTrader 5 Strategy Tester HTML report (UTF-16LE/UTF-8) into CRAVE-compatible
+    closed trades + summary metrics so exact MT5 results can enter Monte Carlo & Dashboard views.
+    """
+    import re as _re
+    from datetime import datetime as _dt, timezone as _tz
+    from bs4 import BeautifulSoup
+
+    p = pathlib.Path(report_path)
+    if not _safe_is_file(p):
+        return {"ok": False, "error": f"MT5 report not found: {p}", "trades": [], "summary": {}}
+    raw = p.read_bytes()
+    text = raw.decode("utf-16", errors="ignore") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" in raw[:64] else raw.decode("utf-8", errors="ignore")
+    soup = BeautifulSoup(text, "html.parser")
+
+    summary_kv = {}
+    deals = []
+    in_deals = False
+    for tr in soup.find_all("tr"):
+        cols = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+        if not cols:
+            continue
+        if len(cols) >= 2 and cols[0].endswith(":"):
+            summary_kv[cols[0].rstrip(":").strip().lower()] = cols[1].strip()
+        if "Deal" in cols and "Direction" in cols and "Type" in cols:
+            in_deals = True
+            continue
+        if in_deals and len(cols) >= 12 and _re.match(r"\d{4}\.\d{2}\.\d{2}", cols[0]):
+            deals.append(cols)
+
+    def _num(s: str, default: float = 0.0) -> float:
+        try:
+            return float(str(s or "").replace(" ", "").replace(",", ""))
+        except Exception:
+            return default
+
+    init_dep = float(deposit) if deposit is not None else _num(summary_kv.get("initial deposit"), 10000.0)
+    if init_dep <= 0:
+        init_dep = 10000.0
+    rf = max(0.001, float(risk_frac or 0.01))
+
+    trades = []
+    open_legs = []
+    running_bal = init_dep
+    for c in deals:
+        t_str, _did, dsym, typ, direction = c[0], c[1], c[2], c[3].lower(), c[4].lower()
+        vol = _num(c[5])
+        px = _num(c[6])
+        comm = _num(c[8])
+        swap = _num(c[9])
+        prof = _num(c[10])
+        bal_after = _num(c[11], running_bal)
+        comment = c[12] if len(c) > 12 else ""
+        try:
+            ts = int(_dt.strptime(t_str[:19], "%Y.%m.%d %H:%M:%S").replace(tzinfo=_tz.utc).timestamp() * 10**9)
+        except Exception:
+            continue
+        if direction == "in":
+            open_legs.append({
+                "t": ts, "d": 1 if typ == "buy" else -1, "vol": vol,
+                "ep": px, "comm_in": comm, "sym": symbol or dsym, "bal_before": running_bal,
+            })
+        elif direction == "out" and open_legs:
+            leg = open_legs.pop(0)
+            net_usd = prof + swap + comm + leg["comm_in"]
+            gross_usd = prof
+            base_bal = leg["bal_before"] if leg["bal_before"] > 0 else init_dep
+            risk_usd = max(1e-6, base_bal * rf)
+            r_net = net_usd / risk_usd
+            r_gross = gross_usd / risk_usd
+            c_r = (r_gross - r_net)
+            sl_est = leg["ep"] * rf
+            com_low = comment.lower()
+            out_lbl = "sl" if "sl" in com_low else ("tp" if "tp" in com_low else "signal_exit")
+            trades.append({
+                "i": len(trades), "e": len(trades), "xb": len(trades) + 1,
+                "t": leg["t"], "x": ts, "d": leg["d"],
+                "r": round(r_net, 4), "rg": round(r_gross, 4), "c": round(max(0.0, c_r), 4),
+                "o": out_lbl, "cf": 100.0, "g": 2, "rg_": -1, "bars": 1,
+                "ep": leg["ep"], "xp": px, "sl": round(leg["ep"] - leg["d"] * sl_est, 5),
+                "sl_dist": round(sl_est, 5), "mae_r": round(min(0.0, r_net), 4), "mfe_r": round(max(0.0, r_net), 4),
+                "size": vol, "size_mult": 1.0, "sym": leg["sym"],
+                "profit_usd": round(net_usd, 2), "balance_after": round(bal_after, 2),
+                "mt5_comment": comment,
+            })
+        running_bal = bal_after
+
+    end_bal = trades[-1]["balance_after"] if trades else init_dep
+    ret_pct = round((end_bal / init_dep - 1.0) * 100.0, 2)
+    return {
+        "ok": True,
+        "report_path": str(p),
+        "trades": trades,
+        "summary": {
+            "initial_deposit": init_dep,
+            "ending_balance": end_bal,
+            "net_profit_usd": round(end_bal - init_dep, 2),
+            "return_pct": ret_pct,
+            "mt5_profit_factor": _num(summary_kv.get("profit factor"), 0.0),
+            "mt5_sharpe": _num(summary_kv.get("sharpe ratio"), 0.0),
+            "mt5_summary": summary_kv,
+        },
+    }
+
+
+def compile_and_deploy_ea(mq5_source_or_path: str, ea_name: str, terminal_path: str = None) -> dict:
+    """Compile a user-uploaded .mq5 file via metaeditor64.exe and deploy .ex5 to terminal MQL5\\Experts."""
+    import shutil
+    tpath = terminal_path if (terminal_path and _safe_is_file(pathlib.Path(terminal_path))) else find_mt5_terminal()
+    if not tpath:
+        return {"ok": False, "error": "MT5 terminal not found"}
+    data_dir = _terminal_data_dir(tpath)
+    if not data_dir:
+        return {"ok": False, "error": f"Could not locate MT5 data dir for {tpath}"}
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", ea_name.replace(".mq5", "").replace(".ex5", "")) or "CustomEA"
+    exp_dir = data_dir / "MQL5" / "Experts"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    mq5_dest = exp_dir / f"{safe_name}.mq5"
+    ex5_dest = exp_dir / f"{safe_name}.ex5"
+    src_p = pathlib.Path(mq5_source_or_path)
+    if len(mq5_source_or_path) < 512 and _safe_is_file(src_p):
+        shutil.copy2(src_p, mq5_dest)
+    else:
+        mq5_dest.write_text(str(mq5_source_or_path), encoding="utf-8")
+
+    editors = [
+        pathlib.Path(tpath).parent / "metaeditor64.exe",
+        pathlib.Path(r"C:\Program Files\MetaTrader 5\metaeditor64.exe"),
+        pathlib.Path(r"C:\Program Files\XM Global MT5\metaeditor64.exe"),
+    ]
+    editor = next((e for e in editors if _safe_is_file(e)), None)
+    if not editor:
+        return {"ok": False, "error": "metaeditor64.exe not found"}
+    try:
+        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)} if os.name == "nt" else {}
+        subprocess.run([str(editor), f"/compile:{mq5_dest}", "/log"], timeout=45, check=False, **kw)
+    except Exception as e:
+        return {"ok": False, "error": f"MetaEditor compile failed: {e}"}
+    if not _safe_is_file(ex5_dest):
+        log_file = mq5_dest.with_suffix(".log")
+        detail = ""
+        if _safe_is_file(log_file):
+            try:
+                detail = log_file.read_text(encoding="utf-16", errors="ignore")[-400:]
+            except Exception:
+                detail = ""
+        return {"ok": False, "error": f"Compilation produced no .ex5. {detail}".strip()}
+    return {"ok": True, "ea_name": safe_name, "ex5_path": str(ex5_dest)}
+
+
+def write_tester_set_file(params: dict, set_name: str, terminal_path: str = None, raw_set_text: str = None) -> dict:
+    """Write a MetaTrader 5 Tester .set file into MQL5\\Profiles\\Tester for ExpertParameters."""
+    tpath = terminal_path if (terminal_path and _safe_is_file(pathlib.Path(terminal_path))) else find_mt5_terminal()
+    if not tpath:
+        return {"ok": False, "error": "MT5 terminal not found"}
+    data_dir = _terminal_data_dir(tpath)
+    if not data_dir:
+        return {"ok": False, "error": f"Could not locate MT5 data dir for {tpath}"}
+    safe_set = re.sub(r"[^A-Za-z0-9_.-]", "_", set_name.replace(".set", "")) or "crave_params"
+    tester_dir = data_dir / "MQL5" / "Profiles" / "Tester"
+    tester_dir.mkdir(parents=True, exist_ok=True)
+    set_path = tester_dir / f"{safe_set}.set"
+    if raw_set_text:
+        set_path.write_text(str(raw_set_text), encoding="utf-16")
+    else:
+        lines = []
+        for k, v in (params or {}).items():
+            if k in ("server_utc_offset_h", "server_dst_mode"):
+                continue
+            val = ("true" if v else "false") if isinstance(v, bool) else str(v)
+            lines.append(f"{k}={val}")
+        set_path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-16")
+    return {"ok": True, "set_filename": f"{safe_set}.set", "path": str(set_path)}
+
+
+def run_mt5_native_backtest(
+    symbol: str,
+    strategy_ea: str,
+    from_date: str,
+    to_date: str,
+    *,
+    deposit: float = 10000.0,
+    leverage: int = 100,
+    timeframe: str = "M15",
+    data_mode: str = "ticks",
+    expert_parameters: str = None,
+    terminal_path: str = None,
+    relaunch: bool = True,
+    job_id: str = None,
+    risk_frac: float = 0.01,
+    timeout_s: float = 240.0,
+    cancel=None,
+) -> dict:
+    """Execute MT5 Strategy Tester headlessly (ShutdownTerminal=1, Visual=0) and parse its HTML deal report."""
+    res = trigger_mt5_backtest(
+        symbol, strategy_ea, from_date, to_date,
+        deposit=deposit, leverage=leverage, timeframe=timeframe, data_mode=data_mode,
+        terminal_path=terminal_path, relaunch=relaunch, job_id=job_id,
+        expert_parameters=expert_parameters, visual=False, shutdown_terminal=True,
+    )
+    if not res.get("ok"):
+        return res
+    rpath = pathlib.Path(res["report_path"])
+    pid = int(res.get("pid") or 0)
+    t0 = time.time()
+    # Wait for report creation/update and MT5 process shutdown
+    while (time.time() - t0) < timeout_s:
+        if cancel:
+            cancel()
+        still_alive = False
+        try:
+            import psutil
+            still_alive = psutil.pid_exists(pid)
+        except Exception:
+            still_alive = False
+        if not still_alive and _safe_is_file(rpath) and rpath.stat().st_mtime >= t0 - 2.0:
+            break
+        time.sleep(0.5)
+    if not _safe_is_file(rpath):
+        return {"ok": False, "error": f"MT5 Strategy Tester finished without generating report at {rpath}", **res}
+    parsed = parse_mt5_html_report(rpath, risk_frac=risk_frac, deposit=deposit, symbol=symbol)
+    if not parsed.get("ok"):
+        return parsed
+    return {**res, **parsed}
+
+
 def trigger_mt5_backtest(
     symbol: str,
     strategy_ea: str,
@@ -357,6 +590,9 @@ def trigger_mt5_backtest(
     terminal_path: str = None,
     relaunch: bool = False,
     job_id: str = None,
+    expert_parameters: str = None,
+    visual: bool = True,
+    shutdown_terminal: bool = False,
 ) -> dict:
     """
     Write a tester.ini and launch MT5 terminal in Strategy Tester mode.
@@ -422,12 +658,14 @@ def trigger_mt5_backtest(
         "UseDate=1",
         "Optimization=0",
         "ForwardMode=0",
-        "Visual=1",
+        f"Visual={1 if visual else 0}",
         "ReplaceReport=1",
-        "ShutdownTerminal=0",
+        f"ShutdownTerminal={1 if shutdown_terminal else 0}",
         f"Report={rel_report_name}",
         "",
     ]
+    if expert_parameters:
+        lines.insert(2, f"ExpertParameters={expert_parameters}")
     if login:
         lines.insert(1, f"Login={int(login)}")
     if server:

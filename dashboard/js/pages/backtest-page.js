@@ -16,6 +16,9 @@
     root: null, caps: null, mt5: null, accounts: [], jobs: [], job: null, report: null, reportId: null,
     view: 'hub', // 'hub' | 'detail'
     tab: 'overview',
+    eqUnit: 'usd', // 'usd' | 'r'
+    charts: {},
+    pendingChartJob: null,
     launcherOpen: true,
     multiMode: false,
     filterStatus: 'all',
@@ -32,7 +35,11 @@
   async function api(path, opt = {}) {
     const h = { 'Content-Type': 'application/json' };
     if (global.CRAVE_API_TOKEN) h['X-CRAVE-Token'] = global.CRAVE_API_TOKEN;
-    const r = await fetch(base() + path, { ...opt, headers: h });
+    const fetcher = global.apiFetchWithCsrf || fetch;
+    const method = (opt.method || 'GET').toUpperCase();
+    const fetchOpt = { ...opt, headers: h };
+    if (method === 'GET' && !('cache' in fetchOpt)) fetchOpt.cache = 'no-store';
+    const r = await fetcher(base() + path, fetchOpt);
     let j = null; try { j = await r.json(); } catch (e) { }
     if (!r.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
     return j;
@@ -199,6 +206,15 @@
                       <option value="conservative">Conservative Stress</option>
                       <option value="zero">Zero (Raw Spread Only)</option>
                     </select></div>
+                    <div class="bt-field"><label for="bt-sizing">Account Sizing</label><select id="bt-sizing">
+                      <option value="additive_r" selected>Fixed 1% Risk (Fair R Parity)</option>
+                      <option value="compounding">Compounding Equity (MT5 Risk %)</option>
+                    </select></div>
+                    <div class="bt-field"><label for="bt-risk-pct">Risk Per Trade (%)</label><input id="bt-risk-pct" type="number" value="1.0" min="0.1" max="25" step="0.25"></div>
+                    <div class="bt-field"><label for="bt-engine-mode">Execution Engine</label><select id="bt-engine-mode">
+                      <option value="crave" selected>CRAVE Simulator (WFO + Sensitivity + DSR)</option>
+                      <option value="mt5_native">MT5 Native Tester (Exact .ex5 + .set)</option>
+                    </select></div>
                     <div class="bt-field"><label for="bt-symbols-basket">Portfolio Basket (optional)</label><input id="bt-symbols-basket" type="text" placeholder="e.g. EURUSD=X,XAUUSD=X"></div>
                     <div class="bt-field"><label for="bt-commission">Commission Override ($/lot)</label><input id="bt-commission" type="number" value="" placeholder="Auto from profile" min="0" max="100" step="0.5"></div>
                     <div class="bt-field"><label for="bt-slippage">Slippage Override (% spread)</label><input id="bt-slippage" type="number" value="" placeholder="Auto from profile" min="0" max="200" step="5"></div>
@@ -218,6 +234,7 @@
                     <input id="bt-is-pct" class="bt-range" type="range" min="10" max="90" value="70" step="5">
                   </div>
                   <div style="display:flex;flex-direction:column;gap:4px;margin-top:4px">
+                    <label class="bt-check-inline"><input id="bt-holdout-isolate" type="checkbox" checked> Strict Holdout Lock (uncheck to preview full IS+OOS chart in one pass)</label>
                     <label class="bt-check-inline"><input id="bt-wfo-plateau" type="checkbox"> Plateau-Weighted WFO (anti-spike neighbor smoothing)</label>
                     <label class="bt-check-inline"><input id="bt-price-path" type="checkbox" checked> Price-Path Null Benchmark (block-resampled worlds)</label>
                   </div>
@@ -300,6 +317,25 @@
       if (mt5Chk.checked && !st.mt5) api('/api/backtests/mt5_status').then(applyMt5Status).catch(() => {});
     };
     st.root.querySelector('#bt-mt5-terminal').onchange = e => fillMt5Eas(e.target.value);
+    function syncPresetDefaults(updateTf = true) {
+      const s = (st.caps && st.caps.strategies || []).find(x => x.ref === st.root.querySelector('#bt-strat').value);
+      const sym = (st.root.querySelector('#bt-sym')?.value || s?.symbol || '').trim();
+      const tfSel = st.root.querySelector('#bt-tf');
+      const presetTf = (s && s.symbol_timeframes && sym && s.symbol_timeframes[sym]) || (s && s.timeframe) || '';
+      if (updateTf && tfSel && presetTf && Array.from(tfSel.options).some(o => o.value === presetTf)) {
+        tfSel.value = presetTf;
+      }
+      const sizingEl = st.root.querySelector('#bt-sizing');
+      const riskEl = st.root.querySelector('#bt-risk-pct');
+      const presetRisk = (s && s.symbol_risk_pct && sym && s.symbol_risk_pct[sym] != null) ? Number(s.symbol_risk_pct[sym]) : null;
+      if (riskEl) {
+        if (sizingEl && sizingEl.value === 'compounding' && presetRisk != null && presetRisk > 0) {
+          riskEl.value = String(presetRisk);
+        } else if (sizingEl && sizingEl.value === 'additive_r' && (riskEl.value === '' || Number(riskEl.value) === presetRisk)) {
+          riskEl.value = '1.0';
+        }
+      }
+    }
     st.root.querySelector('#bt-strat').onchange = e => {
       const s = (st.caps && st.caps.strategies || []).find(x => x.ref === e.target.value);
       if (s && s.symbol) {
@@ -307,12 +343,7 @@
         const allSyms = (st.caps && st.caps.all_symbols) || [];
         symSel.value = allSyms.includes(s.symbol) ? s.symbol : '';
       }
-      if (s && s.timeframe) {
-        const tfSel = st.root.querySelector('#bt-tf');
-        if (tfSel && Array.from(tfSel.options).some(o => o.value === s.timeframe)) {
-          tfSel.value = s.timeframe;
-        }
-      }
+      syncPresetDefaults(true);
       hint();
     };
     function setMultiMode(on) {
@@ -352,12 +383,17 @@
       };
     }
     st.root.querySelector('#bt-tf').onchange = () => hint();
-    st.root.querySelector('#bt-sym').onchange = () => hint();
+    st.root.querySelector('#bt-sym').onchange = () => { syncPresetDefaults(!st.multiMode); hint(); };
+    if (st.root.querySelector('#bt-sizing')) st.root.querySelector('#bt-sizing').onchange = () => { syncPresetDefaults(false); hint(); };
+    if (st.root.querySelector('#bt-engine-mode')) st.root.querySelector('#bt-engine-mode').onchange = () => hint();
     st.root.querySelector('#bt-from').onchange = () => hint();
     st.root.querySelector('#bt-to').onchange = () => hint();
     st.root.querySelector('#bt-filter-status').onchange = e => { st.filterStatus = e.target.value; renderHistoryOnly(); };
     st.root.querySelector('#bt-sort').onchange = e => { st.sortBy = e.target.value; renderHistoryOnly(); };
     st.root.querySelector('#bt-search').oninput = e => { st.search = e.target.value; renderHistoryOnly(); };
+    if (global.CraveSelect && typeof global.CraveSelect.enhanceAll === 'function') {
+      global.CraveSelect.enhanceAll(st.root);
+    }
   }
 
   function hint() {
@@ -367,12 +403,22 @@
       el.innerHTML = '<span class="bt-note">No active backtestable strategies yet. Upload a Python Strategy in <b>Strategies → Add Strategy</b>.</span>';
       return;
     }
-    const c = (st.caps.cache || []).find(x => s && x.symbol === (st.root.querySelector('#bt-sym').value || s.symbol));
+    const sym = (st.root.querySelector('#bt-sym').value || (s && s.symbol) || '').trim();
+    const c = (st.caps.cache || []).find(x => s && x.symbol === sym);
+    const expectedTf = (s && s.symbol_timeframes && sym && s.symbol_timeframes[sym]) || (s && s.timeframe) || '';
     const tfVal = st.root.querySelector('#bt-tf') ? st.root.querySelector('#bt-tf').value : '';
-    const tfWarn = (s && s.timeframe && tfVal && tfVal !== 'auto' && tfVal !== s.timeframe)
-      ? `<span class="bt-bad">⚠ Strategy declares <b>${esc(s.timeframe)}</b> (currently running ${esc(tfVal)}).</span> `
+    const tfWarn = (expectedTf && tfVal && tfVal !== 'auto' && tfVal !== expectedTf)
+      ? `<span class="bt-bad">⚠ Preset/strategy declares <b>${esc(expectedTf)}</b> for ${esc(sym || 'asset')} (currently selected ${esc(tfVal)}).</span> `
       : '';
-    el.innerHTML = tfWarn + (s && !s.backtestable ? `<span class="bt-bad">Not backtestable: ${esc(s.reason)}</span>` : '') +
+    const presetRisk = (s && s.symbol_risk_pct && sym && s.symbol_risk_pct[sym] != null) ? Number(s.symbol_risk_pct[sym]) : null;
+    const presetBadge = (s && s.symbol_timeframes && sym && s.symbol_timeframes[sym])
+      ? `<span class="bt-note">Preset: <b>${esc(s.symbol_timeframes[sym])}</b>${presetRisk != null ? ` · .set risk <b>${presetRisk}%</b>` : ''}.</span> `
+      : '';
+    const engMode = st.root.querySelector('#bt-engine-mode')?.value || 'crave';
+    const engNote = (engMode === 'mt5_native' && s && !s.has_mql5 && !st.root.querySelector('#bt-mt5-ea')?.value)
+      ? `<span class="bt-bad">⚠ MT5 Native requires an .mq5 source or choosing an .ex5 EA below.</span> `
+      : '';
+    el.innerHTML = engNote + tfWarn + presetBadge + (s && !s.backtestable ? `<span class="bt-bad">Not backtestable: ${esc(s.reason)}</span>` : '') +
       (c ? ` Cache: ${esc(c.days)} days (${esc(c.first)} → ${esc(c.last)}), volume = ${esc(c.volume_kind)}.` : ' Data will download from MT5 if not cached.');
   }
 
@@ -405,8 +451,9 @@
       const defSym = first.symbol || '';
       symSel.value = allSyms.includes(defSym) ? defSym : '';
       const tfSel = st.root.querySelector('#bt-tf');
-      if (tfSel && first.timeframe && Array.from(tfSel.options).some(o => o.value === first.timeframe)) {
-        tfSel.value = first.timeframe;
+      const initTf = (first.symbol_timeframes && symSel.value && first.symbol_timeframes[symSel.value]) || first.timeframe;
+      if (tfSel && initTf && Array.from(tfSel.options).some(o => o.value === initTf)) {
+        tfSel.value = initTf;
       }
     }
     const mList = st.root.querySelector('#bt-multi-list');
@@ -430,6 +477,453 @@
   }
 
   /* ---------- Charts & Tables ---------- */
+  /* ---------- Interactive Chart.js Builders & Helpers ---------- */
+  function destroyCharts() {
+    Object.values(st.charts || {}).forEach(c => {
+      try { if (c && typeof c.destroy === 'function') c.destroy(); } catch (_) { }
+    });
+    st.charts = {};
+  }
+
+  function themePalette() {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    return {
+      isLight,
+      text: isLight ? '#475569' : '#94a3b8',
+      textStrong: isLight ? '#0f172a' : '#f1f5f9',
+      grid: isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.12)',
+      zeroLine: isLight ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.35)',
+      tooltipBg: isLight ? 'rgba(15, 23, 42, 0.96)' : 'rgba(7, 11, 20, 0.96)',
+      tooltipBorder: isLight ? 'rgba(37, 99, 235, 0.45)' : 'rgba(96, 165, 250, 0.45)',
+      netPos: isLight ? '#059669' : '#10b981',
+      netNeg: isLight ? '#dc2626' : '#f87171',
+      nocost: isLight ? '#d97706' : '#f59e0b',
+      amber: isLight ? '#d97706' : '#f59e0b',
+      cobalt: isLight ? '#2563eb' : '#3b82f6',
+      oosTint: isLight ? 'rgba(217, 119, 6, 0.07)' : 'rgba(245, 158, 11, 0.075)',
+      oosBorder: isLight ? '#d97706' : '#fbbf24',
+      fanOuter: isLight ? 'rgba(37, 99, 235, 0.13)' : 'rgba(59, 130, 246, 0.16)',
+      fanInner: isLight ? 'rgba(37, 99, 235, 0.27)' : 'rgba(59, 130, 246, 0.34)',
+      spaghetti: isLight ? 'rgba(100, 116, 139, 0.16)' : 'rgba(148, 163, 184, 0.16)',
+    };
+  }
+
+  function resolveEquityTimeline(j, rep) {
+    const ph = (j && j.phases) || {};
+    const det = (ph.backtest && ph.backtest.detail) || {};
+    const live = (j && j.live) || {};
+    const m = (ph.backtest && ph.backtest.metrics) || {};
+    if (rep && rep.equity_timeline && Array.isArray(rep.equity_timeline.points) && rep.equity_timeline.points.length >= 2) {
+      return rep.equity_timeline;
+    }
+    if (det.equity_timeline && Array.isArray(det.equity_timeline.points) && det.equity_timeline.points.length >= 2) {
+      return det.equity_timeline;
+    }
+    const rawCurve = (rep && rep.equity_curve && rep.equity_curve.length >= 2) ? rep.equity_curve : (live.equity || m.equity);
+    if (!Array.isArray(rawCurve) || rawCurve.length < 2) return null;
+    const dep = Number((rep && rep.capital_and_leverage_suitability && rep.capital_and_leverage_suitability.tested_deposit_usd) || det.deposit || m.deposit || 10000);
+    const risk = Number((((rep && rep.capital_and_leverage_suitability) || {}).risk_per_trade_pct) || 1.0) / 100.0;
+    let cumGrossR = 0;
+    let eqGrossUsd = dep;
+    const pts = [{ idx: 0, t: '', t_short: 'Start', phase: 'IS', net_r: 0, nocost_r: 0, net_usd: dep, nocost_usd: dep }];
+    rawCurve.forEach((p, idx) => {
+      const nr = Array.isArray(p) ? Number(p[1] || 0) : Number(p.cum_r || 0);
+      const trNetR = Array.isArray(p) ? 0 : Number(p.net_r || 0);
+      const trGrossR = Array.isArray(p) ? trNetR : Number(p.gross_r != null ? p.gross_r : trNetR);
+      cumGrossR += trGrossR;
+      const nUsd = (!Array.isArray(p) && p.equity_usd != null) ? Number(p.equity_usd) : (dep + nr * risk * dep);
+      if (!Array.isArray(p) && p.pnl_usd != null && Math.abs(trNetR) > 1e-6) {
+        eqGrossUsd += Number(p.pnl_usd) * (trGrossR / trNetR);
+      } else {
+        eqGrossUsd = dep + cumGrossR * risk * dep;
+      }
+      pts.push({
+        idx: idx + 1,
+        t: (!Array.isArray(p) && p.exit_time) ? p.exit_time : ('#' + (idx + 1)),
+        t_short: (!Array.isArray(p) && p.exit_time) ? String(p.exit_time).slice(0, 10) : ('#' + (idx + 1)),
+        phase: 'IS',
+        net_r: Math.round(nr * 1000) / 1000,
+        nocost_r: Math.round((Array.isArray(p) ? nr : cumGrossR) * 1000) / 1000,
+        net_usd: Math.round(nUsd * 100) / 100,
+        nocost_usd: Math.round((Array.isArray(p) ? nUsd : eqGrossUsd) * 100) / 100,
+      });
+    });
+    const last = pts[pts.length - 1];
+    return {
+      points: pts, has_dual: !Array.isArray(rawCurve[0]), has_oos: false,
+      oos_source: 'none', split_idx: null, deposit: dep,
+      final_net_usd: last.net_usd, final_nocost_usd: last.nocost_usd, cost_drag_usd: Math.round((last.nocost_usd - last.net_usd) * 100) / 100,
+      final_net_r: last.net_r, final_nocost_r: last.nocost_r, cost_drag_r: Math.round((last.nocost_r - last.net_r) * 1000) / 1000,
+    };
+  }
+
+  function buildEquityCardHTML(j, rep) {
+    const tl = resolveEquityTimeline(j, rep);
+    if (!tl || !tl.points || tl.points.length < 2) {
+      return `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Equity Curve</span></div><div class="bt-note">Equity curve appears when at least 2 trades execute.</div></div>`;
+    }
+    const unit = st.eqUnit || 'usd';
+    const isUsd = unit === 'usd';
+    const netEnd = isUsd ? `$${Number(tl.final_net_usd || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : `${Number(tl.final_net_r || 0) >= 0 ? '+' : ''}${num(tl.final_net_r, 2)}R`;
+    const ncEnd = isUsd ? `$${Number(tl.final_nocost_usd || 0).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : `${Number(tl.final_nocost_r || 0) >= 0 ? '+' : ''}${num(tl.final_nocost_r, 2)}R`;
+    const dragVal = isUsd ? Number(tl.cost_drag_usd || 0) : Number(tl.cost_drag_r || 0);
+    const dragFmt = isUsd ? `-$${Math.abs(dragVal).toLocaleString(undefined, { maximumFractionDigits: 0 })}` : `-${num(Math.abs(dragVal), 2)}R`;
+    const oosBadge = tl.has_oos
+      ? `<span class="bt-pill pass">${tl.oos_source === 'holdout' ? 'IS + Holdout OOS' : 'Full IS + OOS'} (${esc(tl.is_trades || '')} / ${esc(tl.oos_trades || '')})</span>`
+      : `<span class="bt-pill inconclusive">${tl.oos_source === 'holdout_untouched' ? 'In-Sample Only · Holdout Locked' : 'In-Sample Curve'}</span>`;
+    return `<div class="bt-card bt-eq-card" style="margin-top:14px">
+      <div class="bt-card-head" style="flex-wrap:wrap;gap:10px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <span class="bt-card-title">Dual Equity Curve · With Costs vs Without Costs</span>
+          ${oosBadge}
+        </div>
+        <div class="bt-eq-controls">
+          <div class="bt-unit-pills" role="group" aria-label="Equity Curve Unit">
+            <button type="button" class="bt-unit-pill ${isUsd ? 'active' : ''}" data-eq-unit="usd">$ Capital</button>
+            <button type="button" class="bt-unit-pill ${!isUsd ? 'active' : ''}" data-eq-unit="r">R-Multiples</button>
+          </div>
+        </div>
+      </div>
+      <div class="bt-chart-kpis">
+        <div class="bt-chart-kpi"><i class="dot net"></i><span>With Costs:</span> <b>${esc(netEnd)}</b></div>
+        <div class="bt-chart-kpi"><i class="dot nocost"></i><span>Without Costs:</span> <b>${esc(ncEnd)}</b></div>
+        <div class="bt-chart-kpi"><i class="dot drag"></i><span>Friction Drag:</span> <b class="${dragVal > 0 ? 'neg' : ''}">${esc(dragFmt)}</b></div>
+      </div>
+      <div class="bt-canvas-wrap" style="height:290px">
+        <canvas id="bt-eq-canvas"></canvas>
+      </div>
+    </div>`;
+  }
+
+  function renderEquityChartJS(j, rep) {
+    const canvas = st.root && st.root.querySelector('#bt-eq-canvas');
+    if (!canvas || !global.Chart) return;
+    const tl = resolveEquityTimeline(j, rep);
+    if (!tl || !tl.points || tl.points.length < 2) return;
+    const pal = themePalette();
+    const isUsd = (st.eqUnit || 'usd') === 'usd';
+    const pts = tl.points;
+    const labels = pts.map((p, i) => i === 0 ? 'Start' : (p.t_short || ('#' + p.idx)));
+    const netArr = pts.map(p => isUsd ? Number(p.net_usd) : Number(p.net_r));
+    const ncArr = pts.map(p => isUsd ? Number(p.nocost_usd) : Number(p.nocost_r));
+    const baseline = isUsd ? Number(tl.deposit || netArr[0] || 10000) : 0;
+    const netColor = netArr[netArr.length - 1] >= baseline ? pal.netPos : pal.netNeg;
+    const splitIdx = (tl.has_oos && tl.split_idx != null && tl.split_idx > 0 && tl.split_idx < pts.length) ? tl.split_idx : null;
+
+    const ctx2d = canvas.getContext('2d');
+    const grad = ctx2d.createLinearGradient(0, 0, 0, 270);
+    grad.addColorStop(0, netArr[netArr.length - 1] >= baseline ? (pal.isLight ? 'rgba(5,150,105,0.22)' : 'rgba(16,185,129,0.25)') : (pal.isLight ? 'rgba(220,38,38,0.18)' : 'rgba(248,113,113,0.20)'));
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+
+    const isOosPlugin = {
+      id: 'isOosDivider',
+      beforeDraw(chart) {
+        if (splitIdx == null) return;
+        const { ctx, chartArea, scales: { x } } = chart;
+        if (!chartArea || !x) return;
+        const px = x.getPixelForValue(splitIdx);
+        if (!isFinite(px)) return;
+        ctx.save();
+        ctx.fillStyle = pal.oosTint;
+        ctx.fillRect(px, chartArea.top, Math.max(0, chartArea.right - px), chartArea.bottom - chartArea.top);
+        ctx.strokeStyle = pal.oosBorder;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(px, chartArea.top);
+        ctx.lineTo(px, chartArea.bottom);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const lbl = tl.oos_source === 'holdout' ? 'Holdout OOS →' : 'OOS →';
+        ctx.font = '700 10.5px Inter, system-ui, sans-serif';
+        ctx.fillStyle = pal.oosBorder;
+        ctx.fillText(lbl, Math.min(chartArea.right - 84, px + 6), chartArea.top + 14);
+        if (px - chartArea.left > 75) {
+          ctx.fillStyle = pal.text;
+          ctx.fillText('← In-Sample', Math.max(chartArea.left + 6, px - 74), chartArea.top + 14);
+        }
+        ctx.restore();
+      },
+      afterDatasetsDraw(chart) {
+        const active = chart.tooltip && chart.tooltip._active;
+        if (!active || !active.length) return;
+        const { ctx, chartArea } = chart;
+        const xPos = active[0].element.x;
+        ctx.save();
+        ctx.strokeStyle = pal.isLight ? 'rgba(15,23,42,0.22)' : 'rgba(226,232,240,0.25)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xPos, chartArea.top);
+        ctx.lineTo(xPos, chartArea.bottom);
+        ctx.stroke();
+        ctx.restore();
+      }
+    };
+
+    st.charts.equity = new global.Chart(ctx2d, {
+      type: 'line',
+      data: {
+        labels,
+        datasets: [
+          {
+            label: 'With Costs (Net)',
+            data: netArr,
+            borderColor: netColor,
+            backgroundColor: grad,
+            borderWidth: 2.4,
+            fill: true,
+            pointRadius: 0,
+            pointHoverRadius: 4,
+            pointHoverBackgroundColor: netColor,
+            tension: 0.14,
+          },
+          {
+            label: 'Without Costs (Gross 0-Friction)',
+            data: ncArr,
+            borderColor: pal.nocost,
+            borderWidth: 1.9,
+            borderDash: [6, 4],
+            fill: false,
+            pointRadius: 0,
+            pointHoverRadius: 4,
+            pointHoverBackgroundColor: pal.nocost,
+            tension: 0.14,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            backgroundColor: pal.tooltipBg,
+            borderColor: pal.tooltipBorder,
+            borderWidth: 1,
+            padding: 10,
+            titleFont: { size: 11.5, weight: '700' },
+            bodyFont: { family: "'JetBrains Mono', monospace", size: 11.5 },
+            callbacks: {
+              title(items) {
+                const i = items[0] ? items[0].dataIndex : 0;
+                const p = pts[i] || {};
+                const phTag = p.phase ? ` [${p.phase}]` : '';
+                return `#${p.idx || 0} · ${p.t || p.t_short || ''}${phTag}`;
+              },
+              label(item) {
+                const i = item.dataIndex;
+                const p = pts[i] || {};
+                if (item.datasetIndex === 0) {
+                  return isUsd
+                    ? ` With Costs: $${Number(p.net_usd).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${p.net_r >= 0 ? '+' : ''}${Number(p.net_r).toFixed(2)}R)`
+                    : ` With Costs: ${p.net_r >= 0 ? '+' : ''}${Number(p.net_r).toFixed(2)}R ($${Number(p.net_usd).toLocaleString()})`;
+                }
+                return isUsd
+                  ? ` Without Costs: $${Number(p.nocost_usd).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${p.nocost_r >= 0 ? '+' : ''}${Number(p.nocost_r).toFixed(2)}R)`
+                  : ` Without Costs: ${p.nocost_r >= 0 ? '+' : ''}${Number(p.nocost_r).toFixed(2)}R ($${Number(p.nocost_usd).toLocaleString()})`;
+              },
+              afterBody(items) {
+                const i = items[0] ? items[0].dataIndex : 0;
+                const p = pts[i] || {};
+                const dUsd = Number(p.nocost_usd || 0) - Number(p.net_usd || 0);
+                const dR = Number(p.nocost_r || 0) - Number(p.net_r || 0);
+                return [` Cost Drag: -$${Math.abs(dUsd).toFixed(2)} (${dR >= 0 ? '-' : '+'}${Math.abs(dR).toFixed(2)}R)`];
+              }
+            }
+          }
+        },
+        scales: {
+          x: {
+            ticks: { color: pal.text, maxTicksLimit: 9, font: { size: 10.5 } },
+            grid: { display: false },
+          },
+          y: {
+            ticks: {
+              color: pal.text,
+              font: { family: "'JetBrains Mono', monospace", size: 10.5 },
+              callback: v => isUsd ? ('$' + Number(v).toLocaleString()) : ((v > 0 ? '+' : '') + Number(v).toFixed(1) + 'R'),
+            },
+            grid: { color: pal.grid },
+          }
+        }
+      },
+      plugins: [isOosPlugin],
+    });
+  }
+
+  function renderMcChartsJS(fan, showSpaghetti, customMode, ddHist, ruinLimitPct) {
+    const pal = themePalette();
+    const fanCanvas = st.root && st.root.querySelector('#bt-mc-fan-canvas');
+    const f = fan && (fan[customMode] || fan.block || fan.iid);
+    if (fanCanvas && global.Chart && f && f.p50 && f.p50.length >= 2) {
+      const labels = (fan.trade_idx && fan.trade_idx.length === f.p50.length)
+        ? fan.trade_idx.map(t => 'T' + t)
+        : f.p50.map((_, i) => 'T' + (i + 1));
+      const datasets = [
+        { label: 'p5 (Worst 5%)', data: f.p5, borderColor: 'rgba(59,130,246,0.28)', borderWidth: 1, pointRadius: 0, fill: false, tension: 0.18 },
+        { label: 'p95 (Best 5%)', data: f.p95, borderColor: 'rgba(59,130,246,0.28)', borderWidth: 1, backgroundColor: pal.fanOuter, pointRadius: 0, fill: '-1', tension: 0.18 },
+        { label: 'p25', data: f.p25, borderColor: 'rgba(59,130,246,0.45)', borderWidth: 1, pointRadius: 0, fill: false, tension: 0.18 },
+        { label: 'p75', data: f.p75, borderColor: 'rgba(59,130,246,0.45)', borderWidth: 1, backgroundColor: pal.fanInner, pointRadius: 0, fill: '-1', tension: 0.18 },
+        { label: 'Median (p50)', data: f.p50, borderColor: pal.amber, borderWidth: 2.6, pointRadius: 0, pointHoverRadius: 4, fill: false, tension: 0.18 },
+      ];
+      if (showSpaghetti && Array.isArray(fan.sample_paths)) {
+        fan.sample_paths.slice(0, 60).forEach(sp => {
+          datasets.push({
+            label: '_sp',
+            data: sp,
+            borderColor: pal.spaghetti,
+            borderWidth: 0.85,
+            pointRadius: 0,
+            fill: false,
+            tension: 0.15,
+          });
+        });
+      }
+      st.charts.mcFan = new global.Chart(fanCanvas.getContext('2d'), {
+        type: 'line',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            legend: {
+              display: true,
+              labels: { color: pal.text, boxWidth: 12, font: { size: 11 }, filter: item => item.text !== '_sp' },
+            },
+            tooltip: {
+              backgroundColor: pal.tooltipBg,
+              borderColor: pal.tooltipBorder,
+              borderWidth: 1,
+              filter: item => item.dataset.label !== '_sp',
+              callbacks: {
+                label: item => ` ${item.dataset.label}: ${Number(item.raw) >= 0 ? '+' : ''}${Number(item.raw).toFixed(2)}R`,
+              }
+            }
+          },
+          scales: {
+            x: { ticks: { color: pal.text, maxTicksLimit: 10, font: { size: 10 } }, grid: { display: false } },
+            y: {
+              ticks: { color: pal.text, font: { family: "'JetBrains Mono', monospace", size: 10.5 }, callback: v => (v > 0 ? '+' : '') + Number(v).toFixed(1) + 'R' },
+              grid: { color: pal.grid },
+            }
+          }
+        }
+      });
+    }
+
+    const histCanvas = st.root && st.root.querySelector('#bt-mc-hist-canvas');
+    if (histCanvas && global.Chart && ddHist && ddHist.edges_pct && ddHist.block_counts && ddHist.block_counts.length) {
+      const cnt = ddHist.block_counts;
+      const icnt = ddHist.iid_counts || [];
+      const edges = ddHist.edges_pct;
+      const labels = cnt.map((_, i) => `${Number(edges[i]).toFixed(1)}–${Number(edges[i + 1] != null ? edges[i + 1] : edges[i]).toFixed(1)}%`);
+      const maxEdge = Number(edges[edges.length - 1] || 1);
+      const minEdge = Number(edges[0] || 0);
+      const ruinLinePlugin = {
+        id: 'ruinLimitLine',
+        afterDraw(chart) {
+          if (ruinLimitPct == null || !isFinite(ruinLimitPct) || ruinLimitPct < minEdge || ruinLimitPct > maxEdge) return;
+          const { ctx, chartArea } = chart;
+          const frac = (ruinLimitPct - minEdge) / Math.max(1e-6, maxEdge - minEdge);
+          const x = chartArea.left + frac * (chartArea.right - chartArea.left);
+          ctx.save();
+          ctx.strokeStyle = pal.netNeg;
+          ctx.lineWidth = 1.8;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.moveTo(x, chartArea.top);
+          ctx.lineTo(x, chartArea.bottom);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.font = '700 10.5px Inter, system-ui, sans-serif';
+          ctx.fillStyle = pal.netNeg;
+          ctx.fillText(`Limit ${num(ruinLimitPct, 1)}%`, Math.min(chartArea.right - 72, x + 5), chartArea.top + 13);
+          ctx.restore();
+        }
+      };
+      const datasets = [];
+      if (icnt.length) {
+        datasets.push({ label: 'IID DD Count', data: icnt, backgroundColor: pal.isLight ? 'rgba(37,99,235,0.55)' : 'rgba(59,130,246,0.6)', borderRadius: 3 });
+      }
+      datasets.push({ label: 'Block-Clustered DD Count', data: cnt, backgroundColor: pal.isLight ? 'rgba(217,119,6,0.72)' : 'rgba(245,158,11,0.78)', borderRadius: 3 });
+      st.charts.mcHist = new global.Chart(histCanvas.getContext('2d'), {
+        type: 'bar',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            legend: { labels: { color: pal.text, boxWidth: 12, font: { size: 11 } } },
+            tooltip: { backgroundColor: pal.tooltipBg, borderColor: pal.tooltipBorder, borderWidth: 1 },
+          },
+          scales: {
+            x: { ticks: { color: pal.text, maxTicksLimit: 8, font: { size: 10 } }, grid: { display: false } },
+            y: { ticks: { color: pal.text, font: { size: 10 } }, grid: { color: pal.grid } },
+          }
+        },
+        plugins: [ruinLinePlugin],
+      });
+    }
+  }
+
+  function renderWfoChartJS(wins) {
+    const canvas = st.root && st.root.querySelector('#bt-wfo-canvas');
+    if (!canvas || !global.Chart || !wins || !wins.length) return;
+    const pal = themePalette();
+    st.charts.wfo = new global.Chart(canvas.getContext('2d'), {
+      type: 'bar',
+      data: {
+        labels: wins.map(w => `Fold ${w.window} (${String(w.oos_start || '').slice(0, 7)})`),
+        datasets: [
+          { label: 'In-Sample Exp (R)', data: wins.map(w => Number(w.is_exp || 0)), backgroundColor: pal.cobalt, borderRadius: 4 },
+          { label: 'Out-of-Sample Exp (R)', data: wins.map(w => Number(w.oos_exp || 0)), backgroundColor: pal.amber, borderRadius: 4 },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { labels: { color: pal.text, boxWidth: 12, font: { size: 11 } } },
+          tooltip: {
+            backgroundColor: pal.tooltipBg, borderColor: pal.tooltipBorder, borderWidth: 1,
+            callbacks: { label: item => ` ${item.dataset.label}: ${Number(item.raw) >= 0 ? '+' : ''}${Number(item.raw).toFixed(3)}R` },
+          }
+        },
+        scales: {
+          x: { ticks: { color: pal.text, font: { size: 10.5 } }, grid: { display: false } },
+          y: { ticks: { color: pal.text, callback: v => (v > 0 ? '+' : '') + Number(v).toFixed(2) + 'R', font: { size: 10.5 } }, grid: { color: pal.grid } },
+        }
+      }
+    });
+  }
+
+  function renderActiveCharts(j, rep) {
+    destroyCharts();
+    if (!j || st.view !== 'detail') return;
+    const ph = j.phases || {};
+    if (st.tab === 'overview') {
+      renderEquityChartJS(j, rep);
+    } else if (st.tab === 'monte_carlo') {
+      const mm = (ph.monte_carlo || {}).metrics || {};
+      const tradesR = (rep && Array.isArray(rep.equity_curve)) ? rep.equity_curve.map(t => Number(t.net_r || 0)) : [];
+      const customSim = (st.mcCustom && st.mcJobId === j.job_id) ? st.mcCustom : null;
+      const diagSim = (!mm.equity_fan && tradesR.length >= 5) ? simulateMcClient(tradesR, st.mcCfg) : null;
+      const activeSim = customSim || diagSim;
+      const fanData = activeSim ? activeSim.equity_fan : mm.equity_fan;
+      const histData = activeSim ? activeSim.dd_hist : mm.dd_hist;
+      const fanModeUsed = activeSim ? activeSim.mode : 'block';
+      renderMcChartsJS(fanData, st.mcCfg.spaghetti, fanModeUsed, histData, st.mcCfg.ruinPct);
+    } else if (st.tab === 'wfo') {
+      const wins = ((ph.wfo || {}).detail || {}).windows || [];
+      renderWfoChartJS(wins);
+    }
+  }
+
   function equitySVG(eq) {
     if (!eq || eq.length < 2) return '<div class="bt-note">Equity curve appears when trades exist.</div>';
     const W = 680, H = 190, PL = 48, PR = 14, PT = 14, PB = 18;
@@ -443,7 +937,7 @@
     const fill = up ? 'rgba(16,185,129,0.12)' : 'rgba(239,68,68,0.12)';
     const fmtR = v => (v > 0 ? '+' : '') + v.toFixed(1) + 'R';
     const yTicks = [...new Set([mx, 0, mn].map(v => +v.toFixed(2)))].map(v =>
-      `<line x1="${PL}" x2="${W - PR}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="${v === 0 ? 'var(--border-strong)' : 'rgba(255,255,255,0.04)'}" ${v === 0 ? 'stroke-dasharray="3 4"' : ''}/>` +
+      `<line x1="${PL}" x2="${W - PR}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="${v === 0 ? 'var(--border-strong)' : 'var(--border-subtle)'}" ${v === 0 ? 'stroke-dasharray="3 4"' : ''}/>` +
       `<text x="${PL - 6}" y="${(Y(v) + 3.5).toFixed(1)}" text-anchor="end" font-size="10" font-family="var(--font-mono)" fill="var(--text-muted)">${fmtR(v)}</text>`
     ).join('');
     return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="190" preserveAspectRatio="none">${yTicks}
@@ -658,7 +1152,7 @@
       const lbl = typeof hm.labels1[i] === 'number' ? (Number.isInteger(hm.labels1[i]) ? hm.labels1[i] : hm.labels1[i].toFixed(3)) : esc(hm.labels1[i]);
       const cells = row.map((v, j) => {
         const isBase = Math.abs((hm.labels1[i] - hm.baseline.p1)) < 1e-9 && Math.abs((hm.labels2[j] - hm.baseline.p2)) < 1e-9;
-        return `<td style="background:${color(v)};width:${cellW}px;text-align:center;font-size:11px;padding:5px 3px;color:#050811;font-weight:600;${isBase ? 'outline:2px solid #fff;' : ''}">${fmt(v)}</td>`;
+        return `<td style="background:${color(v)};width:${cellW}px;text-align:center;font-size:11px;padding:5px 3px;color:#0f172a;font-weight:600;${isBase ? 'outline:2px solid var(--text-primary);' : ''}">${fmt(v)}</td>`;
       }).join('');
       return `<tr><td style="font-size:11px;padding:4px 8px;white-space:nowrap;color:var(--text-secondary)">${lbl}</td>${cells}</tr>`;
     }).join('');
@@ -749,9 +1243,7 @@
       </div>` : '';
 
       return `<div class="bt-tiles">${tiles}</div>
-        <div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Equity Curve</span></div>
-          <div class="bt-chart">${equitySVG((rep && rep.equity_curve && rep.equity_curve.length > 1) ? rep.equity_curve : (live.equity || m.equity))}</div>
-        </div>
+        ${buildEquityCardHTML(j, rep)}
         ${multiCard}${scCard}${councilCard}${sideTbl}${capCard}`;
     }
 
@@ -824,7 +1316,12 @@
           ${cs.breakeven_cost_multiple != null ? `<div class="bt-tile" title="How many times higher spreads/commissions can grow before net expectancy drops to zero"><div class="l">Break-Even Cost Mult</div><div class="v">${num(cs.breakeven_cost_multiple, 2)}x</div></div>` : ''}
         </div>
         ${mcInteractiveCard}
-        ${fanData ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">${customSim ? 'Simulated Equity Fan' : (diagSim ? 'Diagnostic Monte Carlo Preview (Phase 2 Skipped)' : 'Monte Carlo Equity Fan')}</span><span class="bt-note">${!activeSim && cvg.converged != null ? (cvg.converged ? 'Converged' : 'Low Convergence') : ''}</span></div>${mcFanSVG(fanData, st.mcCfg.spaghetti, fanModeUsed)}${mcHistSVG(histData, st.mcCfg.ruinPct)}</div>` : '<div class="bt-banner warn" style="margin-top:12px">Monte Carlo visualization unavailable (fewer than 5 trades recorded).</div>'}
+        ${fanData ? `<div class="bt-card" style="margin-top:14px">
+          <div class="bt-card-head"><span class="bt-card-title">${customSim ? 'Simulated Equity Fan (Interactive)' : (diagSim ? 'Diagnostic Monte Carlo Preview (Phase 2 Skipped)' : 'Monte Carlo Equity Fan (Interactive)')}</span><span class="bt-note">${!activeSim && cvg.converged != null ? (cvg.converged ? 'Converged' : 'Low Convergence') : 'Hover for exact percentiles'}</span></div>
+          <div class="bt-canvas-wrap" style="height:240px"><canvas id="bt-mc-fan-canvas"></canvas></div>
+          <div class="bt-card-head" style="margin-top:14px"><span class="bt-card-title">Max Drawdown Distribution vs Ruin Limit</span><span class="bt-note">Prop / Ruin Threshold: ${num(st.mcCfg.ruinPct, 1)}%</span></div>
+          <div class="bt-canvas-wrap" style="height:190px"><canvas id="bt-mc-hist-canvas"></canvas></div>
+        </div>` : '<div class="bt-banner warn" style="margin-top:12px">Monte Carlo visualization unavailable (fewer than 5 trades recorded).</div>'}
         ${(shuf.dd_p95 != null || skn.dd_p95 != null) ? `<div class="bt-note" style="margin-top:8px">Shuffle order-DD p95: <b>${num(shuf.dd_p95, 1)}%</b> · Skip+Noise (${Math.round((skn.drop_frac || 0) * 100)}% drop + slip) DD p95: <b>${num(skn.dd_p95, 1)}%</b>, Exp p5: <b>${num(skn.exp_p5, 3)}R</b></div>` : ''}
         ${csRows ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Cost Stress Sweep (1x–5x Friction)</span><span class="bt-note">Break-even: ${cs.breakeven_cost_multiple != null ? num(cs.breakeven_cost_multiple, 2) + 'x' : 'unbounded (zero cost)'}</span></div><div class="bt-scroll"><table class="bt-t"><thead><tr><th>Cost</th><th class="r">Exp (R)</th><th class="r">Total (R)</th><th class="r">PF</th><th class="r">Max DD %</th></tr></thead><tbody>${csRows}</tbody></table></div></div>` : ''}
         ${szRows ? `<div class="bt-card" style="margin-top:14px"><div class="bt-card-head"><span class="bt-card-title">Bet Sizing Comparison (Block MC)</span></div><div class="bt-scroll"><table class="bt-t"><thead><tr><th>Method</th><th class="r">Median Mult</th><th class="r">P5 Mult</th><th class="r">Worst-5% DD</th><th class="r">P(Ruin)</th></tr></thead><tbody>${szRows}</tbody></table></div></div>` : ''}`;
@@ -841,6 +1338,7 @@
           <div class="bt-tile" title="Consistency of winning parameters chosen across WFO folds"><div class="l">Parameter Stability</div><div class="v ${wm.param_stability >= 0.6 ? 'pos' : ''}">${num(wm.param_stability * 100, 0)}%</div></div>
           <div class="bt-tile"><div class="l">Selection Mode</div><div class="v">${wm.plateau_selection ? 'Plateau-Weighted' : 'Peak IS'}</div></div>
         </div>` : ''}
+        ${wins.length ? `<div class="bt-card" style="margin-top:12px"><div class="bt-card-head"><span class="bt-card-title">In-Sample vs Out-of-Sample Fold Expectancy (R)</span></div><div class="bt-canvas-wrap" style="height:210px"><canvas id="bt-wfo-canvas"></canvas></div></div>` : ''}
         ${wins.length ? `<div class="bt-scroll" style="margin-top:12px"><table class="bt-t"><thead><tr><th>#</th><th>IS Start</th><th>OOS Window</th><th>Timeline (IS / OOS)</th><th class="r">IS R</th><th class="r">OOS R</th><th class="r">WFE</th><th class="r">OOS Trades</th><th class="r">Default R</th><th>Chosen Params</th></tr></thead><tbody>
           ${wins.map(w => {
             const wfe = (Number(w.is_exp) > 0 && w.oos_exp != null) ? (Number(w.oos_exp) / Number(w.is_exp)) : null;
@@ -954,6 +1452,17 @@
     if (mcResetBtn) mcResetBtn.onclick = () => { st.mcCustom = null; st.mcJobId = j.job_id; renderDetailPage(); };
     const mcSpChk = wrap.querySelector('#bt-mc-spaghetti');
     if (mcSpChk) mcSpChk.onchange = () => { readMcInputs(); renderDetailPage(); };
+    wrap.querySelectorAll('[data-eq-unit]').forEach(btn => {
+      btn.onclick = () => {
+        st.eqUnit = btn.dataset.eqUnit || 'usd';
+        renderDetailPage();
+      };
+    });
+    if (global.CraveSelect && typeof global.CraveSelect.enhanceAll === 'function') {
+      global.CraveSelect.enhanceAll(wrap);
+    }
+    const curRep = (st.report && st.reportId === j.job_id) ? st.report : null;
+    renderActiveCharts(j, curRep);
   }
 
   function renderRunningBanner() {
@@ -1115,6 +1624,9 @@
         leverage: parseInt(q('#bt-leverage').value) || 100,
         is_pct: parseInt(q('#bt-is-pct').value) || 70,
         friction_profile: q('#bt-friction').value || 'ecn',
+        sizing_mode: q('#bt-sizing')?.value || 'additive_r',
+        risk_per_trade: parseFloat(q('#bt-risk-pct')?.value || '1.0') || 1.0,
+        engine_mode: q('#bt-engine-mode')?.value || 'crave',
         commission_per_lot: isNaN(commissionRaw) ? null : commissionRaw,
         slippage_frac: isNaN(slippageRaw) ? null : slippageRaw / 100,
         max_total_open: st.multiMode ? (parseInt(q('#bt-max-open')?.value) || 5) : 5,
@@ -1124,6 +1636,7 @@
         mt5_ea: (q('#bt-mt5-ea').value || '').trim() || null,
         mt5_terminal: (q('#bt-mt5-terminal')?.value || '').trim() || null,
         mt5_relaunch: q('#bt-mt5-relaunch') ? q('#bt-mt5-relaunch').checked : true,
+        holdout_isolate: q('#bt-holdout-isolate') ? !!q('#bt-holdout-isolate').checked : true,
         wfo_plateau: !!(q('#bt-wfo-plateau') && q('#bt-wfo-plateau').checked),
         price_path_mc: q('#bt-price-path') ? !!q('#bt-price-path').checked : true,
       };
@@ -1188,6 +1701,13 @@
       render();
     } catch (e) { st.err = 'Promote failed: ' + e.message; render(); }
   }
+  async function refreshCaps() {
+    if (!st.mounted || !st.root) return;
+    try {
+      st.caps = await api('/api/backtests/capabilities');
+      fillCaps();
+    } catch (_) { }
+  }
   async function mount(el) {
     st.root = el; st.mounted = true; st.view = 'hub';
     shell(); render();
@@ -1196,7 +1716,16 @@
     try { st.caps = await api('/api/backtests/capabilities'); fillCaps(); } catch (e) { st.err = `Backtest API unreachable (${e.message}).`; render(); }
     await loadHistory();
     st.hist = setInterval(() => { if (document.visibilityState !== 'hidden' && st.view === 'hub') loadHistory(); }, 10000);
+    if (!st._themeBound) {
+      st._themeBound = true;
+      global.addEventListener('craveThemeChanged', () => {
+        if (st.mounted && st.view === 'detail' && st.job) {
+          const curRep = (st.report && st.reportId === st.job.job_id) ? st.report : null;
+          renderActiveCharts(st.job, curRep);
+        }
+      });
+    }
   }
-  function unmount() { st.mounted = false; stop(); clearInterval(st.hist); }
-  global.BacktestPage = { mount, unmount, _esc: esc, _state: st };
+  function unmount() { st.mounted = false; destroyCharts(); stop(); clearInterval(st.hist); }
+  global.BacktestPage = { mount, unmount, refreshCaps, loadHistory, _esc: esc, _state: st };
 })(window);

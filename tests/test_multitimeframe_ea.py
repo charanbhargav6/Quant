@@ -295,3 +295,47 @@ def test_trading_loop_loads_aux_timeframes(monkeypatch):
     loop = tl_mod.TradingLoop.__new__(tl_mod.TradingLoop)
     sig = loop._generate_strategy_signals(_CtxStrat(), df1h, "XAUUSD=X", "1h")
     assert int(sig.direction[-1]) == 1
+
+
+def test_rejects_slow_loop_tz_calls_and_caches_ctx_in_sandbox():
+    from backtesting.pipeline.code_validator import run_strategy_in_sandbox
+
+    slow_src = """
+import numpy as np, pandas as pd
+from backtesting.pipeline.strategies import Signals, Strategy, broker_server_time
+class SlowLoopStrat(Strategy):
+    TIMEFRAME = "1h"
+    def generate(self, df):
+        out = Signals.empty(len(df))
+        for i in range(len(df)):
+            _ = broker_server_time(pd.Series([df["time"].iloc[i]]), 2, 1)
+        out.direction[-1] = 1; out.conf[-1] = 80; out.grade[-1] = 2; out.risk_dist[-1] = 1.0
+        return out
+"""
+    ver = verify_generated_strategy(slow_src, timeframe="1h")
+    assert ver["ok"] is False
+    assert "loop" in ver["error"].lower()
+
+    fast_ctx_src = """
+import numpy as np, pandas as pd
+from backtesting.pipeline.strategies import Signals, Strategy
+class FastCtxStrat(Strategy):
+    TIMEFRAME = "1h"
+    AUX_TIMEFRAMES = ("5m",)
+    def generate(self, df): return Signals.empty(len(df))
+    def generate_with_context(self, df, ctx):
+        sub = (ctx.get("tf") or {}).get("5m")
+        assert sub is not None and len(sub) > 0
+        out = Signals.empty(len(df))
+        out.direction[10] = 1; out.conf[10] = 80; out.grade[10] = 2; out.risk_dist[10] = 1.0
+        return out
+"""
+    t = pd.date_range("2026-07-02", periods=30, freq="1h", tz="UTC")
+    df1 = pd.DataFrame({"time": t, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 10.0, "spread": 0.1})
+    t5 = pd.date_range("2026-07-02", periods=360, freq="5min", tz="UTC")
+    df5 = pd.DataFrame({"time": t5, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 10.0, "spread": 0.1})
+    d_ctx = {"symbol": "EURUSD=X", "aux": {}, "htf": {}, "tf": {"5m": df5}}
+    # 1st call caches df and ctx["tf"]["5m"], 2nd call reuses cached frames cleanly
+    r1 = run_strategy_in_sandbox(fast_ctx_src, df1, class_name="FastCtxStrat", mode="generate_with_context", data_ctx=d_ctx, persistent=True)
+    r2 = run_strategy_in_sandbox(fast_ctx_src, df1, class_name="FastCtxStrat", mode="generate_with_context", data_ctx=d_ctx, persistent=True)
+    assert r1["direction"][10] == 1 and r2["direction"][10] == 1

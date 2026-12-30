@@ -21,7 +21,25 @@ from backtesting.pipeline import strategies as strat_mod
 
 _mgr = None
 _PROMO_LOCK = threading.Lock()
-_LOCAL_UI_CSRF_TOKEN = secrets.token_urlsafe(32)
+
+
+def _load_or_create_local_ui_token() -> str:
+    """Persist localhost UI CSRF token across server restarts so open browser tabs stay valid."""
+    try:
+        tok_file = S.ROOT / "State" / ".ui_csrf_token"
+        if tok_file.exists():
+            existing = tok_file.read_text(encoding="utf-8").strip()
+            if len(existing) >= 24:
+                return existing
+        tok = secrets.token_urlsafe(32)
+        tok_file.parent.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(tok, encoding="utf-8")
+        return tok
+    except Exception:
+        return secrets.token_urlsafe(32)
+
+
+_LOCAL_UI_CSRF_TOKEN = _load_or_create_local_ui_token()
 
 
 def get_local_ui_token() -> str:
@@ -240,13 +258,43 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             sym_keys = list(SYMBOL_MAP.keys())
         except Exception:
             sym_keys = []
-        # Also gather all instruments declared in strategy registry
+        # Also gather all instruments and per-symbol preset metadata from strategy registry
         from core.strategy_registry import list_strategies
+        reg_list = list_strategies()
         reg_instruments = []
-        for s in list_strategies():
+        reg_by_id = {}
+        for s in reg_list:
             reg_instruments.extend(s.get("instruments") or [])
+            sid = str(s.get("id") or "")
+            if sid:
+                reg_by_id[sid] = s
+                reg_by_id[f"custom:{sid}"] = s
+                if s.get("adapter"):
+                    reg_by_id[str(s["adapter"])] = s
         all_symbols = sorted(set(sym_keys + reg_instruments))
-        return jsonify({"strategies": strat_mod.list_backtestable(), "cache": _cache_coverage(),
+        bt_strats = strat_mod.list_backtestable()
+        for item in bt_strats:
+            sdef = reg_by_id.get(str(item.get("ref") or "")) or reg_by_id.get(str(item.get("id") or ""))
+            if not sdef:
+                continue
+            pbs = sdef.get("params_by_symbol") if isinstance(sdef.get("params_by_symbol"), dict) else {}
+            sym_tfs = {}
+            sym_risk = {}
+            for sk, pcfg in pbs.items():
+                if not isinstance(pcfg, dict):
+                    continue
+                if pcfg.get("timeframe"):
+                    sym_tfs[sk] = str(pcfg["timeframe"]).strip().lower()
+                pp = pcfg.get("params") if isinstance(pcfg.get("params"), dict) else {}
+                if pp.get("RiskPercent") is not None:
+                    try:
+                        sym_risk[sk] = float(pp["RiskPercent"])
+                    except (TypeError, ValueError):
+                        pass
+            item["symbol_timeframes"] = sym_tfs
+            item["symbol_risk_pct"] = sym_risk
+            item["has_mql5"] = bool(sdef.get("mql5_file") or sdef.get("mql5_source"))
+        return jsonify({"strategies": bt_strats, "cache": _cache_coverage(),
                         "all_symbols": all_symbols,
                         "defaults": {"days": S.DEFAULT_DAYS, "min_days": S.MIN_DAYS, "max_days": S.MAX_DAYS, "bar_minutes": S.BAR_MINUTES,
                                      "max_open_trades": S.MAX_OPEN_TRADES, "risk_per_trade": S.RISK_PER_TRADE, "min_trades": S.MIN_TRADES,
@@ -315,6 +363,15 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
             sizing_mode = (b.get("sizing_mode") or "additive_r").strip()
             if sizing_mode not in ("additive_r", "compounding"):
                 return jsonify({"error": "sizing_mode must be additive_r or compounding"}), 400
+            engine_mode = (b.get("engine_mode") or "crave").strip().lower()
+            if engine_mode not in ("crave", "mt5_native"):
+                return jsonify({"error": "engine_mode must be crave or mt5_native"}), 400
+            risk_raw = b.get("risk_per_trade")
+            risk_per_trade = None
+            if risk_raw not in (None, ""):
+                risk_per_trade = float(risk_raw)
+                if not math.isfinite(risk_per_trade) or risk_per_trade <= 0:
+                    return jsonify({"error": "risk_per_trade must be positive"}), 400
 
             try:
                 from core.feature_toggles import is_enabled as _ft_on
@@ -334,7 +391,7 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 if bm_pre is None:
                     sym_hint = (b.get("symbol") or (symbols_raw[0] if symbols_raw else None) or None)
                     p_strat, p_info = strat_mod.resolve(ref, sym_hint)
-                    decl_tf = str(getattr(p_strat, "TIMEFRAME", None) or p_info.get("timeframe") or "15m").strip().lower()
+                    decl_tf = str(p_info.get("timeframe") or getattr(p_strat, "TIMEFRAME", None) or "15m").strip().lower()
                     bm_pre = S.BAR_MINUTES_MAP.get(decl_tf, S.BAR_MINUTES)
                 preflight = preflight_wfo_days(days, bm_pre)
                 if not preflight["ok"] and bool(b.get("strict_preflight") or b.get("reject_short_wfo")):
@@ -354,6 +411,8 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
                 commission_per_lot=commission_per_lot, slippage_frac=slippage_frac,
                 friction_profile=friction_profile,
                 sizing_mode=sizing_mode,
+                engine_mode=engine_mode,
+                risk_per_trade=risk_per_trade,
                 max_total_open=int(b.get("max_total_open") or 5),
                 max_portfolio_heat_r=float(b.get("max_portfolio_heat_r") or 4.0),
                 max_corr=float(b.get("max_corr") or 0.85),
@@ -418,8 +477,11 @@ def register_backtest_routes(app, get_db_agent=None, log=None):
         if not rep:
             return jsonify({"error": "not found"}), 404
         if fmt == "html":
-            hdrs = {} if inline else {"Content-Disposition": f'attachment; filename="CRAVE_TearSheet_{job_id}.html"'}
-            return Response(render_firm_html(rep), mimetype="text/html", headers=hdrs)
+            hdrs = {"Cache-Control": "no-store"} if inline else {
+                "Cache-Control": "no-store",
+                "Content-Disposition": f'attachment; filename="CRAVE_TearSheet_{job_id}.html"',
+            }
+            return Response(render_firm_html(rep), mimetype="text/html; charset=utf-8", headers=hdrs)
         if fmt == "csv":
             return Response(
                 render_trades_csv(rep),

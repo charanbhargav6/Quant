@@ -482,19 +482,19 @@ def _run_requirement_architect(
     if not parsed:
         parsed = {
             "strategy_name": meta.get("name") or "CRAVE Forged Strategy",
-            "archetype": "hybrid",
+            "archetype": "breakout" if is_exact_port else "hybrid",
             "timeframe": _normalize_timeframe(meta.get("timeframe") or "1h"),
             "market": meta.get("market") or "auto",
             "instruments": list(meta.get("instruments") or []),
-            "missing_detected": ["Structured LLM parsing fallback used"],
-            "added_safeguards": ["ATR risk_dist floor", "max_hold_bars timeout", "regime guard"],
-            "clarification_notes": ["Fallback plan derived directly from user input and UI defaults."],
+            "missing_detected": [] if is_exact_port else ["Structured LLM parsing fallback used"],
+            "added_safeguards": [] if is_exact_port else ["ATR risk_dist floor", "max_hold_bars timeout", "regime guard"],
+            "clarification_notes": ["Fallback plan preserving exact source rules."] if is_exact_port else ["Fallback plan derived directly from user input and UI defaults."],
             "plan": {
                 "entry_long": source_text[:300],
                 "entry_short": "Symmetric opposite rule",
-                "regime_filter": "Causal ADX/volatility alignment",
-                "exit_and_risk": "ATR-scaled SL/TP with bar timeout",
-                "cooldown_and_frequency": "Signal spacing guard against overtrading",
+                "regime_filter": "None (exact source rules only)" if is_exact_port else "Causal ADX/volatility alignment",
+                "exit_and_risk": "Exact source StopCalcMode/TargetCalcMode and time-based close" if is_exact_port else "ATR-scaled SL/TP with bar timeout",
+                "cooldown_and_frequency": "Exact source MaxBuy/MaxSell/MaxTrades daily caps" if is_exact_port else "Signal spacing guard against overtrading",
             },
         }
     parsed["provider"] = prov
@@ -956,8 +956,13 @@ def _run_system_auditor(
         else:
             blockers.append(f"Negative IS expectation under ECN friction (PF={pf:.3f}, netR={exp_r:+.4f})")
     else:
-        checks.append({"name": "Real-Bar IS Test", "ok": False, "detail": is_eval.get("reason", "No cache")})
-        score += 10
+        reason_txt = str(is_eval.get("reason") or "No cache")
+        checks.append({"name": "Real-Bar IS Test", "ok": False, "detail": reason_txt})
+        low_r = reason_txt.lower()
+        if any(k in low_r for k in ("timeout", "error", "exception", "look-ahead", "crash")):
+            blockers.append(f"IS backtest runtime failure: {reason_txt[:220]}")
+        else:
+            score += 10
 
     # LLM algorithmic inspection (concise, focused on subtle logic bugs)
     sys_p = (
@@ -1153,7 +1158,9 @@ class StrategyForgeEngine:
                 FAITHFUL PORT TASK — convert the EXACT source code below without adding unrequested filters,
                 min-range percentage floors (like `0.0035 * close`), ADX/EMA filters, ATR stop replacements, or cooldowns.
                 Preserve EVERY mode enum (e.g. `StopCalcMode`, `TargetCalcMode`), value, session/close hour-minute,
-                daily trade limit (`MaxBuy`, `MaxSell`, `MaxTrades`), broker server-time offset + DST (`broker_server_time` with `server_utc_offset_h`, `server_dst_mode=1`),
+                daily trade limit (`MaxBuy`, `MaxSell`, `MaxTrades`, with `tunable=False` on discrete switches/caps),
+                broker server-time offset + auto DST (`ctx.get('meta')` `server_dst_rule` → `us=2, eu=1, none=0`),
+                pending stop/OCO orders (`order_type=2`, `limit_price`, `alt_order_type=2`, `alt_limit_price`, bar-close timestamps),
                 and multi-timeframe logic (`AUX_TIMEFRAMES` + `generate_with_context` when computation/range TF differs from chart TF or uses sub-hour `:05/:55` times).
 
                 ARCHITECT SUMMARY:

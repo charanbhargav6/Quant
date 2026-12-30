@@ -429,10 +429,27 @@ def _handle(req):
             "instruments": list(getattr(inst, "INSTRUMENTS", ()) or ()),
             "uses_context": bool(inst.uses_context()),
             "params": [
-                {"name": p.name, "default": p.default, "lo": p.lo, "hi": p.hi, "step": p.step, "kind": p.kind}
+                {"name": p.name, "default": p.default, "lo": p.lo, "hi": p.hi, "step": p.step, "kind": p.kind,
+                 "tunable": bool(getattr(p, "tunable", True))}
                 for p in (getattr(cls, "PARAMS", ()) or ())
             ],
         }
+
+    def _resolve_df_arg(val, val_id):
+        if isinstance(val, dict):
+            df_obj = _df_from_json(val)
+            if val_id:
+                if val_id in _DF_CACHE:
+                    _DF_CACHE.pop(val_id, None)
+                elif len(_DF_CACHE) >= 64:
+                    _DF_CACHE.pop(next(iter(_DF_CACHE)), None)
+                _DF_CACHE[val_id] = df_obj
+            return df_obj
+        if val_id and val_id in _DF_CACHE:
+            return _DF_CACHE[val_id]
+        if val_id:
+            raise RuntimeError(f"Missing DataFrame payload in sandbox request ({val_id})")
+        return val
 
     df_id = req.get("df_id")
     if "df" in req and req["df"] is not None:
@@ -440,7 +457,7 @@ def _handle(req):
         if df_id:
             if df_id in _DF_CACHE:
                 _DF_CACHE.pop(df_id, None)
-            elif len(_DF_CACHE) >= 32:
+            elif len(_DF_CACHE) >= 64:
                 _DF_CACHE.pop(next(iter(_DF_CACHE)), None)
             _DF_CACHE[df_id] = df
     elif df_id and df_id in _DF_CACHE:
@@ -450,11 +467,25 @@ def _handle(req):
 
     if mode == "generate_with_context":
         ctx_in = req.get("data_ctx") or {}
+        ctx_ids = req.get("ctx_ids") or {}
+        aux_ids = ctx_ids.get("aux") or {}
+        htf_ids = ctx_ids.get("htf") or {}
+        tf_ids = ctx_ids.get("tf") or {}
         d_ctx = {
             "symbol": ctx_in.get("symbol"),
-            "aux": {k: (_df_from_json(v) if isinstance(v, dict) else v) for k, v in (ctx_in.get("aux") or {}).items()},
-            "htf": {k: _df_from_json(v) for k, v in (ctx_in.get("htf") or {}).items()},
-            "tf": {k: _df_from_json(v) for k, v in (ctx_in.get("tf") or {}).items()},
+            "meta": ctx_in.get("meta") or {},
+            "aux": {
+                k: _resolve_df_arg((ctx_in.get("aux") or {}).get(k), aux_ids.get(k))
+                for k in set((ctx_in.get("aux") or {}).keys()) | set(aux_ids.keys())
+            },
+            "htf": {
+                k: _resolve_df_arg((ctx_in.get("htf") or {}).get(k), htf_ids.get(k))
+                for k in set((ctx_in.get("htf") or {}).keys()) | set(htf_ids.keys())
+            },
+            "tf": {
+                k: _resolve_df_arg((ctx_in.get("tf") or {}).get(k), tf_ids.get(k))
+                for k in set((ctx_in.get("tf") or {}).keys()) | set(tf_ids.keys())
+            },
         }
         sig = inst.generate_with_context(df, d_ctx)
     else:
@@ -587,8 +618,27 @@ class _SandboxWorker:
                 if self._sent_code:
                     req.pop("code", None)
                 df_id = req.get("df_id")
+                sent_ctx_ids = []
                 if _attempt == 0 and df_id and df_id in self._sent_dfs:
                     req.pop("df", None)
+                ctx_ids = req.get("ctx_ids") or {}
+                if _attempt == 0 and ctx_ids and isinstance(req.get("data_ctx"), dict):
+                    dctx_req = {k: (dict(v) if isinstance(v, dict) else v) for k, v in req["data_ctx"].items()}
+                    for sec in ("aux", "htf", "tf"):
+                        s_ids = ctx_ids.get(sec) or {}
+                        s_map = dctx_req.get(sec)
+                        if isinstance(s_map, dict):
+                            for k_item, cid in s_ids.items():
+                                if cid:
+                                    sent_ctx_ids.append(cid)
+                                    if cid in self._sent_dfs and k_item in s_map:
+                                        s_map.pop(k_item, None)
+                    req["data_ctx"] = dctx_req
+                else:
+                    for sec in ("aux", "htf", "tf"):
+                        for cid in (ctx_ids.get(sec) or {}).values():
+                            if cid:
+                                sent_ctx_ids.append(cid)
                 line = json.dumps(req) + "\n"
                 q: queue.Queue = queue.Queue(maxsize=1)
 
@@ -621,14 +671,19 @@ class _SandboxWorker:
                 resp = json.loads(val)
                 if not resp.get("ok"):
                     err_msg = str(resp.get("error") or "")
-                    if _attempt == 0 and df_id and ("Missing DataFrame payload" in err_msg or "No Strategy subclass" in err_msg):
-                        self._sent_dfs.discard(df_id)
+                    if _attempt == 0 and (df_id or sent_ctx_ids) and ("Missing DataFrame payload" in err_msg or "No Strategy subclass" in err_msg):
+                        if df_id:
+                            self._sent_dfs.discard(df_id)
+                        for cid in sent_ctx_ids:
+                            self._sent_dfs.discard(cid)
                         if "No Strategy subclass" in err_msg:
                             self._sent_code = False
                         continue
                     raise RuntimeError(f"Sandboxed strategy execution error: {err_msg}")
                 if df_id:
                     self._sent_dfs.add(df_id)
+                for cid in sent_ctx_ids:
+                    self._sent_dfs.add(cid)
                 return resp["result"]
 
 
@@ -659,6 +714,23 @@ def get_sandbox_worker(source: str, mem_mb: int = 512) -> _SandboxWorker:
         return w
 
 
+def _df_hash_id(frame) -> str | None:
+    try:
+        import pandas as _pd
+        if not isinstance(frame, _pd.DataFrame):
+            return None
+        t0 = str(frame["time"].iloc[0]) if ("time" in frame.columns and len(frame)) else ""
+        t1 = str(frame["time"].iloc[-1]) if ("time" in frame.columns and len(frame)) else ""
+        h_cols = [
+            c for c in ("open", "high", "low", "close", "volume", "tick_count", "spread", "spread_max", "slippage")
+            if c in frame.columns
+        ]
+        h_val = int(_pd.util.hash_pandas_object(frame[h_cols], index=False).sum()) if h_cols else 0
+        return f"{len(frame)}:{t0}:{t1}:{h_val}"
+    except Exception:
+        return None
+
+
 def run_strategy_in_sandbox(
     source: str,
     df,
@@ -675,6 +747,7 @@ def run_strategy_in_sandbox(
 ) -> dict:
     """Execute untrusted strategy code in an isolated subprocess (stripped env, empty CWD, network/write/proc disabled)."""
     clean_src = textwrap.dedent(source)
+    eff_timeout = max(float(timeout_s), 60.0) if mode == "generate_with_context" else float(timeout_s)
     payload = {
         "mode": mode,
         "code": clean_src,
@@ -684,33 +757,30 @@ def run_strategy_in_sandbox(
         "filename": filename,
     }
     if mode != "meta" and df is not None:
-        df_id = None
-        if persistent:
-            try:
-                import pandas as _pd
-                t0 = str(df["time"].iloc[0]) if ("time" in df.columns and len(df)) else ""
-                t1 = str(df["time"].iloc[-1]) if ("time" in df.columns and len(df)) else ""
-                h_cols = [
-                    c for c in ("open", "high", "low", "close", "volume", "tick_count", "spread", "spread_max", "slippage")
-                    if c in df.columns
-                ]
-                h_val = int(_pd.util.hash_pandas_object(df[h_cols], index=False).sum()) if h_cols else 0
-                df_id = f"{len(df)}:{t0}:{t1}:{h_val}"
-            except Exception:
-                df_id = None
+        df_id = _df_hash_id(df) if persistent else None
         if df_id:
             payload["df_id"] = df_id
         payload["df"] = _df_to_json_dict(df)
     if mode == "generate_with_context" and data_ctx is not None:
-        payload["data_ctx"] = {
-            "symbol": data_ctx.get("symbol"),
-            "aux": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("aux") or {}).items()},
-            "htf": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("htf") or {}).items()},
-            "tf": {k: _df_to_json_dict(v) for k, v in (data_ctx.get("tf") or {}).items()},
-        }
+        ctx_payload = {"symbol": data_ctx.get("symbol"), "meta": dict(data_ctx.get("meta") or {})}
+        ctx_ids = {}
+        for sec in ("aux", "htf", "tf"):
+            src_map = data_ctx.get(sec) or {}
+            ctx_payload[sec] = {k: _df_to_json_dict(v) for k, v in src_map.items()}
+            if persistent:
+                sec_ids = {}
+                for k, v in src_map.items():
+                    cid = _df_hash_id(v)
+                    if cid:
+                        sec_ids[k] = cid
+                if sec_ids:
+                    ctx_ids[sec] = sec_ids
+        payload["data_ctx"] = ctx_payload
+        if ctx_ids:
+            payload["ctx_ids"] = ctx_ids
 
     if persistent:
-        return get_sandbox_worker(clean_src, mem_mb=mem_mb).call(payload, timeout_s=timeout_s)
+        return get_sandbox_worker(clean_src, mem_mb=mem_mb).call(payload, timeout_s=eff_timeout)
 
     repo_root = str(pathlib.Path(__file__).resolve().parents[2])
     with tempfile.TemporaryDirectory(prefix="crave_sbx_") as sbx_dir:

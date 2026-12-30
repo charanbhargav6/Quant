@@ -256,7 +256,11 @@ def universal_specs(ctx: BacktestContext):
     return specs
 
 def param_space(ctx):
-    internal = list(ctx.strategy.PARAMS); return internal, universal_specs(ctx)
+    from .strategies import is_param_tunable
+    raw_internal = list(ctx.strategy.PARAMS)
+    base_p = getattr(ctx.strategy, "params", {}) or {}
+    internal = [sp for sp in raw_internal if is_param_tunable(sp, base_p)]
+    return internal, universal_specs(ctx)
 
 def _base(ctx, specs):
     p = dict(ctx.strategy.params)
@@ -711,7 +715,10 @@ def run_multiple_testing_audit(ctx: BacktestContext, base_trades: list, lineage_
     lineage_trials = lineage_trials or []
     base_rets = [float(t["r"]) for t in base_trades]
     best_rec = {}
+    ctx_sym = getattr(ctx, "symbol", "") or ""
     for r in lineage_trials:
+        if ctx_sym and r.get("symbol") and r.get("symbol") != ctx_sym:
+            continue
         k = (r.get("code_hash") or "", r.get("params_hash") or "", r.get("symbol") or "", r.get("timeframe") or "")
         if k not in best_rec or (r.get("trades") or 0) > (best_rec[k].get("trades") or 0):
             best_rec[k] = r

@@ -30,9 +30,60 @@ class ParamSpec:
     hi: float
     step: float
     kind: str = "float"
+    tunable: bool = True
     def at(self, base, k):
         v = min(self.hi, max(self.lo, base + k * self.step))
         return int(round(v)) if self.kind == "int" else round(float(v), 6)
+
+
+_NON_TUNABLE_EXACT = {
+    "magic", "magicnumber", "server_utc_offset_h", "server_dst_mode",
+    "timeframerangecalculation", "volume", "stopcalcmode", "targetcalcmode",
+    "becalcmode", "tslcalcmode", "isclose", "usenewsfilter", "newssource",
+    "newsrefreshhours", "newsminimportance", "newsclosepositions", "newsrearmafter",
+    "shownewsdashboard", "dashboardrows", "dashboardx", "dashboardy",
+    "ischartcomment", "applycharttheme", "isdebug", "rangecolor",
+}
+
+
+def is_param_tunable(sp: ParamSpec, base_params: Optional[dict] = None) -> bool:
+    """Return False for enum/bool switches, magic IDs, trade-count zeros, or disabled EA sub-modules."""
+    if not getattr(sp, "tunable", True):
+        return False
+    nl = str(sp.name or "").strip().lower()
+    if nl in _NON_TUNABLE_EXACT:
+        return False
+    if sp.kind == "int" and (sp.hi - sp.lo) <= 5 and (
+        nl.startswith(("is", "use", "enable", "show", "apply", "allow"))
+        or nl.endswith(("mode", "type", "rule"))
+    ):
+        return False
+    bp = base_params or {}
+    val = bp.get(sp.name, sp.default)
+    # Caps like MaxTrades=1, MaxBuy=1, MaxSell=1 must not be nudged down to 0 (kills all trading)
+    if nl in ("maxtrades", "maxbuy", "maxsell", "max_open", "max_positions") and float(val) <= 1.0 and sp.lo <= 0.0:
+        return False
+    # Inactive feature groups based on EA mode switches
+    vol_mode = bp.get("Volume")
+    if vol_mode is not None:
+        vm = int(round(float(vol_mode)))
+        if nl == "lots" and vm != 0:
+            return False
+        if nl == "lotspermoney" and vm != 1:
+            return False
+        if nl == "riskpercent" and vm != 2:
+            return False
+        if nl == "riskmoney" and vm != 3:
+            return False
+    if bp.get("TargetCalcMode") is not None and int(round(float(bp["TargetCalcMode"]))) == 0 and nl == "targetvalue":
+        return False
+    if bp.get("StopCalcMode") is not None and int(round(float(bp["StopCalcMode"]))) == 0 and nl == "stopvalue":
+        return False
+    if bp.get("BeCalcMode") is not None and int(round(float(bp["BeCalcMode"]))) == 0 and nl in ("betriggervalue", "bebuffervalue"):
+        return False
+    if bp.get("TslCalcMode") is not None and int(round(float(bp["TslCalcMode"]))) == 0 and nl in ("tsltriggervalue", "tslvalue", "tslstepvalue"):
+        return False
+    return True
 
 @dataclass
 class Signals:
@@ -310,6 +361,7 @@ def build_sandboxed_strategy_from_source(
         ParamSpec(
             str(p["name"]), float(p["default"]), float(p["lo"]),
             float(p["hi"]), float(p["step"]), str(p.get("kind") or "float"),
+            bool(p.get("tunable", True)),
         )
         for p in (meta_info.get("params") or [])
     )

@@ -94,6 +94,13 @@ class LLMRouter:
         "gemini-3.5-flash",
         "gemini-2.5-flash",
     )
+    GEMINI_CODE_CANDIDATES = (
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-flash-latest",
+        "gemini-3.5-flash",
+        "gemini-flash-lite-latest",
+    )
     GROQ_CANDIDATES = (
         "openai/gpt-oss-120b",
         "qwen/qwen3.8-27b",
@@ -190,7 +197,8 @@ class LLMRouter:
     # ── Provider adapters ────────────────────────────────────────────────────
 
     def _call_gemini(
-        self, messages: List[dict], max_tokens: int, temperature: float, timeout: float
+        self, messages: List[dict], max_tokens: int, temperature: float, timeout: float,
+        task: str = "general",
     ) -> Tuple[str, str]:
         key = _resolve_gemini_key()
         if not key:
@@ -199,11 +207,18 @@ class LLMRouter:
 
         env_model = os.environ.get("GEMINI_MODEL", "").strip()
         candidates: List[str] = []
-        if env_model and env_model not in _INVALID_GEMINI_MODELS:
-            candidates.append(env_model)
-        for m in self.GEMINI_CANDIDATES:
-            if m not in candidates:
-                candidates.append(m)
+        if task == "code":
+            for m in self.GEMINI_CODE_CANDIDATES:
+                if m not in candidates:
+                    candidates.append(m)
+            if env_model and env_model not in _INVALID_GEMINI_MODELS and env_model not in candidates:
+                candidates.append(env_model)
+        else:
+            if env_model and env_model not in _INVALID_GEMINI_MODELS:
+                candidates.append(env_model)
+            for m in self.GEMINI_CANDIDATES:
+                if m not in candidates:
+                    candidates.append(m)
 
         # Convert OpenAI-style messages into Gemini contents + systemInstruction
         sys_parts = [m.get("content", "") for m in messages if m.get("role") == "system" and m.get("content")]
@@ -227,7 +242,7 @@ class LLMRouter:
             body["systemInstruction"] = {"parts": [{"text": "\n\n".join(sys_parts)}]}
 
         errs: List[str] = []
-        per_timeout = min(float(timeout), 25.0)
+        per_timeout = min(float(timeout), 55.0 if task == "code" else 25.0)
         for model in candidates:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
             try:
@@ -476,6 +491,7 @@ class LLMRouter:
         exclude: Optional[List[str]] = None,
         timeout: float = 30.0,
         respect_cooldown: bool = True,
+        task: str = "general",
     ) -> Tuple[str, str, str]:
         """
         Try providers in priority order (prefer -> DEFAULT_ORDER).
@@ -511,7 +527,10 @@ class LLMRouter:
                 errors.append(f"{name}: cooldown ({st['last_error'] or 'recent failure'})")
                 continue
             try:
-                text, model = fn(messages, max_tokens, temperature, timeout)
+                if name == "gemini":
+                    text, model = fn(messages, max_tokens, temperature, timeout, task=task)
+                else:
+                    text, model = fn(messages, max_tokens, temperature, timeout)
                 return text, name, model
             except LLMRouterError as exc:
                 errors.append(str(exc))
@@ -529,12 +548,13 @@ class LLMRouter:
         temperature: float = 0.3,
         prefer: Optional[str] = None,
         timeout: float = 30.0,
+        task: str = "general",
     ) -> Tuple[str, str, str]:
         msgs: List[dict] = []
         if system:
             msgs.append({"role": "system", "content": system})
         msgs.append({"role": "user", "content": prompt})
-        return self.chat(msgs, max_tokens=max_tokens, temperature=temperature, prefer=prefer, timeout=timeout)
+        return self.chat(msgs, max_tokens=max_tokens, temperature=temperature, prefer=prefer, timeout=timeout, task=task)
 
 
 _router: Optional[LLMRouter] = None

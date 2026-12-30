@@ -9,6 +9,19 @@
   <!-- BASE HREF: ensures css/js paths resolve correctly when served from /dashboard -->
   <base href="/dashboard/" />
 
+  <!-- EARLY THEME BOOTSTRAP (prevents dark/light flash before paint) -->
+  <script>
+    (function() {
+      try {
+        var t = localStorage.getItem('crave_theme') || 'dark';
+        if (t !== 'light' && t !== 'dark') t = 'dark';
+        document.documentElement.setAttribute('data-theme', t);
+      } catch (_) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+
   <!-- Design system -->
   <link rel="stylesheet" href="css/base.css" />
   <link rel="stylesheet" href="css/layout.css" />
@@ -50,6 +63,7 @@
   <script src="js/pages/india-markets.js"></script>
   <script src="js/pages/markets-live.js"></script>
   <script src="js/pages/options-page.js"></script>
+  <script src="js/components/crave-select.js"></script>
   <script src="js/account-selector.js"></script>
   <script src="js/pages/risk-page.js"></script>
   <script src="js/pages/backtest-page.js"></script>
@@ -325,6 +339,10 @@
     <div class="header-actions">
       <!-- Account selector — populated by account-selector.js -->
       <div id="account-selector-wrap" style="margin-right:4px;display:flex;align-items:center"></div>
+      <button class="theme-toggle-btn" id="theme-toggle-btn" onclick="toggleCraveTheme()" aria-label="Toggle light or dark theme" title="Switch Dark / Light Mode">
+        <i data-lucide="sun" width="14" height="14" id="theme-toggle-icon"></i>
+        <span id="theme-toggle-label">Light</span>
+      </button>
       <button class="icon-btn has-notification" id="notif-btn" aria-label="Notifications" title="Alerts">
         <i data-lucide="bell" width="17" height="17"></i>
       </button>
@@ -1680,20 +1698,63 @@
 <script>
 'use strict';
 
-// ── Chart.js global config ──────────────────────────────────
-if (typeof Chart !== 'undefined') {
-  Chart.defaults.color          = '#64748b';
-  Chart.defaults.borderColor    = 'rgba(255,255,255,0.06)';
+// ── Theme Switcher (Dark / Light) + Chart.js sync ───────────
+function _applyChartThemeDefaults(theme) {
+  if (typeof Chart === 'undefined') return;
+  const isLight = (theme === 'light');
+  Chart.defaults.color          = isLight ? '#475569' : '#64748b';
+  Chart.defaults.borderColor    = isLight ? 'rgba(15,23,42,0.08)' : 'rgba(255,255,255,0.06)';
   Chart.defaults.font.family    = "'Inter', sans-serif";
   Chart.defaults.font.size      = 11;
   Chart.defaults.plugins.legend.display = false;
-  Chart.defaults.plugins.tooltip.backgroundColor = '#1a2232';
-  Chart.defaults.plugins.tooltip.borderColor     = 'rgba(255,255,255,0.1)';
+  Chart.defaults.plugins.tooltip.backgroundColor = isLight ? '#ffffff' : '#1a2232';
+  Chart.defaults.plugins.tooltip.borderColor     = isLight ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.1)';
   Chart.defaults.plugins.tooltip.borderWidth     = 1;
   Chart.defaults.plugins.tooltip.padding         = 10;
-  Chart.defaults.plugins.tooltip.titleColor      = '#f1f5f9';
-  Chart.defaults.plugins.tooltip.bodyColor       = '#94a3b8';
+  Chart.defaults.plugins.tooltip.titleColor      = isLight ? '#0f172a' : '#f1f5f9';
+  Chart.defaults.plugins.tooltip.bodyColor       = isLight ? '#475569' : '#94a3b8';
 }
+
+function setCraveTheme(theme) {
+  const t = (theme === 'light') ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', t);
+  try { localStorage.setItem('crave_theme', t); } catch (_) {}
+  const btn = document.getElementById('theme-toggle-btn');
+  const lbl = document.getElementById('theme-toggle-label');
+  const ico = document.getElementById('theme-toggle-icon');
+  if (lbl) lbl.textContent = (t === 'light') ? 'Dark' : 'Light';
+  if (ico) {
+    ico.setAttribute('data-lucide', (t === 'light') ? 'moon' : 'sun');
+    if (typeof lucide !== 'undefined') lucide.createIcons();
+  }
+  if (btn) btn.setAttribute('data-theme-active', t);
+  _applyChartThemeDefaults(t);
+  Object.values(charts).forEach(ch => {
+    try {
+      if (ch && ch.options && ch.options.scales) {
+        Object.values(ch.options.scales).forEach(sc => {
+          if (sc.grid) sc.grid.color = (t === 'light') ? 'rgba(15,23,42,0.07)' : 'rgba(255,255,255,0.05)';
+          if (sc.ticks) sc.ticks.color = (t === 'light') ? '#475569' : '#64748b';
+        });
+      }
+      if (ch && ch.update) ch.update('none');
+    } catch (_) {}
+  });
+  try { window.dispatchEvent(new CustomEvent('craveThemeChanged', { detail: { theme: t } })); } catch (_) {}
+}
+
+function toggleCraveTheme() {
+  const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+  setCraveTheme(cur === 'light' ? 'dark' : 'light');
+}
+
+_applyChartThemeDefaults(document.documentElement.getAttribute('data-theme') || 'dark');
+setTimeout(() => {
+  setCraveTheme(document.documentElement.getAttribute('data-theme') || 'dark');
+  if (window.CraveSelect && typeof window.CraveSelect.enhanceAll === 'function') {
+    window.CraveSelect.enhanceAll(document);
+  }
+}, 0);
 
 // ── Lucide init ─────────────────────────────────────────────
 if (typeof lucide !== 'undefined') lucide.createIcons();
@@ -2570,9 +2631,16 @@ function _councilUrl(p) {
   return b + p;
 }
 
+async function _apiFetch(url, opts) {
+  if (typeof window !== 'undefined' && typeof window.apiFetchWithCsrf === 'function') {
+    return window.apiFetchWithCsrf(url, opts);
+  }
+  return fetch(url, opts);
+}
+
 async function toggleStrategyEnabled(sid, enable) {
   try {
-    const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid) + '/toggle'), {
+    const resp = await _apiFetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid) + '/toggle'), {
       method: 'POST',
       headers: _apiHeaders(),
       body: JSON.stringify({ enabled: !!enable })
@@ -2580,7 +2648,11 @@ async function toggleStrategyEnabled(sid, enable) {
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
     _showToast(`Strategy ${enable ? 'enabled' : 'disabled'}.`, enable ? 'success' : 'info', 2500);
+    if (typeof DS !== 'undefined' && DS.invalidate) DS.invalidate('getStrategies');
     await loadStrategies();
+    if (window.BacktestPage && typeof window.BacktestPage.refreshCaps === 'function') {
+      try { await window.BacktestPage.refreshCaps(); } catch (_) {}
+    }
   } catch (e) {
     _showToast('Failed to update strategy: ' + e.message, 'error', 5000);
   }
@@ -2612,12 +2684,32 @@ function cancelDeleteStrategy(sid, scope) {
 
 async function confirmDeleteStrategy(sid) {
   try {
-    const resp = await fetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid)), { method: 'DELETE', headers: _apiHeaders(null, false) });
+    const resp = await _apiFetch(_apiUrl('/api/strategies/' + encodeURIComponent(sid)), { method: 'DELETE', headers: _apiHeaders(null, false) });
     const d = await resp.json();
     if (!resp.ok || !d.ok) throw new Error(d.reason || d.error || ('HTTP ' + resp.status));
+    if (typeof DS !== 'undefined' && DS.invalidate) {
+      DS.invalidate('getStrategies');
+      DS.invalidate('getOverview');
+    }
+    // Immediately remove matching card(s) from DOM & close detail drawer if viewing this strategy
+    document.querySelectorAll('.strategy-card').forEach(card => {
+      if (card.dataset && String(card.dataset.strategy) === String(sid)) card.remove();
+    });
+    const sdSub = document.getElementById('sd-sub');
+    if (sdSub && sdSub.textContent.includes(sid) && typeof closeStrategyDetail === 'function') {
+      closeStrategyDetail();
+    }
     _showToast('Strategy deleted.', 'success', 3000);
     await loadStrategies();
-    if (window.BacktestPage && document.getElementById('bt-root')) {
+    if (window.BacktestPage) {
+      if (typeof window.BacktestPage.refreshCaps === 'function') {
+        try { await window.BacktestPage.refreshCaps(); } catch (_) {}
+      }
+      if (typeof window.BacktestPage.loadHistory === 'function') {
+        try { await window.BacktestPage.loadHistory(); } catch (_) {}
+      }
+    }
+    if (document.getElementById('bt-root') && typeof loadBacktests === 'function') {
       try { loadBacktests(); } catch (_) {}
     }
   } catch (e) {
@@ -4666,13 +4758,23 @@ function _getToastContainer() {
 }
 
 function _showToast(msg, type = 'info', duration = 5000) {
-  const colors = {
-    success: { bg: 'linear-gradient(155deg, rgba(16,185,129,0.22), rgba(11,17,28,0.96))', border: 'rgba(16,185,129,0.45)', accent: '#10b981', icon: 'check-circle-2' },
-    error:   { bg: 'linear-gradient(155deg, rgba(239,68,68,0.22), rgba(11,17,28,0.96))',  border: 'rgba(239,68,68,0.45)',  accent: '#ef4444', icon: 'alert-octagon' },
-    warn:    { bg: 'linear-gradient(155deg, rgba(245,158,11,0.22), rgba(11,17,28,0.96))', border: 'rgba(245,158,11,0.45)', accent: '#f59e0b', icon: 'alert-triangle' },
-    info:    { bg: 'linear-gradient(155deg, rgba(59,130,246,0.22), rgba(11,17,28,0.96))', border: 'rgba(59,130,246,0.45)', accent: '#3b82f6', icon: 'info' },
+  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  const colors = isLight ? {
+    success: { bg: '#ffffff', border: 'rgba(5,150,105,0.35)',  accent: '#059669', icon: 'check-circle-2' },
+    error:   { bg: '#ffffff', border: 'rgba(220,38,38,0.35)',  accent: '#dc2626', icon: 'alert-octagon' },
+    warn:    { bg: '#ffffff', border: 'rgba(217,119,6,0.35)',  accent: '#d97706', icon: 'alert-triangle' },
+    info:    { bg: '#ffffff', border: 'rgba(37,99,235,0.35)',  accent: '#2563eb', icon: 'info' },
+  } : {
+    success: { bg: 'linear-gradient(155deg, rgba(16,185,129,0.22), rgba(11,17,28,0.98))', border: 'rgba(16,185,129,0.45)', accent: '#10b981', icon: 'check-circle-2' },
+    error:   { bg: 'linear-gradient(155deg, rgba(239,68,68,0.22), rgba(11,17,28,0.98))',  border: 'rgba(239,68,68,0.45)',  accent: '#ef4444', icon: 'alert-octagon' },
+    warn:    { bg: 'linear-gradient(155deg, rgba(245,158,11,0.22), rgba(11,17,28,0.98))', border: 'rgba(245,158,11,0.45)', accent: '#f59e0b', icon: 'alert-triangle' },
+    info:    { bg: 'linear-gradient(155deg, rgba(59,130,246,0.22), rgba(11,17,28,0.98))', border: 'rgba(59,130,246,0.45)', accent: '#3b82f6', icon: 'info' },
   };
   const c = colors[type] || colors.info;
+  const txtCol = isLight ? '#0f172a' : '#f8fafc';
+  const shadow = isLight
+    ? '0 12px 30px -8px rgba(15,23,42,0.16), 0 0 0 1px rgba(15,23,42,0.05)'
+    : '0 16px 36px -8px rgba(0,0,0,0.75), inset 0 1px 0 rgba(255,255,255,0.12)';
 
   const toast = document.createElement('div');
   toast.style.cssText = `
@@ -4683,10 +4785,10 @@ function _showToast(msg, type = 'info', duration = 5000) {
     padding: 12px 16px;
     font-size: 13px;
     font-weight: 500;
-    color: #f8fafc;
+    color: ${txtCol};
     font-family: 'Inter', sans-serif;
     backdrop-filter: blur(12px);
-    box-shadow: 0 16px 36px -8px rgba(0,0,0,0.75), inset 0 1px 0 rgba(255,255,255,0.12);
+    box-shadow: ${shadow};
     pointer-events: auto;
     display: flex;
     align-items: center;
@@ -6367,6 +6469,22 @@ async function runAiStrategyConverter() {
   }
 }
 
+function _extractStagedMql5Source() {
+  try {
+    const bId = _scStaged?.activeBundleId;
+    const b = (_scStaged?.bundles || []).find(x => x.id === bId) || (_scStaged?.bundles || [])[0];
+    if (b && Array.isArray(b.logic_files)) {
+      for (const lp of b.logic_files) {
+        if (/\.mq5$/i.test(lp) && _scStaged.files?.[lp]?.text) return _scStaged.files[lp].text;
+      }
+    }
+    const raw = (document.getElementById('sc-ai-source')?.value || '').trim();
+    const kind = (document.getElementById('sc-ai-kind')?.value || 'auto').toLowerCase();
+    if (raw && (kind === 'mql5' || /\bOnTick\s*\(/.test(raw))) return raw;
+  } catch (_) {}
+  return null;
+}
+
 async function saveAndBacktestForgedStrategy() {
   if (!_forgeLastResult || !_forgeLastResult.ok || !_forgeLastResult.code) {
     _showToast('No verified strategy code ready to save.', 'warn', 3500);
@@ -6378,12 +6496,14 @@ async function saveAndBacktestForgedStrategy() {
     const r = _forgeLastResult;
     const presetMap = _getActivePresetMap();
     const hasPresets = Object.keys(presetMap).length > 0;
-    const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {
+    const mq5Src = _extractStagedMql5Source();
+    const resp = await _apiFetch(_apiUrl('/api/strategies/upload_code'), {
       method: 'POST',
       headers: _apiHeaders(),
       body: JSON.stringify({
         name: (document.getElementById('sc-name')?.value || '').trim() || r.name || r.class_name || 'Forged Strategy',
         code: r.code,
+        mql5_source: mq5Src || undefined,
         market: r.market || 'auto',
         instruments: hasPresets ? Object.keys(presetMap) : (r.instruments || []),
         timeframe: r.timeframe || '1h',
@@ -6402,6 +6522,9 @@ async function saveAndBacktestForgedStrategy() {
     _showToast(`Saved & queued P1–P8 backtest for ${d.class_name}`, 'success', 4500);
     if (typeof DS !== 'undefined' && DS.invalidate) DS.invalidate('getStrategies');
     if (typeof loadStrategies === 'function') loadStrategies();
+    if (window.BacktestPage && typeof window.BacktestPage.refreshCaps === 'function') {
+      try { window.BacktestPage.refreshCaps(); } catch (_) {}
+    }
   } catch (err) {
     _scStatus('error', `Save & Backtest failed: ${err.message}`);
     _showToast(`Save error: ${err.message}`, 'error', 5000);
@@ -6454,12 +6577,14 @@ async function submitStrategyCreator() {
   try {
     const presetMap = _getActivePresetMap();
     const hasPresets = Object.keys(presetMap).length > 0;
-    const resp = await fetch(_apiUrl('/api/strategies/upload_code'), {
+    const mq5Src = _extractStagedMql5Source();
+    const resp = await _apiFetch(_apiUrl('/api/strategies/upload_code'), {
       method: 'POST',
       headers: _apiHeaders(),
       body: JSON.stringify({
         name: name || 'Unnamed Strategy',
         code, market,
+        mql5_source: mq5Src || undefined,
         instruments: hasPresets ? Object.keys(presetMap) : (instruments ? instruments.split(',').map(s => s.trim()).filter(Boolean) : []),
         timeframe,
         risk_per_trade: riskRaw === '' ? null : parseFloat(riskRaw),
@@ -6494,6 +6619,9 @@ async function submitStrategyCreator() {
       _scStatus('success', `✓ Code saved (ID: ${data.id}, class: ${data.class_name})${jobMsg}. Check Backtests for results.`);
       _showToast(`Saved ${data.class_name}${jobMsg}`, 'success', 4500);
       DS.invalidate('getStrategies');
+      if (window.BacktestPage && typeof window.BacktestPage.refreshCaps === 'function') {
+        try { window.BacktestPage.refreshCaps(); } catch (_) {}
+      }
       setTimeout(() => { closeStrategyCreator(); if (typeof loadStrategies === 'function') loadStrategies(); }, 2200);
     } else {
       const errors = data.errors || [];

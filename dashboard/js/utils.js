@@ -56,16 +56,48 @@
     return 'http://127.0.0.1:8766';
   }
 
+  async function refreshUiToken() {
+    try {
+      var r = await fetch(apiUrl('/api/ui_token'), { method: 'GET' });
+      if (r.ok) {
+        var d = await r.json();
+        if (d && d.token) {
+          global.CRAVE_API_TOKEN = d.token;
+          return d.token;
+        }
+      }
+    } catch (_) {}
+    return global.CRAVE_API_TOKEN || '';
+  }
+
+  async function apiFetchWithCsrf(url, opts) {
+    var reqOpts = Object.assign({}, opts || {});
+    var resp = await fetch(url, reqOpts);
+    if (resp.status === 403) {
+      var newTok = await refreshUiToken();
+      if (newTok) {
+        var hdrs = Object.assign({}, reqOpts.headers || {}, { 'X-CRAVE-Token': newTok });
+        reqOpts.headers = hdrs;
+        resp = await fetch(url, reqOpts);
+      }
+    }
+    return resp;
+  }
+
   global.escHtml = escHtml;
   global.apiBase = apiBase;
   global.apiUrl = apiUrl;
   global.apiHeaders = apiHeaders;
   global.councilBase = councilBase;
+  global.refreshUiToken = refreshUiToken;
+  global.apiFetchWithCsrf = apiFetchWithCsrf;
   global.CraveUtils = {
     escHtml: escHtml,
     apiBase: apiBase,
     apiUrl: apiUrl,
     apiHeaders: apiHeaders,
     councilBase: councilBase,
+    refreshUiToken: refreshUiToken,
+    apiFetchWithCsrf: apiFetchWithCsrf,
   };
 })(typeof window !== 'undefined' ? window : globalThis);

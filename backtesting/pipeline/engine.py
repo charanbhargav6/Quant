@@ -259,12 +259,14 @@ class BacktestContext:
     def __init__(self, df: pd.DataFrame, symbol: str, strategy: Strategy, contract_size=None,
                  deposit: float = None, leverage: int = None,
                  commission_per_lot: float = None, slippage_frac: float = None,
-                 bar_minutes: int = None, d1_mode: str = None, aux_data: dict = None):
+                 bar_minutes: int = None, d1_mode: str = None, aux_data: dict = None,
+                 meta: dict = None):
         self.df = df.reset_index(drop=True); self.symbol = symbol; self.strategy = strategy
         self.deposit = float(deposit) if deposit is not None else 10000.0
         self.leverage = int(leverage) if leverage is not None else 100
         self.d1_mode = d1_mode or S.D1_ROLLOVER_MODE
         self.aux_data = dict(aux_data) if aux_data else None
+        self.meta = dict(meta) if isinstance(meta, dict) else {}
         d = self.df; self.n = len(d)
         self.t = _ns(d["time"]); self.O = d["open"].to_numpy(float); self.H = d["high"].to_numpy(float)
         self.L = d["low"].to_numpy(float); self.C = d["close"].to_numpy(float)
@@ -431,7 +433,7 @@ class BacktestContext:
                 primary_lbl = next((k for k, v in S.BAR_MINUTES_MAP.items() if int(v) == int(self.bar_minutes)), None)
                 if primary_lbl:
                     tf_map.setdefault(primary_lbl, self.df)
-                d_ctx = {"aux": clean_aux, "htf": htf_clean, "tf": tf_map, "symbol": self.symbol}
+                d_ctx = {"aux": clean_aux, "htf": htf_clean, "tf": tf_map, "symbol": self.symbol, "meta": self.meta}
                 self._sig_cache[key] = st_inst.generate_with_context(self.df, d_ctx)
             else:
                 self._sig_cache[key] = st_inst.generate(self.df)

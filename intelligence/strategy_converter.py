@@ -108,7 +108,10 @@ def build_live_contract_snapshot() -> str:
       * When a strategy evaluates ranges or indicators on a DIFFERENT timeframe from `TIMEFRAME` (lower OR higher, e.g. `1m`/`5m`/`15m` range on a `1h` chart, or `4h`/`1d` filter on `15m`):
         Declare `AUX_TIMEFRAMES = ("5m",)` (or `("1m",)`, `("15m",)`, `("4h",)` etc.) and implement `def generate_with_context(self, df: pd.DataFrame, ctx: dict) -> Signals:`.
         Read `sub_df = (ctx.get("tf") or {{}}).get("<sub_tf>")` (falling back safely to `df` if `sub_df is None or sub_df.empty`).
-        CRITICAL CAUSALITY FOR `ctx["tf"]`: Advance a monotonic cursor across `sub_df` so on primary bar `i` (closing at `t_open[i] + primary_step`), ONLY sub-bars already closed (`sub_open[k] + sub_step <= t_open[i] + primary_step`) update state for bar `i`! NEVER peek beyond primary bar `i`'s close!
+        CRITICAL VECTORIZATION & CAUSALITY FOR `ctx["tf"]`:
+        - Precompute ALL timestamps, `broker_server_time(...)`, integer minute-of-day `(dt.hour * 60 + dt.minute)`, day floor, and nanosecond close timestamps AS NUMPY ARRAYS ONCE BEFORE ANY LOOP!
+        - NEVER call `broker_server_time(...)`, `pd.to_datetime(...)`, `pd.Timestamp(...)`, `.tz_convert(...)`, or `pd.Series(...)` inside a `for`/`while` loop (doing so on 1m/5m bars causes `TimeoutError`!).
+        - Advance a monotonic cursor `k` across `sub_df` so on primary bar `i` (closing at `p_cns[i] = p_open_ns[i] + primary_step_ns`), ONLY sub-bars already closed (`s_cns[k] <= p_cns[i]`) update state for bar `i`! NEVER compare raw `sub_open <= p_close` (use `s_cns <= p_cns`).
     - Set class attributes:
       TIMEFRAME = "1h" (str), AUX_TIMEFRAMES = () (tuple of aux TF strings if multi-TF, else ()), MARKET = "forex" (str), INSTRUMENTS = ("EURUSD=X",), RISK_PER_TRADE = 1.0,
       MAX_POSITIONS = 2, GATE_POLICY = "agnostic", ALLOW_REVERSAL = False, EOD_FLATTEN = False, PENDING_TTL_BARS = 10,
@@ -272,6 +275,33 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         )
         return out
 
+    # Reject slow per-bar timezone conversions inside for/while loops (would time out on 1m/5m histories)
+    try:
+        _tree = ast.parse(code)
+        _slow_loop_calls = []
+
+        def _scan_loop(node, in_loop=False):
+            if isinstance(node, (ast.For, ast.While)):
+                in_loop = True
+            elif in_loop and isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name in ("broker_server_time", "to_datetime", "tz_convert", "tz_localize"):
+                    _slow_loop_calls.append(f"{name}() at line {getattr(node, 'lineno', '?')}")
+            for ch in ast.iter_child_nodes(node):
+                _scan_loop(ch, in_loop)
+
+        _scan_loop(_tree)
+        if _slow_loop_calls:
+            out["error"] = (
+                f"Performance bug: {', '.join(_slow_loop_calls[:3])} called inside a for/while loop "
+                "(causes 20s+ timeout on 1m/5m histories). Precompute broker_server_time(df['time'], ...) and "
+                "broker_server_time(sub_df['time'], ...) ONCE vectorized into numpy arrays before any loop!"
+            )
+            return out
+    except Exception:
+        pass
+
     # Layer 2: compile and execute generate() / causality_check() strictly inside the subprocess sandbox
     try:
         strat, _meta = strat_mod.build_sandboxed_strategy_from_source(
@@ -297,16 +327,25 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
         return out
 
     try:
+        import time as _tmod
         ctx = engine.BacktestContext(
             synth_df, "EURUSD=X", strat, contract_size=100_000.0,
             bar_minutes=bar_minutes, aux_data=aux_data,
         )
+        t_gen0 = _tmod.perf_counter()
         if strat.uses_context():
             clean_aux, tf_map = strat_mod.split_aux_and_tf_data(aux_data, ctx.htf)
             tf_map.setdefault(eff_tf, synth_df)
             sig = strat.generate_with_context(synth_df, {"aux": clean_aux, "htf": ctx.htf, "tf": tf_map, "symbol": "EURUSD=X"})
         else:
             sig = strat.generate(synth_df)
+        gen_dt = _tmod.perf_counter() - t_gen0
+        if gen_dt > 5.0:
+            out["error"] = (
+                f"Signal generation took {gen_dt:.2f}s on 300 synthetic bars (>5.0s budget). "
+                "Precompute numpy arrays (open/high/low/close/timestamps/broker_server_time) ONCE before loops."
+            )
+            return out
     except Exception as exc:
         out["error"] = f"Signal generation / BacktestContext error: {type(exc).__name__}: {exc}"
         return out
@@ -435,8 +474,11 @@ def verify_generated_strategy(code: str, timeframe: str = "1h") -> dict:
     parity_ok, unsupported = engine.detect_live_parity(strat, sig, cfg, aux_data=aux_data)
     out["live_parity"] = bool(parity_ok)
     out["unsupported_live_features"] = list(unsupported or [])
-    if not parity_ok:
-        out["error"] = f"Live parity check failed (unsupported features: {', '.join(out['unsupported_live_features'])})."
+    # OCO bracket orders (alt_order_type) are natively supported in the backtester
+    # and allowed through conversion verification even if flagged backtest_only for live.
+    blocking_unsupported = [f for f in out["unsupported_live_features"] if f != "oco_bracket"]
+    if blocking_unsupported:
+        out["error"] = f"Live parity check failed (unsupported features: {', '.join(blocking_unsupported)})."
         return out
 
     # Scale sanity check on realistic FX price (~1.30) to catch hardcoded/point_val SL inflation (e.g. 0.10 SL = 7.5% on GBPUSD)
@@ -492,9 +534,10 @@ def _default_llm_call(system_prompt: str, user_prompt: str) -> str:
     text, _prov, _model = router.chat_simple(
         user_prompt,
         system=system_prompt,
-        timeout=60.0,
-        max_tokens=6000,
-        temperature=0.2,
+        timeout=65.0,
+        max_tokens=8000,
+        temperature=0.15,
+        task="code",
     )
     return text
 
@@ -533,12 +576,12 @@ def _mql5_guidance(src: str, preset_keys: Optional[list] = None) -> str:
         "MQL5 FAITHFUL-PORT CONTRACT (CRITICAL):",
         "- Convert OnTick()/OnBar() logic to causal closed-bar generate(df) -> Signals.",
         "- STRICT FIDELITY: Do NOT invent ANY unrequested filter or threshold that is NOT in the MQL5 source! Specifically NEVER add ADX, EMA, RSI, ATR min-range floors (like `0.0035 * close` or `1.5 * atr`), spread/ATR filters, cooldowns, or `sl_atr_mult * atr` stops unless the MQL5 source explicitly uses them.",
-        "- TIMEZONE & DST: `df['time']` is UTC, whereas MT5 EAs use broker server time (mostly EU EET/EEST DST: UTC+2 winter, UTC+3 summer). Import `broker_server_time` from `backtesting.pipeline.strategies`, expose `ParamSpec('server_utc_offset_h', 2, -12, 14, 1, 'int')` AND `ParamSpec('server_dst_mode', 1, 0, 2, 1, 'int')` (`0=fixed, 1=EU/MT5 DST, 2=US DST`), and compute `ts_srv = broker_server_time(df['time'], offset_h=int(self.params.get('server_utc_offset_h', 2)), dst_mode=int(self.params.get('server_dst_mode', 1)))` before reading `.dt.hour`, `.dt.minute`, or `.dt.floor('D')`.",
-        "- MULTI-TIMEFRAME & SUB-BAR PRECISION (`TimeframeRangeCalculation`, `iMA/CopyRates(..., PERIOD_*)`, or `:05/:55` minutes on coarse charts): Whenever the EA computes a range, box, or indicator on a DIFFERENT timeframe (lower OR higher than chart TF, e.g. M1/M5 range on an H1 chart, or H4 trend on M15), OR uses non-zero schedule minutes (`TimeStartMin`/`TimeEndMin`/`TimeCloseMin != 0`) while running on 15m/30m/1h: declare `AUX_TIMEFRAMES = ('5m',)` (or `('1m',)` when exact 1m precision is required, or `('4h',)` for HTF) and implement `def generate_with_context(self, df, ctx) -> Signals:`. Read `sub_df = (ctx.get('tf') or {}).get(<sub_tf>)` (falling back safely to `df` if missing). Use a monotonic cursor `sub_k` so on primary bar `i` (closing at `t_open[i] + primary_step`), ONLY closed sub-bars (`sub_open[sub_k] + sub_step <= t_open[i] + primary_step`) update the range/indicators for bar `i`.",
-        "- STOP LOSS / TAKE PROFIT MODES: If the source has enum/int calc modes (e.g. `StopCalcMode`, `TargetCalcMode`: 0=off, 1=factor*range_size, 2=percent*price/100, 3=points), expose BOTH the mode (`kind='int'`) AND value (`kind='float'`) as ParamSpecs and implement the exact branch math in `generate()`/`generate_with_context()`. When TargetCalcMode==0 (TP off), leave `out.tp_dist` as `np.nan`.",
-        "- TIME-BASED CLOSE: If the source has `IsClose` / `TimeCloseHour` / `TimeCloseMin` (or session close), allocate `out.exit_signal = np.zeros(n, dtype=int)` and set `out.exit_signal[i] = 2` once server time >= close time (instead of inventing a `max_hold_bars` cap).",
-        "- DAILY TRADE LIMITS: Enforce `MaxBuy`, `MaxSell`, and `MaxTrades` strictly per server-time day (once `total_today >= MaxTrades`, disarm BOTH long and short sides for the rest of the day!).",
-        "- PENDING STOP ORDERS: For intrabar breakout triggers on closed bars, set `out.direction[i]` to 1 (long) or -1 (short) when the bar breaks the range (or use `order_type=2`, `limit_price=entry_level` when arming a resting stop order cleanly), keeping entry levels accurate without extra close/trend filters.",
+        "- TIMEZONE & DST: `df['time']` is UTC, whereas MT5 EAs use broker server time. Import `broker_server_time` from `backtesting.pipeline.strategies`, expose `ParamSpec('server_utc_offset_h', 2, -12, 14, 1, 'int', tunable=False)` AND `ParamSpec('server_dst_mode', 2, 0, 2, 1, 'int', tunable=False)` (`0=fixed, 1=EU DST, 2=US DST`). In `generate_with_context(self, df, ctx)`, check `meta = ctx.get('meta') or {}` first: `dst_mode = {'none': 0, 'eu': 1, 'us': 2}.get(str(meta.get('server_dst_rule') or '').lower(), int(self.params.get('server_dst_mode', 2)))` and `offset_h = int(round(float(meta.get('server_utc_offset_winter', self.params.get('server_utc_offset_h', 2)))))` so the strategy matches the broker's real DST schedule automatically! Precompute `ts_srv = broker_server_time(df['time'], offset_h=offset_h, dst_mode=dst_mode)` AND any `sub_srv = broker_server_time(sub_df['time'], ...)` ONCE vectorized BEFORE any loop (NEVER inside a loop!).",
+        "- MULTI-TIMEFRAME & BAR-CLOSE TIMESTAMPS (`TimeframeRangeCalculation`, `iMA/CopyRates(..., PERIOD_*)`, or `:05/:55` minutes): Whenever the EA computes a range or indicator on a sub-timeframe (e.g. M1/M5 range) OR uses non-zero schedule minutes (`TimeStartMin`/`TimeEndMin`/`TimeCloseMin != 0`), declare `AUX_TIMEFRAMES = ('5m',)` (or `'1m'`) and implement `def generate_with_context(self, df, ctx) -> Signals:`. Read `sub_df = (ctx.get('tf') or {}).get(<sub_tf>)` (falling back safely to `df`). IMPORTANT: `df['time']` is bar OPEN time, so compute BAR CLOSE nanosecond timestamps `p_cns = pd.DatetimeIndex(p_dt).as_unit('ns').asi8 + bar_mins * 60_000_000_000` and `s_cns = pd.DatetimeIndex(s_dt).as_unit('ns').asi8 + sub_mins * 60_000_000_000` and advance monotonic cursor `k` with `s_cns[k] <= p_cns[i]`. Check `p_close_m = p_mins[i] + bar_mins >= end_m` and `p_close_m >= close_m` for range lock and time-based close!",
+        "- STOP LOSS / TAKE PROFIT MODES: If the source has enum/int calc modes (e.g. `StopCalcMode`, `TargetCalcMode`: 0=off, 1=factor*range_size, 2=percent*entry_price/100, 3=points), expose mode/switch inputs with `tunable=False` (`kind='int'`) and compute symmetric long/short distances: for mode 2 (`PERCENT`), ALWAYS use `b_entry * (stop_val / 100.0)` for BUY and `s_entry * (stop_val / 100.0)` for SELL (never use `r_high` for shorts!). When `TargetCalcMode == 0`, leave `out.tp_dist` as `np.nan`.",
+        "- TIME-BASED CLOSE: If the source has `IsClose` / `TimeCloseHour` / `TimeCloseMin`, allocate `out.exit_signal = np.zeros(n, dtype=int)` and set `out.exit_signal[i] = 2` once `(p_mins[i] + bar_mins) >= close_m` (never invent a `max_hold_bars` cap).",
+        "- DAILY TRADE LIMITS & DISCRETE KNOBS: Expose enum/bool/switch/cap inputs (`Volume`, `StopCalcMode`, `TargetCalcMode`, `BeCalcMode`, `TslCalcMode`, `IsClose`, `MaxBuy`, `MaxSell`, `MaxTrades`, `TimeframeRangeCalculation`) with `tunable=False` in `ParamSpec` so sensitivity analysis does not turn `MaxTrades=1` into `0` and kill all trades.",
+        "- PENDING STOP / OCO BREAKOUT ORDERS (`BuyStop` / `SellStop` / `BuyLimit` / `SellLimit`): NEVER replace a resting `BuyStop`/`SellStop` breakout with a delayed market order at bar close! When the range completes at bar `i`, emit pending stop orders via `out.order_type = np.zeros(n, dtype=np.int8)`, `out.limit_price = np.full(n, np.nan, dtype=float)`: set `out.direction[i] = 1`, `out.order_type[i] = 2` (`2=stop, 1=limit`), `out.limit_price[i] = b_entry`, `out.risk_dist[i] = sl_buy`. When BOTH BuyStop and SellStop are armed concurrently on an OCO breakout (`MaxTrades == 1`), ALSO allocate `alt_order_type`, `alt_limit_price`, `alt_risk_dist`, `alt_tp_dist` on `out` and set `out.alt_order_type[i] = 2`, `out.alt_limit_price[i] = s_entry`, `out.alt_risk_dist[i] = sl_sell`! Set `PENDING_TTL_BARS` large enough to last until `TimeDeleteHour:TimeDeleteMin` (e.g. `200`).",
         "- Map MQL5 indicators (iMA, iEMA, iATR, iRSI, iBands, iADX, iStochastic, CopyBuffer) to causal numpy/pandas equivalents.",
         "- Expose EVERY numeric/enum/bool strategy `input` variable (and every attached .set preset key) as a ParamSpec in PARAMS using the source EA's EXACT default values (NEVER replace them with 0 or 23:59!), read via self.params.get('name', default).",
         "- TIME BOUNDARIES & RANGE ACCUMULATION ON BARS: Accumulate a session range strictly across bars inside `start_val <= time_val < end_val` (updating `r_high = max(r_high, highs[i])`, `r_low = min(r_low, lows[i])` and `in_range = True` — NEVER set `range_ready = True` inside accumulation and NEVER slice from midnight `00:00` before `start_val`!). If a bar interval `[bar_start, bar_end)` overlaps `[start_val, end_val)` on coarse primary bars (e.g. `1h` bar `03:00–04:00` vs `03:05–06:05`) and no sub-TF is available, check overlap (`bar_start < end_val and bar_end > start_val and (min(bar_end, end_val) - max(bar_start, start_val)) >= (bar_end - bar_start) * 0.5`) so the `03:00` bar is NOT silently dropped! Only lock `range_ready = True` ONCE `time_val >= end_val` (and `in_range` was seen). Always use `>=` / `<` on time comparisons, NEVER `==` on minutes.",
